@@ -78,27 +78,36 @@ import { STATS_PATH, buildStatsArgs, shapeStatsResult } from './route-stats.ts'
 import { UPDATE_PATH, applyUpdate } from './route-update.ts'
 import type { PluginManagerLike } from './route-update.ts'
 import { startUpgradeReconcile, upgradeInfo } from './upgrade-boot.ts'
-import { startMemoryCatchup } from './catchup-boot.ts'
+import { catchupState, startMemoryCatchup } from './catchup-boot.ts'
 import type { PluginConfig } from './types.ts'
 import type { StatusStats } from './status-payload.ts'
 export const name = 'dsh-unified-agent-memory'
 
 /**
- * Required Cordis services.
+ * Required Cordis services — ONLY `tools`.
  *
- * - tools: needed for ctx.tools.register()
- * - webServer: needed for the status route read by the browser client half
+ * `tools` is what `ctx.tools.register()` needs, and it is the one service that
+ * exists in every profile. `webServer` is deliberately NOT in this list.
  *
- * webServer has to be declared here rather than pulled in with a nested
- * `ctx.inject(['webServer'], ...)`. Cordis guards service access on a plugin's
- * own context, and the nested callback closes over that outer context, so
- * reading `ctx.webServer` inside it throws
- * `cannot get property "webServer" without inject`. That failed this entry at
- * boot: the tools never registered, the route never mounted, and the browser
- * panel silently polled a 404. Declaring it is also what the other
- * route-registering plugins in this profile do.
+ * That is a real behaviour split, not a nicety. Cordis loads a plugin only when
+ * every declared service is available, so `inject: ['tools', 'webServer']` made
+ * the whole entry — tools included — dead in any profile that mounts no HTTP
+ * server. `dsh-headless` says exactly that of itself: it mounts "no Host, HTTP
+ * server, Web runtime". So `dsh --profile headless "<task>"` had no memory
+ * tools at all, while the desktop app worked; the plugin's own README promised
+ * both.
+ *
+ * The route registration is therefore resolved through `ctx.get('webServer')`
+ * at apply time (see {@link apply}), which answers undefined instead of
+ * throwing when the service is absent. The tools register either way.
+ *
+ * A previous comment in this file claimed the opposite — that `webServer` had
+ * to be declared because reading it through a nested `ctx.inject(...)` callback
+ * threw `cannot get property "webServer" without inject`. That throw was real,
+ * but its cause was closing over the OUTER context inside the nested callback;
+ * `ctx.get(name)` is the accessor that does not require a declaration.
  */
-export const inject: readonly string[] = ['tools', 'webServer']
+export const inject: readonly string[] = ['tools']
 
 /**
  * Shape of the webServer route registration used for the status endpoint.
@@ -111,9 +120,37 @@ interface StatusRoute {
   kind: string
   path: string
   handler: (req: RouteReq, res: RouteRes) => void | Promise<void>
+  /**
+   * Host authentication policy for this route.
+   *
+   * DSH 0.2.2-rc.2 added it and made it default to `required`, which means "a
+   * live Peer must have authenticated the request". Every route below is fenced
+   * by this plugin's own `guard`/`guardWrite` instead, so they declare
+   * `anonymous` explicitly; leaving it out would have the host answer 503.
+   */
+  auth?: 'anonymous' | 'required' | 'deny'
 }
 
 // ── Read-only stats ─────────────────────────────────────────────────
+
+/**
+ * How long a stats reading is reused before the core is asked again.
+ *
+ * The browser half polls `/status` every 10 seconds for as long as the sidebar
+ * trigger is mounted — which is always, in the desktop app. Each poll used to
+ * spawn `python -m unified_memory.memory status --json`, i.e. a fresh
+ * interpreter (interpreters, imports, an SQLite open) every ten seconds,
+ * forever, on an idle machine. The counts it returns change when facts are
+ * promoted and at no other time, so a short TTL removes almost all of that
+ * cost while keeping the panel honest: 30s is longer than a poll and far
+ * shorter than a user's patience for a stale number.
+ *
+ * A failed read is NOT cached: the next poll retries, so a core that was
+ * starting up when the panel opened is picked up within one interval.
+ */
+const STATS_TTL_MS = 30_000
+
+let statsCache: { at: number; value: StatusStats | null } | null = null
 
 /**
  * Read live counts from the core for the `/status` route.
@@ -126,6 +163,21 @@ interface StatusRoute {
  * too, not a zeroed one.
  */
 async function readStats(cfg: PluginConfig): Promise<StatusStats | null> {
+  const now = Date.now()
+  if (statsCache !== null && now - statsCache.at < STATS_TTL_MS) return statsCache.value
+
+  const value = await readStatsUncached(cfg)
+  // Only a real reading is cached; a degradation must be retried next poll.
+  if (value !== null) statsCache = { at: now, value }
+  return value
+}
+
+/** Drop the cached reading. Exported for the status-route tests. */
+export function _resetStatsCacheForTesting(): void {
+  statsCache = null
+}
+
+async function readStatsUncached(cfg: PluginConfig): Promise<StatusStats | null> {
   try {
     const r = await runCore(cfg, ['status', '--json'])
     if (!r.ok) return null
@@ -233,12 +285,42 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // nothing runs, so the cost of an idle check is one JSON read in the core.
   startMemoryCatchup(cfg)
 
+  // ---- HTTP routes consumed by the browser client half ----
+  // `webServer` is resolved, not declared: a profile that mounts no HTTP server
+  // (dsh-headless) must still get the tools, and `ctx.get` answers undefined
+  // where `ctx.webServer` would throw. Everything below is the browser panel's
+  // transport, so its absence means "no panel", never "no memory system".
+  const webServer = (ctx as unknown as {
+    get?: (name: string) => unknown
+  }).get?.call(ctx, 'webServer') as
+    | { register: (route: StatusRoute) => () => void }
+    | undefined
+
+  if (!webServer || typeof webServer.register !== 'function') {
+    // One line, and only when the host is actually there to log it: a headless
+    // run is a normal configuration, not a degradation worth shouting about.
+    ctx.logger?.info?.(
+      '[dsh-unified-agent-memory] no webServer in this profile — model tools and ' +
+      'automatic recall are active, the browser panel is not mounted',
+    )
+    return
+  }
+
   // ---- HTTP status route consumed by the browser client half ----
   // client-ui.js polls it for configuration and health data. register() returns
   // a disposer; cordis drops it when this plugin's fiber is disposed.
-  const ws = ctx as unknown as { webServer: { register: (route: StatusRoute) => () => void } }
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: '/api/dsh-unified-agent-memory/status',
     handler(req, res) {
       // Shared baseline: loopback-only, GET/HEAD, no-store on every answer.
@@ -260,7 +342,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           // What the last reconcile pass found. Null until it has planned —
           // the normal state for the first few hundred ms after boot, which
           // the panel renders as "checking" rather than as "failed".
-          sendJson(res, 200, buildStatusPayload(cfg, ui, stats, { granted }, upgradeInfo()))
+          sendJson(res, 200, buildStatusPayload(cfg, ui, stats, { granted }, upgradeInfo(), catchupState()))
         } catch {
           // Serialization failure — respond with 500 so the client
           // doesn't hang. This guard exists because JSON.stringify
@@ -275,8 +357,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // ---- HTTP search route consumed by the browser client half ----
   // Read-only retrieval over the canonical notes; the panel renders the
   // results. Registered after /status so the status endpoint stays untouched.
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: SEARCH_PATH,
     handler(req, res) {
       if (!guard(req, res, ['GET', 'HEAD'])) return
@@ -291,7 +383,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         // own: the value is caller-supplied and would otherwise reach
         // argparse, where garbage exits non-zero and reads as a dead core.
         const limit = clampSearchLimit(queryParam(req.url, 'limit'))
-        sendJson(res, 200, await handleSearch(cfg, query, hybrid, limit))
+        // `asOf` is validated by the argv builder against `YYYY-MM-DD`; a
+        // malformed date degrades to a normal "now" search instead of an
+        // empty failure, which is the honest reading of a typo in a date.
+        const asOf = queryParam(req.url, 'asOf')
+        sendJson(res, 200, await handleSearch(cfg, query, hybrid, limit, asOf))
       })()
     },
   })
@@ -303,8 +399,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // a typo would send an operator looking at the wrong thing. 400 says "your
   // request was wrong"; `limit` is likewise clamped here, since a non-numeric or
   // non-positive value would also trip argparse.
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: PREVIEW_PATH,
     handler(req, res) {
       if (!guard(req, res, ['GET', 'HEAD'])) return
@@ -321,8 +427,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   })
 
   // ---- HTTP note route: one submission's body, by name ----
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: NOTE_PATH,
     handler(req, res) {
       if (!guard(req, res, ['GET', 'HEAD'])) return
@@ -345,8 +461,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // its own route rather than a flag on /note: the two reads have different
   // name spaces, and a shared endpoint would have to guess which one a caller
   // meant. Read-only like /search and /preview — `guard`, never `guardWrite`.
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: DOC_PATH,
     handler(req, res) {
       if (!guard(req, res, ['GET', 'HEAD'])) return
@@ -373,8 +499,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // exact path never routes through the host's /api auth), the name whitelisted
   // before the core is spawned, and status 200/409 chosen by the core's business
   // answer rather than by whether the process exited cleanly.
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: ACCEPT_PATH,
     handler(req, res) {
       if (!guardWrite(req, res)) return
@@ -405,8 +541,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // other two writes. `跳过` is refused at the parser: it dequeues the entry
   // and suppresses the fact forever, which is not something a button should be
   // able to do under the name "skip".
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: DECIDE_PATH,
     handler(req, res) {
       if (!guardWrite(req, res)) return
@@ -447,8 +593,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // exact route never reaches the host's `/api` prefix auth, so loopback alone
   // would let a hostile page drive it (CSRF / DNS rebinding). Cross-site → 403
   // before the core is ever spawned.
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: DISMISS_PATH,
     handler(req, res) {
       if (!guardWrite(req, res)) return
@@ -481,8 +637,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // unconfigured, missing or crashed is NOT a server fault here — this is a
   // dashboard feed, so it degrades to 200 + `{ok:false}` exactly as /preview
   // does, and the panel renders "no figures" instead of an error banner.
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: STATS_PATH,
     handler(req, res) {
       if (!guard(req, res, ['GET', 'HEAD'])) return
@@ -508,8 +674,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // The payload is answered 200 even when the core is unreachable — `status`
   // carries that, and `issues: []` with `status: 'unavailable'` is emphatically
   // not the same thing as a clean bill, which the pane renders as "未读取到".
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: DOCTOR_PATH,
     handler(req, res) {
       if (!guard(req, res, ['GET', 'HEAD'])) return
@@ -532,8 +708,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // the only decision it could accept is "which version", and the answer to that
   // is whatever the updater's last registry read says. A caller-supplied version
   // would be a way to install an arbitrary package under this plugin's name.
-  ws.webServer.register({
+  webServer.register({
     kind: 'exact',
+    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
+    // it now answers 503 unless a live Peer authenticated the request. These
+    // routes are deliberately not Peer-gated — they carry their own fence
+    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
+    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
+    // documented local CLI usage has no browser Peer at all. Declaring
+    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
+    // stops adding a gate this plugin never relied on and the plugin's own
+    // guard remains the only one.
+    auth: 'anonymous',
     path: UPDATE_PATH,
     handler(req, res) {
       if (!guardWrite(req, res)) return

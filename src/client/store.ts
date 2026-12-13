@@ -122,8 +122,6 @@ export function setOpen(next: boolean): void {
   emit()
 }
 
-export function toggleOpen(): void { setOpen(!open) }
-
 export function current(): MemoryState { return state }
 
 /**

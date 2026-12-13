@@ -287,6 +287,13 @@ export interface HealthInput {
   agentName: string | null
   agentSource: string | null
   version: string | null
+  /**
+   * The lifecycle pass, as `/status` published it.
+   *
+   * Omitted entirely by an older host, so it stays optional: the pane then
+   * draws no lifecycle row at all rather than claiming the pass never ran.
+   */
+  catchup?: { ran?: boolean; detail?: string | null; at?: string | null; failed?: boolean } | null
 }
 
 /**
@@ -351,6 +358,22 @@ export function healthRows(input: HealthInput): HealthRow[] {
       tone: input.version === null ? 'muted' : 'ok',
     },
   ]
+  // The lifecycle row is appended only when the host published the pass — an
+  // older host that never reports it must not produce a row claiming it ran.
+  if (input.catchup !== undefined && input.catchup !== null) {
+    const c = input.catchup
+    const ran = c.ran === true
+    rows.push({
+      key: 'lifecycle',
+      label: '生命周期',
+      // Three states, and none of them is "fine": a pass that has not answered
+      // yet is "检查中", not "—"; a failed pass says so; a clean one names what
+      // it actually did (`promote ran · forget skipped`), because "ok" alone
+      // would hide that nothing was due.
+      value: !ran ? '检查中' : c.failed === true ? '失败' : (c.detail ?? '已运行'),
+      tone: !ran ? 'muted' : c.failed === true ? 'warn' : 'ok',
+    })
+  }
   return rows
 }
 
@@ -364,8 +387,15 @@ export function healthRows(input: HealthInput): HealthRow[] {
  */
 export const HEALTH_METRIC_KEYS = ['memories', 'vectors', 'pending', 'conflicts'] as const
 
-/** The configuration rows: they describe the install, they do not measure it. */
-export const HEALTH_SETTING_KEYS = ['index', 'recall', 'prefix', 'version'] as const
+/**
+ * The configuration rows: they describe the install, they do not measure it.
+ *
+ * `lifecycle` belongs here rather than in the metrics: it reports what the last
+ * scheduled pass did, not how big the library is. It is listed so
+ * `splitHealth` keeps it once `healthRows` produces it — an unlisted key would
+ * be silently dropped and the row would never render.
+ */
+export const HEALTH_SETTING_KEYS = ['index', 'recall', 'prefix', 'version', 'lifecycle'] as const
 
 /** Split the health rows into the two groups the pane renders differently. */
 export function splitHealth(rows: readonly HealthRow[]): {

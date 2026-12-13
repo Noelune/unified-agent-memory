@@ -24,7 +24,7 @@ describe('buildPreviewArgs', () => {
 
 describe('buildNoteArgs', () => {
   it('reads by name', () => {
-    expect(buildNoteArgs('a.md')).toEqual(['note', 'a.md', '--json'])
+    expect(buildNoteArgs('a.md')).toEqual(['note', '--json', '--', 'a.md'])
   })
 })
 

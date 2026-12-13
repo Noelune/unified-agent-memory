@@ -2,7 +2,77 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.14.0] — 2026-12-14 — DSH 0.3.x 适配
+
+### Changed — 只支持 DSH `0.3.x`，对齐 0.3.0-rc.1 的宿主契约
+
+本次把插件从「对齐到 0.2.1-rc.2/rc.3」推进到「对齐 0.3.0-rc.1」。逐条核对了
+0.2.1-rc.2 → 0.3.0-rc.1 之间的 15 个升级指南版本段，命中本插件表面的是下面这些。
+
+- **`engines.dsh` 把 0.3.0-rc.1 排除在外，插件会被整包跳过**：原范围
+  `^0.1.0-rc.6 || >=0.2.0-rc.1 <0.3.0-0` 的上界 `0.3.0-0` 低于 `0.3.0-rc.1`，因此
+  宿主拒绝安装/激活，六个工具全部消失。现改为 `>=0.3.0-rc.1 <0.4.0-0`。
+  **上界刻意不写 `^0.3.0-rc.1`**：宿主用 `includePrerelease: true` 匹配，而
+  `0.4.0-rc.1 < 0.4.0`，caret 会悄悄放进从未验证过的 0.4.0 预发布；`<0.4.0-0`
+  才能排除整个 0.4.0 线。`0.2.x` 用户请留在 `0.13.0`。
+- **11 条 HTTP 路由在 0.3.0 下会一律 503**：0.2.2-rc.2 给 WebServer 路由加了
+  `auth`，且**默认 `required`**（要求活的 Peer 已认证）。插件这些路由从不依赖
+  Peer——它们自带 `guard`/`guardWrite`（loopback 来源、loopback `Host`、
+  方法白名单、写路由再叠 Origin/Sec-Fetch-Site），且文档化的本地 CLI 用法根本
+  没有浏览器 Peer。现逐条显式声明 `auth: 'anonymous'`，恢复 0.3.0 之前的确切
+  暴露面；`StatusRoute` 类型同步补上该字段。
+- **`memory_setup` 的交互式审批静默失效**：0.3.0 的 `ApprovalRequest` 必填
+  `agent`（服务内部立刻读 `req.agent.session`），且 `displayReason` 变成按 locale
+  的映射对象。旧调用既没传 `agent`、又把字符串塞进 `displayReason`，于是服务内
+  抛 TypeError、被本工具的 `catch` 吞掉，退化成「审批不可用」的 plan。现改为
+  `execute(args, exec)` 取 `exec.agent`/`exec.signal`，`displayReason` 传
+  `{ en: reason }`；拿不到 Agent 时不再调用（直接走 plan-only），而不是拿缺失的
+  参数去撞服务。
+- **参数校验失败被伪装成成功值**：`defineTool` 在 `execute` 内部校验参数，失败抛
+  `ToolArgsError`（`INVALID_ARGS`）。`withArgumentGuard` 把包括它在内的所有抛出
+  都转成 `{ok:false}` 成功值，于是 harness 既看不到 `isError` 也看不到
+  `error.code`，重试分类与遥测永远收不到。现让 `INVALID_ARGS` 原样抛出，其余
+  插件内部异常仍降级为可读结果。
+- **开发依赖钉在 0.2.1，`tsc` 是对着旧 d.ts 通过的**：上面两条破坏因此不可能被
+  类型检查发现。devDependencies 升到 `@deepseek-ai/dsh-tools` /
+  `dsh-host-webserver` `0.3.0-rc.1`、`@deepseek-ai/cordis` `~4.2.0`，
+  `react`/`@types/react`/`@types/react-dom` 升到 React 19 线（0.3.0 客户端运行时
+  是 React 19.3，不再支持 18）；构建目标 `node22` → `node24`。
+- **`dsh.client.inject` 写错了语义**：`build.mjs` 把客户端半的 Cordis
+  `export const inject = ['slots']` 派生进了这个字段，而 DSH 定义它是「信息性的
+  **包名**依赖，不是 Cordis 服务注入」。现改为直接取 `package.json` 的值，
+  避免把服务名发布进包名字段；同时按模板补 `immediately: true`。
+- **兼容表自相矛盾**：`dsh.compatibility.dshReleases` 只留 `0.3.0-rc.1`，不再
+  把 `engines.dsh` 已经排除的旧版本标成 `compatible`。
+- 文档同步：`README`/`README.zh` 的环境要求与兼容声明、`docs/DESKTOP.md` 的兼容门
+  机制（`engines.dsh` 存在时**单独**决定，peer 范围被忽略）、
+  `ARCHITECTURE`/`DEPLOY`/`AGENT-EXPERIENCE`/`DSH-MEMORY-ADAPTERS` 的版本线。
+
+验证（本机，DSH `0.3.0-rc.1`）：`tsc --noEmit` 干净；`vitest` 927 项、
+`node --test` 24 项、Python core 606 项、setup 35 项全通过；在独立测试 profile
+里 `--dump-config` 能看到插件行，headless 启动完整走到模型调用（无
+`entry did not activate` 告警）；激活探针确认 `apply()` 注册了 6 个工具、11 条
+路由且全部带 `auth: anonymous`。
+
+### Fixed — 一次真实 vault 上的全量实测：4 个工具调用直接不可用 + headless 全挂
+
+以下每一条都是**实跑真实插件、真实 vault** 时复现的，不是推测。共同点是「静默失败」或「整条路径不可达」，因此测试全绿却没人发现。
+
+- **argparse 吞掉一切以 `-` 开头的自由文本**（4 条工具调用因此完全不可用）：
+  `memory_search({query:"--json"})` 返回 `{ok:false}` 且**无任何输出**（查询被当成 `--json` 开关，实际什么都没搜）；
+  `memory_show({doc:"-x"})` 让 argparse 直接 `exit 2` + "the following arguments are required: doc"；
+  `memory_submit({facts:"- 一条事实"})` —— 而这正是本项目**唯一文档化的提交格式**（每行 `- `）—— 同样被拒。
+  修法：所有自由文本一律放在 `--` 之后、所有开关放在 `--` 之前（`buildSearchArgv`/`buildSubmitArgv`/`buildShowArgv`/`buildNoteArgv`/`buildSearchArgs`/`buildDocArgs`/`buildNoteArgs`）。新增 `test/argv-contract.test.ts` 把这条不变式钉死。
+- **`--limit` 小数/NaN 直接让 core `exit 2`**：`clampLimit` 原样转发 `8.5`（`Math.trunc` 缺失），`NaN` 更会被 `Math.max` 原样返回。宿主无法把 `exit 2` 与「core 崩了」区分开，于是面板显示「核心不可用」。现在全部取整并夹取，非法值回落默认。
+- **`webServer` 被声明成硬依赖 → headless profile 里插件完全不加载**：`dsh-headless` 的 bundle 明写「mounts no Host, HTTP server, Web runtime」，而 `inject: ['tools','webServer']` 会让 Cordis 在缺任一服务时**整个插件不激活**，于是 `dsh --profile headless "<task>"` 一个记忆工具都没有（README 却承诺支持）。改为 `ctx.get('webServer')` 运行时解析：无 HTTP 服务时照常注册六个工具、只不挂路由。`dsh.plugin.json` 已随之重新生成。
+- **`/status` 每 10 秒拉起一个 Python 进程**：面板轮询间隔 10s，而每次轮询都 `python -m unified_memory.memory status --json`（起解释器、导入、开 SQLite），桌面端常开即永续空转。现加 30s TTL 缓存，且**只缓存成功读取**——降级值不缓存，core 恢复后下一个轮询就能看见。
+- **catchup 的结果谁也看不见**：启动的 `unified_memory.catchup` 一直在跑，但结果只进了 `catchupSummary()` 这个**无人调用**的导出，用户无法区分「今天晋升过了」与「已经失败一周了」。现随 `/status` 发布 `catchup:{ran,detail,at,failed}`，健康面板新增「生命周期」行（旧宿主不发该字段则整行不出现）。同时把 JSON 报告压成 `promote ran · forget skipped · drift skipped` 一句，而不是把整份 JSON 当一行。
+- **`memory_show` 的 miss 是空输出**：文本路径下 core 把拒绝原因写 stderr 并 `exit 1`，`runCore` 归一成 `{ok:false, output:''}` —— 模型只看到「失败」，看不到「为什么」。改走 `show --json`，miss 变成 `exit 0` + `reason`，并渲染成同样的 `<memory-data>` 信封（正文按 core 规则转义，`</memory-data>` 无法提前闭合）。
+- **`drift:python`（`npm run check` 的最后一道门）在无 PyYAML 的机器上直接失败**，还让用户去 `pip install pyyaml` —— 而本项目的卖点是 stdlib-only core，且 `driftrc.yaml` 是**仓库自带**的文件。`infra/config_yaml.py` 增加 stdlib 子集解析器（块映射、映射序列、引号标量、注释），并**拒绝**子集之外的构造（锚点/别名/flow/block scalar/制表符缩进）而不是猜。修复过程中还抓到该解析器漏掉 `- key: value` 后续同级键的 bug（`env:` 被吞，导致 drift 的 config 检查变成空转）。新增 `core/tests/test_config_yaml_fallback.py`（含与 PyYAML 的逐字段等价性测试）。
+
+一并清理的死代码：`toggleOpen`（无人引用）、`checkVaultHealth`/`upgradeSummary`/`upgradeNeedsAttention`（仅测试引用、生产无调用点）、`/status` 重复的 stats 读取路径。
+
+验证：`npm run check` 除两道**发布状态**门禁外全绿 —— `sync:check` 报「工作树有未提交改动」与「npm 是 0.12.0 而本地已打 v0.13.0 标签」，两条都只在**提交并发布之后**才会消失，与代码正确性无关。测试基线：927 JS + 606 Python + 35 setup + 24 node。
 
 ### Fixed — canonical 笔记发现与行尾 stamp 解析（实测于真实 vault）
 

@@ -105,15 +105,26 @@ class DriftDetector:
     # ── Config loading ─────────────────────────────────────────────
 
     def load_driftrc(self) -> dict:
-        """Load driftrc.yaml from the repo root."""
-        config_yaml.require_yaml()
+        """Load driftrc.yaml from the repo root.
+
+        Read with ``config_yaml.safe_load``, which uses PyYAML when installed and
+        a stdlib subset reader otherwise. Requiring the optional dependency here
+        made the repo's own shipped config unreadable on a machine without it —
+        ``npm run drift:python``, the last gate of ``npm run check``, failed with
+        an instruction to install PyYAML even though nothing else needs it.
+        """
         if self._driftrc is not None:
             return self._driftrc
         path = self.repo_root / DRIFTRC_NAME
         if not path.exists():
             raise FileNotFoundError(f"driftrc.yaml not found at {path}")
         with open(path, "r", encoding="utf-8") as f:
-            self._driftrc = config_yaml.safe_load(f)
+            loaded = config_yaml.safe_load(f.read())
+        if not isinstance(loaded, dict):
+            raise config_yaml.YamlUnavailable(
+                f"{DRIFTRC_NAME} did not parse to a mapping (got {type(loaded).__name__})"
+            )
+        self._driftrc = loaded
         return self._driftrc
 
     # ── Tool drift ─────────────────────────────────────────────────

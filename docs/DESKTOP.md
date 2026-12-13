@@ -36,24 +36,32 @@ console.
 
 ## 2. The compatibility gate (read this before upgrading DSH)
 
-Since DSH `0.2.0`, the harness checks a plugin's **`peerDependencies`** before it
-imports the plugin, and refuses to load it when any `@deepseek-ai/dsh` or
-`@deepseek-ai/dsh-*` entry does not match the running DSH version:
+The harness checks a plugin's declared DSH requirement before it imports the
+plugin, and refuses to load it when the running DSH version is not covered.
+**Which field is read depends on whether `engines.dsh` is present** (this
+changed the precedence rules, so older notes in this repo that describe
+`peerDependencies` as the gate are out of date):
 
-- Only `peerDependencies` keys beginning with `@deepseek-ai/dsh` are checked.
-  `@deepseek-ai/cordis` and other scopes are ignored.
-- Pre-release versions participate in range matching, so `0.2.0-rc.2` must be
-  covered explicitly — a caret range such as `^0.1.0-rc.6` does **not** match it.
-- An undeclared DSH peer imposes no constraint; an *invalid* range counts as
-  incompatible.
-- A **bundle** whose peers do not match is skipped entirely and reported on
-  stderr as `skipping profile bundle …`. Its tools and routes are simply absent —
-  there is no partial load and no error in the UI.
+- **`engines.dsh` present → it alone decides.** `peerDependencies` on
+  `@deepseek-ai/dsh*` are then ignored entirely. This is the case for this
+  package: `"engines": { "dsh": ">=0.3.0-rc.1 <0.4.0-0" }`.
+- **`engines.dsh` absent → every `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`
+  `peerDependencies` range must match.** `@deepseek-ai/cordis` and other scopes
+  are never checked.
+- Pre-release versions participate in range matching, so `0.3.0-rc.1` has to be
+  covered explicitly: `^0.3.0` does **not** match it.
+- An undeclared requirement imposes no constraint; an *invalid*, empty or
+  `workspace:` range counts as incompatible.
+- A **bundle** whose requirement does not match is skipped entirely and reported
+  on stderr as `skipping profile bundle …`. Its tools and routes are simply
+  absent — there is no partial load and no error in the UI.
 
-This is why the plugin's peer ranges are written as an explicit union
-(`^0.1.0-rc.6 || >=0.2.0-rc.1 <0.3.0-0`) rather than a single caret range: each
-DSH release line is opted into deliberately, because the host API is only
-verified against the lines named there.
+The upper bound is written as `<0.4.0-0` rather than `^0.3.0-rc.1` on purpose.
+The harness matches with `includePrerelease: true`, and under normal prerelease
+ordering `0.4.0-rc.1 < 0.4.0`, so a caret range would silently admit `0.4.0`
+pre-releases that this plugin has never been verified against. `-0` is the
+lowest possible prerelease of that version, so `<0.4.0-0` excludes the whole
+`0.4.0` line including its prereleases.
 
 ### When a version is genuinely incompatible
 

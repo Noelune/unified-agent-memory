@@ -15,29 +15,59 @@ import {
 import { runCore } from '../src/utils.ts'
 
 describe('buildSearchArgs', () => {
-  it('passes the query and asks for JSON', () => {
-    expect(buildSearchArgs('记忆', false)).toEqual(['search', '记忆', '--json'])
+  it('puts the query after the -- terminator and asks for JSON', () => {
+    // The terminator is the fix for `?q=--json`: argparse reads every token
+    // after `--` as positional, so a dash-leading query can no longer be
+    // mistaken for a flag. Flags must therefore all come BEFORE it.
+    expect(buildSearchArgs('记忆', false)).toEqual(['search', '--json', '--', '记忆'])
   })
 
   it('adds --hybrid only when requested', () => {
-    expect(buildSearchArgs('记忆', true)).toEqual(['search', '记忆', '--json', '--hybrid'])
+    expect(buildSearchArgs('记忆', true)).toEqual(['search', '--json', '--hybrid', '--', '记忆'])
   })
 
   it('forwards a limit so ?limit= is not silently ignored', () => {
     // The route used to accept `?limit=20` and drop it on the floor, which
     // reads as a broken parameter rather than an unsupported one.
     expect(buildSearchArgs('记忆', false, 20)).toEqual([
-      'search', '记忆', '--json', '--limit', '20',
+      'search', '--json', '--limit', '20', '--', '记忆',
     ])
     expect(buildSearchArgs('记忆', true, 3)).toEqual([
-      'search', '记忆', '--json', '--hybrid', '--limit', '3',
+      'search', '--json', '--hybrid', '--limit', '3', '--', '记忆',
     ])
   })
 
   it('omits a limit that would make argparse exit non-zero', () => {
     for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(buildSearchArgs('q', false, bad)).toEqual(['search', 'q', '--json'])
+      expect(buildSearchArgs('q', false, bad)).toEqual(['search', '--json', '--', 'q'])
     }
+  })
+
+  it('omits a fractional limit instead of passing a float to type=int', () => {
+    // `--limit 8.5` exits 2 with empty stdout, which the route renders as a
+    // dead core. Truncation is the route's contract; the CLI never sees 8.5.
+    expect(buildSearchArgs('q', false, 8.5)).toEqual(['search', '--json', '--limit', '8', '--', 'q'])
+  })
+
+  it('accepts an --as-of date and refuses a malformed one', () => {
+    expect(buildSearchArgs('q', false, undefined, '2026-11-01')).toEqual([
+      'search', '--as-of', '2026-11-01', '--json', '--', 'q',
+    ])
+    // A malformed date would make argparse's date handling fail; dropping it
+    // keeps the call a normal "now" search instead of an empty failure.
+    expect(buildSearchArgs('q', false, undefined, 'last tuesday')).toEqual([
+      'search', '--json', '--', 'q',
+    ])
+  })
+
+  it('keeps a dash-leading query as a value, never as a flag', () => {
+    // Regression: `search -- --json` is the only spelling argparse accepts for
+    // that query, and the old builder emitted `['search', q, '--json']`, which
+    // made `--json` the query's flag and returned `{ok:false, count:0}`.
+    const args = buildSearchArgs('--json', false)
+    expect(args[args.length - 1]).toBe('--json')
+    expect(args.slice(0, -1)).toContain('--')
+    expect(args.indexOf('--')).toBe(args.length - 2)
   })
 })
 

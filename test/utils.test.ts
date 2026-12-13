@@ -369,57 +369,88 @@ describe('clampLimit', () => {
 // ── buildSearchArgv ─────────────────────────────────────────────────
 
 describe('buildSearchArgv', () => {
+  // Contract: every flag precedes `--`, and the query is the single token after
+  // it. argparse treats all post-terminator tokens as positional, so a flag in
+  // that position stops being a flag — which is exactly how `?q=--json` used to
+  // turn a real query into an empty failure.
   it('builds a basic search argv with default limit', () => {
     expect(buildSearchArgv('staging server')).toEqual([
-      'search', 'staging server', '--limit', '8',
+      'search', '--limit', '8', '--', 'staging server',
     ])
   })
 
   it('honors an explicit limit', () => {
     expect(buildSearchArgv('staging server', { limit: 3 })).toEqual([
-      'search', 'staging server', '--limit', '3',
+      'search', '--limit', '3', '--', 'staging server',
     ])
   })
 
   it('appends hybrid flag when enabled', () => {
     expect(buildSearchArgv('staging', { hybrid: true })).toEqual([
-      'search', 'staging', '--limit', '8', '--hybrid',
+      'search', '--hybrid', '--limit', '8', '--', 'staging',
     ])
   })
 
   it('appends format and budget when provided', () => {
     expect(buildSearchArgv('staging', { hybrid: true, format: 'compact', budget: 500 })).toEqual([
-      'search', 'staging', '--limit', '8', '--hybrid', '--format', 'compact', '--budget', '500',
+      'search', '--hybrid', '--format', 'compact', '--budget', '500', '--limit', '8', '--', 'staging',
     ])
   })
 
   it('rejects unknown format values gracefully (no flag appended)', () => {
     expect(buildSearchArgv('staging', { format: 'bogus' })).toEqual([
-      'search', 'staging', '--limit', '8',
+      'search', '--limit', '8', '--', 'staging',
     ])
   })
 
   it('ignores non-positive budget', () => {
     expect(buildSearchArgv('staging', { budget: 0 })).toEqual([
-      'search', 'staging', '--limit', '8',
+      'search', '--limit', '8', '--', 'staging',
     ])
+  })
+
+  it('carries --remote before the terminator, never after it', () => {
+    // The tool used to `argv.push('--remote')` onto the finished array, which
+    // put it after `--` where argparse reads it as a second positional.
+    const argv = buildSearchArgv('q', { remote: true })
+    expect(argv).toContain('--remote')
+    expect(argv.indexOf('--remote')).toBeLessThan(argv.indexOf('--'))
+  })
+
+  it('keeps a dash-leading query as the last token', () => {
+    const argv = buildSearchArgv('- dash query')
+    expect(argv[argv.length - 1]).toBe('- dash query')
+    expect(argv[argv.length - 2]).toBe('--')
+  })
+
+  it('truncates a fractional limit instead of handing argparse a float', () => {
+    expect(buildSearchArgv('q', { limit: 8.5 })).toEqual(['search', '--limit', '8', '--', 'q'])
   })
 })
 
 // ── buildSubmitArgv ─────────────────────────────────────────────────
 
 describe('buildSubmitArgv', () => {
+  // The documented fact format is one `- ` line per fact, which argparse would
+  // swallow as an option if it were not emitted after `--`.
   it('passes the resolved agent name to --agent', () => {
     const cfg = { agentName: 'dsh-desktop' } as never
     expect(buildSubmitArgv(cfg, '- a fact')).toEqual([
-      'submit', '- a fact', '--agent', 'dsh-desktop',
+      'submit', '--agent', 'dsh-desktop', '--', '- a fact',
     ])
   })
 
   it('falls back to dsh when the config carries no agent name', () => {
     expect(buildSubmitArgv({} as never, '- a fact')).toEqual([
-      'submit', '- a fact', '--agent', 'dsh',
+      'submit', '--agent', 'dsh', '--', '- a fact',
     ])
+  })
+
+  it('keeps a multi-line fact list as one token', () => {
+    const fact = '- first\n- second'
+    const argv = buildSubmitArgv({ agentName: 'dsh' } as never, fact)
+    expect(argv).toHaveLength(5)
+    expect(argv[4]).toBe(fact)
   })
 })
 

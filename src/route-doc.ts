@@ -50,8 +50,17 @@ export interface DocPayload {
   untrusted: true
 }
 
+/**
+ * `memory show DOC`.
+ *
+ * The name is a free-text positional from a query string, so it goes after `--`
+ * and `--json` goes before it. Both halves matter: a note may legally be named
+ * anything the user typed, and argparse reads every token after `--` as a value
+ * — while a flag placed after the terminator stops being a flag and makes the
+ * parser reject the call outright.
+ */
 export function buildDocArgs(name: string): string[] {
-  return ['show', name, '--json']
+  return ['show', '--json', '--', String(name ?? '')]
 }
 
 /**

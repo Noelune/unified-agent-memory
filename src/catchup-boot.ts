@@ -36,8 +36,29 @@ const RECHECK_MS = 60 * 60 * 1000
  * 25s ceiling would kill almost every real catch-up. */
 const CATCHUP_TIMEOUT_MS = 10 * 60 * 1000
 
+/**
+ * What the last catch-up pass found, as the status route and the panel need it.
+ *
+ * The pass itself was write-only until now: it ran on a timer, logged nothing,
+ * and its result was reachable only through `catchupSummary()` — an export no
+ * caller ever used. A user had no way to tell "promotion ran at boot" from
+ * "promotion has been silently failing for a week", which is the one question a
+ * lifecycle owner has to be able to answer.
+ */
+export interface CatchupState {
+  /** True once a pass has produced a report (success or failure). */
+  ran: boolean
+  /** The pass's own verdict line, or the failure's first line. */
+  detail: string | null
+  /** ISO timestamp of the last pass, or null before the first one finishes. */
+  at: string | null
+  /** True when the last pass reported a job failure or could not run at all. */
+  failed: boolean
+}
+
+let lastState: CatchupState = { ran: false, detail: null, at: null, failed: false }
+
 let started = false
-let lastLine: string | null = null
 
 function isTestProcess(): boolean {
   return Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test'
@@ -45,12 +66,17 @@ function isTestProcess(): boolean {
 
 /** One-line summary of the last pass; null before the first one. */
 export function catchupSummary(): string | null {
-  return lastLine
+  return lastState.detail
+}
+
+/** The whole last-pass record, for the status payload. */
+export function catchupState(): CatchupState {
+  return { ...lastState }
 }
 
 export function _resetCatchupForTesting(): void {
   started = false
-  lastLine = null
+  lastState = { ran: false, detail: null, at: null, failed: false }
 }
 
 /** Run `python -m unified_memory.catchup --json` via the real core. */
@@ -61,15 +87,50 @@ const defaultRunner: CatchupRunner = async (cfg) =>
   })
 
 async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
+  const at = new Date().toISOString()
   try {
     const result = await runner(cfg)
-    // The JSON report ends with one line per job; keep the whole stdout tail
-    // short so a future panel/log consumer sees the verdict, not the noise.
-    lastLine = result.ok
-      ? result.output.trim().split('\n').pop() ?? null
-      : (result.error ?? 'catch-up failed').split('\n')[0]
+    if (result.ok) {
+      // The report is JSON (`{"promote":{...},"forget":{...},...}`), so the
+      // "last line" this used to keep was the whole document rendered as one
+      // unreadable line. Summarise the parts a reader asks about instead.
+      lastState = { ran: true, detail: summarize(result.output), at, failed: false }
+      return
+    }
+    lastState = {
+      ran: true,
+      detail: (result.error ?? 'catch-up failed').split('\n')[0],
+      at,
+      failed: true,
+    }
   } catch (err) {
-    lastLine = `catch-up failed: ${String(err).split('\n')[0]}`
+    lastState = { ran: true, detail: `catch-up failed: ${String(err).split('\n')[0]}`, at, failed: true }
+  }
+}
+
+/**
+ * Turn the catch-up report into one sentence.
+ *
+ * `{"jobs":{"promote":{"status":"ran"},"forget":{"status":"skipped",…}}}`
+ * becomes `promote ran · forget skipped`; anything unparseable keeps its first
+ * line, because a report we cannot read is still better than silence.
+ */
+function summarize(stdout: string): string {
+  const text = String(stdout ?? '').trim()
+  if (text === '') return 'no report'
+  try {
+    const report = JSON.parse(text) as {
+      jobs?: Record<string, { status?: string }>
+      drift?: { status?: string }
+    }
+    const parts: string[] = []
+    for (const [job, outcome] of Object.entries(report.jobs ?? {})) {
+      parts.push(`${job} ${outcome?.status ?? 'unknown'}`)
+    }
+    if (report.drift?.status) parts.push(`drift ${report.drift.status}`)
+    return parts.length > 0 ? parts.join(' · ') : 'nothing due'
+  } catch {
+    return text.split('\n').pop() ?? text
   }
 }
 

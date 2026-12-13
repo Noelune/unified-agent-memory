@@ -33,7 +33,7 @@ export interface UpdateInfo {
 }
 
 /**
- * The reconcile pass's view of the install, as the client needs it.
+ * The lifecycle pass's view of the install, as the client needs it.
  *
  * Only what the panel can draw: whether anything needs attention, the version
  * transition, and the broken artifacts by label. The full plan (with details
@@ -51,6 +51,21 @@ export interface UpgradeInfo {
 }
 
 /**
+ * The last lifecycle catch-up pass (promotion / forgetting / drift).
+ *
+ * Published because the pass has no other voice: it runs on a timer, prints to
+ * nobody, and its failure mode is "memory quietly stops being promoted". A user
+ * who can see `promote ran · forget skipped` can tell that apart from a blank
+ * field that means the pass never got a report.
+ */
+export interface CatchupInfo {
+  ran: boolean
+  detail: string | null
+  at: string | null
+  failed: boolean
+}
+
+/**
  * Build the `/status` response body.
  *
  * Always `ok: true` — this describes the host's own state, not the core's.
@@ -63,6 +78,7 @@ export function buildStatusPayload(
   stats: StatusStats | null,
   onboarding: { granted: boolean } = { granted: false },
   upgrade: UpgradeInfo | null = null,
+  catchup: CatchupInfo | null = null,
 ) {
   return {
     ok: true,
@@ -95,6 +111,9 @@ export function buildStatusPayload(
     // planned anything, which is the normal state for a few hundred ms after
     // boot — the client must render "checking", not "failed".
     upgrade: upgrade,
+    // The lifecycle pass. Null until it has produced a report; `ran:false` in a
+    // published object means "it started and has not answered yet".
+    catchup: catchup,
     index: stats ? { ok: Boolean(stats.indexOk) } : null,
     stats: stats
       ? { memories: stats.memories, vectors: stats.vectors, pending: stats.pending }

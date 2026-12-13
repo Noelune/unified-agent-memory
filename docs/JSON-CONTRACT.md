@@ -925,7 +925,7 @@ else:
 | # | 方法 | 路径 | 参数 | 成功 | 失败语义 |
 |---|---|---|---|---|---|
 | 1 | GET/HEAD | `/api/dsh-unified-agent-memory/status` | — | 200（§6） | 非 loopback → 403；非 GET/HEAD → 405 |
-| 2 | GET/HEAD | `/api/dsh-unified-agent-memory/search` | `q`（**必填**）、`hybrid=1`、`limit`（默认 8，上限 50，越界夹取） | 200 `{ok,query,count,results}` | 缺 `q`/`q` 空 → **400**；core 不可用 → **200** `{ok:false,...}` |
+| 2 | GET/HEAD | `/api/dsh-unified-agent-memory/search` | `q`（**必填**）、`hybrid=1`、`limit`（默认 8，上限 50，越界夹取、小数取整）、`asOf=YYYY-MM-DD`（Claim Ledger 时点检索；格式不符则忽略） | 200 `{ok,query,count,results}` | 缺 `q`/`q` 空 → **400**；core 不可用 → **200** `{ok:false,...}` |
 | 3 | GET/HEAD | `/api/dsh-unified-agent-memory/preview` | `view` ∈ `pending`\|`recent`\|`forgetting`\|`conflicts`（缺省 `pending`）、`limit` | 200 `{ok,view,status,count,items}` | 非法 `view` → **400**；core 不可用 → **200** `{ok:false,...}` |
 | 4 | GET/HEAD | `/api/dsh-unified-agent-memory/note` | `name`（**必填**，提交区内文件名） | 200 `{ok,name,body,reason,untrusted}` | 缺 `name` → **400**；读不到 → **200** `{ok:true, body:null, reason, untrusted:true}`；core 不可用 → **200** `{ok:false, untrusted:true}` |
 | 5 | **POST** | `/api/dsh-unified-agent-memory/dismiss` | body `{"name":"..."}` | 200 `{ok,name,reason}` | 本地校验拒 → **400**；体超 2048 字节 → **413**；`Host` 非本机或跨站 → **403**；业务拒绝 → **409**；core 不可用 → **409** |

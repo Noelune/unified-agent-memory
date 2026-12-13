@@ -193,12 +193,30 @@ The same flow in words:
 
 ## Interfaces
 
+> **argv contract (core ↔ host).** Every core subcommand that takes free text —
+> `search QUERY`, `show DOC`, `submit FACT`, `note NAME`, `accept NAME`,
+> `dismiss NAME` — must receive it as the single token AFTER a `--` terminator,
+> with every flag BEFORE it. argparse scans the whole argv for options, so a
+> bare positional beginning with `-` is consumed as a flag: `memory show -x`
+> answers "the following arguments are required: doc", and `memory search
+> --json` silently searches for nothing. The fact format this project documents
+> is one `- ` line per fact, so the `--` is load-bearing, not defensive. Numeric
+> flags are bounded the same way — `--limit 8.5` and `--limit NaN` both make
+> `type=int` exit 2 with an empty stdout, which the host cannot distinguish from
+> a crashed core. `test/argv-contract.test.ts` pins both rules.
+
 - **CLI** — `memory init|use|search|show|submit|status|embed|digest|graph|doctor|gc|scan-conflicts|verify-drift`;
   lifecycle CLIs `promoter` / `forgetter` / `catchup` (missed-run recovery)
-- **dsh plugin** — six tools: `memory_search` (`hybrid` 开启三流融合检索；可选 `format`/`budget` 控制输出形态与预算),
-  `memory_show`, `memory_submit`, `memory_status`, `memory_preview`,
+- **dsh plugin** — six tools: `memory_search` (`hybrid` 开启三流融合检索；可选 `format`/`budget` 控制输出形态与预算,
+  `asOf` 走 Claim Ledger 时点检索), `memory_show`, `memory_submit`, `memory_status`, `memory_preview`,
   `memory_setup`; startup + hourly
-  `unified_memory.catchup` replay of missed schedule runs
+  `unified_memory.catchup` replay of missed schedule runs, whose last outcome is
+  published on `/status` as `catchup: {ran, detail, at, failed}`
+- **Service requirements** — the entry declares `tools` only. `webServer` is
+  resolved through `ctx.get('webServer')` at apply time, so a profile that
+  mounts no HTTP server (`dsh-headless`: "no Host, HTTP server, Web runtime")
+  still gets every model tool and simply contributes no routes. Declaring
+  `webServer` in `inject` made the whole entry unloadable there.
 - **Update scheme** — boot-time reconcile (`upgrade.json` state vs this build:
   install when nothing recorded, repair when drifted, refresh when the version
   changed; idempotent, per-artifact) plus a declarative cleanup sweep
@@ -306,8 +324,8 @@ whole procedure can be re-run at any time without side effects.
 
 ## Compatibility
 
-- DSH `0.2.0-rc.2` / `0.2.1-rc.2` / `0.2.1-rc.3` plugin (Web and Desktop
-  profiles); Python ≥ 3.10 for
+- DSH `0.3.x` plugin (`engines.dsh` `>=0.3.0-rc.1 <0.4.0-0`; verified against
+  `0.3.0-rc.1` on Web and Desktop profiles); Python ≥ 3.10 for
   the core; SQLite FTS5 when available (substring fallback otherwise).
 - SiliconFlow embeddings: `Qwen/Qwen3-Embedding-4B`, 1024 dims (optional; API
   key in `~/.unified-memory/secrets.yaml`, permissions 0600 / user-only ACL).

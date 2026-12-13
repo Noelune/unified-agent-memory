@@ -78,12 +78,31 @@ export interface NotePayload {
   untrusted: true
 }
 
+/**
+ * Core argv for one preview view.
+ *
+ * `limit` is truncated rather than forwarded: argparse's `type=int` rejects
+ * `--limit 5.5` with exit 2 and an empty stdout, which the client cannot tell
+ * apart from a dead core. The clamp lives in `clampPreviewLimit`, but the argv
+ * builder is a public contract of its own (tests and the tool call it directly),
+ * so it protects itself instead of trusting the caller.
+ */
 export function buildPreviewArgs(view: string, limit: number): string[] {
-  return ['preview', view, '--limit', String(limit), '--json']
+  const safe = Number.isFinite(limit) && limit >= 1 ? Math.trunc(limit) : PREVIEW_LIMIT
+  return ['preview', view, '--limit', String(safe), '--json']
 }
 
+/**
+ * `memory note NAME`.
+ *
+ * `--json` comes first and the name after `--`. Submission names are file names
+ * written by other agents, so a name shaped like a flag must not be able to
+ * change what this call does; and `['note', name, '--json']` (the old shape) was
+ * already safe only by accident — argparse would consume `-x` and leave the
+ * command with no positional at all.
+ */
 export function buildNoteArgs(name: string): string[] {
-  return ['note', name, '--json']
+  return ['note', '--json', '--', String(name ?? '')]
 }
 
 /**

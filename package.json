@@ -1,6 +1,6 @@
 {
   "name": "dsh-unified-agent-memory",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Unified agent memory for DeepSeek Harness — one shared Obsidian vault for every agent (dsh, Codex, Claude, Hermes). Ships the dependency-free Python core (search/promote/adjudicate/forget), a vault template, and a dsh plugin with six tools (memory_search / memory_show / memory_submit / memory_status / memory_preview / memory_setup). · 统一 Agent 记忆系统：多 Agent 共享一个 Obsidian vault，附零依赖 Python core 与 dsh 插件。",
   "type": "module",
   "main": "lib/index.js",
@@ -59,42 +59,39 @@
     "check": "npm run typecheck && npm run drift:check && npm run sync:check && npm run test:js && npm run test && npm run test:setup && npm run build && npm run test:node && npm run drift:python"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-host-webserver": "^0.1.0-rc.6 || >=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6 || >=0.2.0-rc.1 <0.3.0-0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.5",
-    "@deepseek-ai/dsh-host-webserver": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.2",
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
     "@types/node": "^24.13.4",
-    "@types/react": "^18.3.31",
+    "@types/react": "~19.3",
+    "@types/react-dom": "~19.3",
     "esbuild": "^0.28.2",
-    "react": "^18.3.1",
+    "react": "^19.3.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.11"
   },
   "engines": {
-    "node": ">=20",
-    "dsh": "^0.1.0-rc.6 || >=0.2.0-rc.1 <0.3.0-0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
   },
   "dsh": {
     "manifestVersion": 1,
     "compatibility": {
-      "node": ">=20",
+      "node": "^24.22.3 || >=26.13.1",
       "dshReleases": {
-        "0.1.5-alpha.2": "unknown",
-        "0.1.5-rc.1": "compatible",
-        "0.1.5-rc.2": "compatible",
-        "0.2.0-rc.2": "compatible",
-        "0.2.1-rc.2": "compatible",
-        "0.2.1-rc.3": "compatible"
+        "0.3.0-rc.1": "compatible"
       }
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
+      "immediately": true,
       "inject": [],
       "platform": "web"
     }

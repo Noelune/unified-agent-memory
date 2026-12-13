@@ -15,12 +15,13 @@ when asked" and "the agent already knows". See
 
 ## Compatibility target
 
-The primary host targets are DSH `0.2.0-rc.2`, `0.2.1-rc.2` and `0.2.1-rc.3`
-(both the
-CLI/Web profile and the Desktop app's own profile), with Node.js `>=20`. Since
-DSH `0.2.0` the host validates the plugin's `@deepseek-ai/dsh*` peer ranges
-before importing it and skips a non-matching bundle entirely, so the two version
-lines are declared explicitly rather than covered by one open range. The plugin
+The primary host target is the DSH `0.3.x` line (`engines.dsh`
+`>=0.3.0-rc.1 <0.4.0-0`, verified against `0.3.0-rc.1`) on both the CLI/Web
+profile and the Desktop app's own profile, with the Node.js range that DSH
+`0.3.x` itself requires (`^24.22.3 || >=26.13.1`). The host validates the
+declared requirement before importing the plugin and skips a non-matching bundle
+entirely; when `engines.dsh` is present it alone decides and DSH peer ranges are
+ignored, so the supported line is declared explicitly rather than left open. The plugin
 keeps its tools available when optional HTTP or injection capabilities are
 absent; route registration is best-effort and returns cleanup when the host
 supports it. The automatic recall hook is registered the same way — a host

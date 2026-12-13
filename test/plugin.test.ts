@@ -106,12 +106,18 @@ function makeCtx(opts: { profile?: string } = {}) {
       }
       // `ctx.get(name)` is a Context method, not a service: Cordis answers it
       // from the service registry. Only `profileContext` is modelled, because
-      // it is the one service the plugin reads through it (the write prefix).
+      // it is the service the plugin reads through it (the write prefix).
+      //
+      // `webServer` is answered from the same `services` table: the host entry
+      // resolves it through this accessor rather than declaring it in `inject`
+      // (a profile that mounts no HTTP server must still get the tools), so a
+      // fake that returns undefined here would model a headless profile and
+      // register no routes at all.
       if (prop === 'get') {
         return (name: string) =>
           name === 'profileContext' && opts.profile !== undefined
             ? { name: opts.profile, dir: '/profiles/' + opts.profile }
-            : undefined
+            : services[name]
       }
       if (!(prop in services)) return undefined
       if (!declared.includes(prop)) {
@@ -219,15 +225,125 @@ describe('status route: corrupt core readings degrade the whole stats object', (
   })
 })
 
+/**
+ * The stats reading is cached, because `/status` is polled every 10 seconds for
+ * as long as the sidebar trigger is mounted — i.e. always, in the desktop app.
+ * Without the cache each poll spawned a fresh Python interpreter (imports, an
+ * SQLite open) on an idle machine.
+ *
+ * These tests exist because the cache is a correctness risk, not just a
+ * performance one: a wrongly-cached DEGRADATION would pin the panel to "—"
+ * until the TTL expired even after the core came up.
+ */
+describe('status route: the stats reading is cached, degradations are not', () => {
+  const PYTHON = process.env.UNIFIED_MEMORY_PYTHON ?? 'python'
+  let dirs: string[] = []
+
+  function stubCore(payload: Record<string, unknown>): string {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-stub-stats-'))
+    mkdirSync(join(dir, 'unified_memory'), { recursive: true })
+    writeFileSync(join(dir, 'unified_memory', '__init__.py'), '', 'utf8')
+    writeFileSync(
+      join(dir, 'unified_memory', 'memory.py'),
+      ['import sys', `sys.stdout.write(${JSON.stringify(JSON.stringify(payload) + '\n')})`, ''].join('\n'),
+      'utf8',
+    )
+    dirs.push(dir)
+    return dir
+  }
+
+  /** Boot the plugin against one stub core and read `/status`. */
+  async function readWith(corePath: string): Promise<Record<string, unknown>> {
+    const { ctx, routes } = makeCtx()
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', pythonPath: PYTHON, corePath })
+    const route = routes.find((r) => r.path.endsWith('/status'))!
+    const { res, out } = capture()
+    await route.handler(localReq(), res)
+    return JSON.parse(out.body)
+  }
+
+  beforeEach(() => {
+    host._resetStatsCacheForTesting()
+  })
+
+  afterEach(() => {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true })
+    dirs = []
+    host._resetStatsCacheForTesting()
+  })
+
+  it('serves the second read from the cache instead of spawning again', async () => {
+    const core = stubCore({
+      ok: true, command: 'status',
+      data: { memories: { count: 11, vectors: 3 }, index: { fts5: true }, inboxPending: 2 },
+    })
+
+    const first = await readWith(core)
+    expect(first.stats).toEqual({ memories: 11, vectors: 3, pending: 2 })
+
+    // A different stub would answer differently; the cached value must win,
+    // which is only observable if the second boot is NOT consulted.
+    const other = stubCore({
+      ok: true, command: 'status',
+      data: { memories: { count: 99, vectors: 99 }, index: { fts5: true }, inboxPending: 99 },
+    })
+    const second = await readWith(other)
+    expect(second.stats).toEqual({ memories: 11, vectors: 3, pending: 2 })
+  })
+
+  it('does NOT cache a degradation, so a recovering core is picked up', async () => {
+    // An unreadable reading must retry: caching `null` would tell the panel the
+    // core is down for the whole TTL even once it answers.
+    const broken = stubCore({ ok: true, command: 'status', data: { memories: 'n/a' } })
+    const first = await readWith(broken)
+    expect(first.stats).toBe(null)
+
+    const healthy = stubCore({
+      ok: true, command: 'status',
+      data: { memories: { count: 5, vectors: 5 }, index: { fts5: true }, inboxPending: 0 },
+    })
+    const second = await readWith(healthy)
+    expect(second.stats).toEqual({ memories: 5, vectors: 5, pending: 0 })
+  })
+})
+
 describe('host plugin contract', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
-  it('declares every service it reads off its own context', () => {
-    // The regression was tools-only here while ctx.webServer was still read.
+  it('requires only the services every profile has', () => {
+    // `tools` is universal; `webServer` is not. Declaring `webServer` made the
+    // whole entry — tools included — unloadable in `dsh-headless`, whose bundle
+    // mounts "no Host, HTTP server, Web runtime". The route registration reads
+    // it through `ctx.get('webServer')` instead, which answers undefined rather
+    // than throwing, so the tools survive in every profile.
     expect(host.inject).toContain('tools')
-    expect(host.inject).toContain('webServer')
+    expect(host.inject).not.toContain('webServer')
+  })
+
+  it('registers the tools even when the profile mounts no HTTP server', () => {
+    // The proof of the split: a context with no `webServer` at all still gets
+    // every model tool, and simply contributes no routes.
+    const tools: string[] = []
+    const ctxNoServer = new Proxy({} as Record<string, unknown>, {
+      get(_t, prop: string) {
+        if (prop === 'then') return undefined
+        if (prop === 'on') return () => () => {}
+        if (prop === 'logger') return { info: () => {}, warn: () => {} }
+        // `get` answers undefined for every service — a headless profile.
+        if (prop === 'get') return () => undefined
+        if (prop === 'inject') return () => {}
+        if (prop === 'tools') return { register: (t: { name?: string }) => { tools.push(t?.name ?? '?'); return () => {} } }
+        return undefined
+      },
+    })
+
+    expect(() => host.apply(ctxNoServer as never, { vaultPath: 'C:/tmp/vault' })).not.toThrow()
+    expect(tools).toEqual([
+      'memory_search', 'memory_show', 'memory_submit',
+      'memory_status', 'memory_preview', 'memory_setup',
+    ])
   })
 
   it('exposes a cordis plugin shape', () => {

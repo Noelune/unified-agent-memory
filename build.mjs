@@ -64,17 +64,6 @@ mkdirSync('lib', { recursive: true })
     .map((part) => part.trim().replace(/^['"]|['"]$/g, ''))
     .filter(Boolean)
 
-  const clientSource = readFileSync('src/client/index.ts', 'utf-8')
-  const clientInjectMatch = clientSource.match(
-    /export const inject[^=]*=\s*\[([^\]]*)\]/,
-  )
-  const clientInject = clientInjectMatch
-    ? clientInjectMatch[1]
-        .split(',')
-        .map((part) => part.trim().replace(/^['"]|['"]$/g, ''))
-        .filter(Boolean)
-    : []
-
   const manifest = {
     name: pkg.name,
     description: pkg.description.split(' · ')[0].trim(),
@@ -86,7 +75,13 @@ mkdirSync('lib', { recursive: true })
     },
     client: {
       platform: pkg.dsh.client.platform,
-      inject: clientInject,
+      // `dsh.client.inject` is NOT Cordis service injection — DSH documents it
+      // as "informational package-name dependencies" (dsh-package-manifest
+      // `DshClientManifest.inject`). Copying the client face's Cordis
+      // `export const inject = ['slots']` here published a service name into a
+      // field that means package names, so the two could never agree. The value
+      // comes from package.json, which is the single source of truth.
+      inject: Array.isArray(pkg.dsh.client.inject) ? pkg.dsh.client.inject : [],
     },
   }
 
@@ -148,7 +143,7 @@ const hostConfig = {
   bundle: true,
   format: 'esm',
   platform: 'node',
-  target: ['node22'],
+  target: ['node24'],
   sourcemap: true,
   external: DSH_EXTERNAL,
   logLevel: 'info',
@@ -162,7 +157,7 @@ const utilsConfig = {
   bundle: true,
   format: 'esm',
   platform: 'node',
-  target: ['node22'],
+  target: ['node24'],
   sourcemap: true,
   external: DSH_EXTERNAL,
   logLevel: 'info',

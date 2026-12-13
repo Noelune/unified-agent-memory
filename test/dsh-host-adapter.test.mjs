@@ -83,25 +83,35 @@ const TOOL_NAMES = [
  * `tools.register` and `webServer.register` are the only two services the
  * adapter touches, and both are recorded so the assertions can see exactly what
  * was registered without booting Cordis.
+ *
+ * `get(name)` mirrors Cordis' declaration-free service accessor: that is how the
+ * entry resolves `webServer` now, so a fake without it models a profile that
+ * mounts no HTTP server (and correctly registers no routes).
  */
 function makeContext() {
   const tools = []
   const routes = []
+  const services = {
+    tools: {
+      register(definition) {
+        tools.push(definition)
+        return () => {}
+      },
+    },
+    webServer: {
+      register(route) {
+        routes.push(route)
+        return () => {}
+      },
+    },
+  }
   return {
     toolsList: tools,
     routeList: routes,
     ctx: {
-      tools: {
-        register(definition) {
-          tools.push(definition)
-          return () => {}
-        },
-      },
-      webServer: {
-        register(route) {
-          routes.push(route)
-          return () => {}
-        },
+      ...services,
+      get(name) {
+        return services[name]
       },
     },
   }
@@ -121,10 +131,11 @@ function argsFor(name) {
 test('exports the Cordis plugin shape DSH requires', () => {
   assert.equal(plugin.name, 'dsh-unified-agent-memory')
   assert.equal(typeof plugin.apply, 'function')
-  // Declaring webServer here (rather than pulling it in with a nested
-  // ctx.inject) is what keeps the route half alive; a regression to the nested
-  // form fails at boot with `cannot get property "webServer" without inject`.
-  assert.deepEqual([...plugin.inject], ['tools', 'webServer'])
+  // Only `tools` is declared. `webServer` is resolved through `ctx.get()` at
+  // apply time, because declaring it made the whole entry — tools included —
+  // unloadable in profiles that mount no HTTP server (`dsh-headless` says so of
+  // itself: "no Host, HTTP server, Web runtime").
+  assert.deepEqual([...plugin.inject], ['tools'])
 })
 
 // ── Registration ────────────────────────────────────────────────────
@@ -261,15 +272,21 @@ test('clampLimit bounds the search limit into [1, 50]', () => {
 })
 
 test('buildSearchArgv only forwards known hybrid formats and positive budgets', () => {
-  assert.deepEqual(buildSearchArgv('q'), ['search', 'q', '--limit', '8'])
+  // Contract: flags precede `--`, the query is the single token after it.
+  // argparse reads every post-terminator token as positional, so this ordering
+  // is what lets a query of `--json` reach the core as a query.
+  assert.deepEqual(buildSearchArgv('q'), ['search', '--limit', '8', '--', 'q'])
   assert.deepEqual(
     buildSearchArgv('q', { limit: 3, hybrid: true, format: 'compact', budget: 500 }),
-    ['search', 'q', '--limit', '3', '--hybrid', '--format', 'compact', '--budget', '500'],
+    ['search', '--hybrid', '--format', 'compact', '--budget', '500', '--limit', '3', '--', 'q'],
   )
   // An unknown format or a non-positive budget is dropped rather than passed
   // on: argparse would exit 2 with empty stdout, which the caller reads as a
   // dead core instead of a bad argument.
-  assert.deepEqual(buildSearchArgv('q', { format: 'yaml', budget: 0 }), ['search', 'q', '--limit', '8'])
+  assert.deepEqual(buildSearchArgv('q', { format: 'yaml', budget: 0 }), ['search', '--limit', '8', '--', 'q'])
+  // `--limit 8.5` is rejected by `type=int` for the same reason, so the value
+  // is truncated rather than forwarded.
+  assert.deepEqual(buildSearchArgv('q', { limit: 8.5 }), ['search', '--limit', '8', '--', 'q'])
 })
 
 test('buildPreviewArgv validates the view and forwards json', () => {

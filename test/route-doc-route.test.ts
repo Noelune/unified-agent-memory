@@ -57,6 +57,14 @@ function makeCtx() {
   const ctx = new Proxy({} as Record<string, unknown>, {
     get(_t, prop: string) {
       if (prop === 'then') return undefined
+      if (prop === 'get') {
+        // `ctx.get(name)` is the declaration-free service accessor the host
+        // entry uses for `webServer`: Cordis answers it from the registry and
+        // returns undefined (rather than throwing) when the profile mounts no
+        // HTTP server. Serving the same table keeps these fakes faithful.
+        return (name: string) => services[name]
+      }
+
       if (!(prop in services)) return undefined
       return services[prop]
     },
@@ -135,7 +143,7 @@ describe('GET /doc', () => {
 
     expect(vi.mocked(runCore)).toHaveBeenCalledWith(
       expect.anything(),
-      ['show', 'a.md', '--json'],
+      ['show', '--json', '--', 'a.md'],
     )
   })
 

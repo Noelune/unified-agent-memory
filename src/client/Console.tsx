@@ -124,6 +124,12 @@ export interface ConsoleStatus {
   agentName?: string | null
   agentSource?: string | null
   recall?: { mode?: string | null } | null
+  /**
+   * The last lifecycle pass. Optional because a host that predates the field
+   * simply does not send it — which the health pane reads as "no row", never as
+   * "the pass did not run".
+   */
+  catchup?: { ran?: boolean; detail?: string | null; at?: string | null; failed?: boolean } | null
 }
 
 /** Anything `h()` accepts as a child. `deps.ts` exports no ReactNode type. */
@@ -538,6 +544,10 @@ function HealthTab(props: { status: ConsoleStatus | null; stats: StatsPayload })
     agentName: props.status?.agentName ?? null,
     agentSource: props.status?.agentSource ?? null,
     version: props.status?.version ?? null,
+    // The lifecycle pass's last report. Omitted by a host that does not publish
+    // it, which keeps the row out of the grid entirely rather than showing a
+    // "—" that would read as "it never ran".
+    ...(props.status?.catchup ? { catchup: props.status.catchup } : {}),
   })
   const summary = healthSummary(rows)
   const groups = splitHealth(rows)

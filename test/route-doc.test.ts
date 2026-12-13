@@ -22,16 +22,19 @@ import { DOC_PATH, buildDocArgs, shapeDocResult } from '../src/route-doc.ts'
 
 describe('buildDocArgs', () => {
   it('reads a note through show, in JSON mode', () => {
-    expect(buildDocArgs('我的偏好摘要.md')).toEqual(['show', '我的偏好摘要.md', '--json'])
+    expect(buildDocArgs('我的偏好摘要.md')).toEqual(['show', '--json', '--', '我的偏好摘要.md'])
   })
 
   it('passes the name as ONE argv element, so a space cannot split it', () => {
     // runCore uses execFile, never a shell — but the name still has to arrive as
     // a single argument, and a test that only ever passes a CJK filename with no
     // space would not notice a `join(' ')` regression.
+    // ``--json`` is a flag and must precede the terminator; the name is the one
+    // token after it. A `join(' ')` regression would split the name, so the
+    // length and the exact last element are both pinned.
     const args = buildDocArgs('note draft.md')
-    expect(args).toHaveLength(3)
-    expect(args[1]).toBe('note draft.md')
+    expect(args).toEqual(['show', '--json', '--', 'note draft.md'])
+    expect(args[args.length - 1]).toBe('note draft.md')
   })
 })
 

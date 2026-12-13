@@ -47,6 +47,19 @@ export interface StatusPayload {
     timeoutMs?: number
     instructions?: boolean
   }
+  /**
+   * The last lifecycle catch-up pass.
+   *
+   * Its absence (null/undefined) and `ran: false` mean different things: the
+   * former is a host too old to report, the latter a pass that has started but
+   * has not answered yet. The health pane prints "—" vs "检查中".
+   */
+  catchup?: {
+    ran?: boolean
+    detail?: string | null
+    at?: string | null
+    failed?: boolean
+  } | null
   index?: { ok: boolean } | null
   stats?: { memories: number; vectors: number; pending: number } | null
 }

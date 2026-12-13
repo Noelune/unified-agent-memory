@@ -114,8 +114,8 @@ function toRecallMode(value: unknown, fallback: RecallMode): RecallMode {
 // ── Configuration ───────────────────────────────────────────────────
 
 /**
- * Path of the core's own config file, mirroring `CONFIG_PATH` in
- * `core/unified_memory/common.py` (`Path.home() / ".unified-memory.yaml"`).
+ * Path of the core's own config file, mirroring `CONFIG_PATH` in the core's
+ * `infra/config.py` (`Path.home() / ".unified-memory.yaml"`).
  *
  * The plugin needs this because the core resolves the vault from THREE places,
  * in this order: `UNIFIED_MEMORY_VAULT`, then the `vault:` key in this file,
@@ -131,7 +131,7 @@ export const CORE_CONFIG_PATH = join(homedir(), '.unified-memory.yaml')
  * Read the `vault:` key from the core's config file, or '' when absent.
  *
  * Deliberately a tiny `key: value` parse rather than a YAML library: this is
- * the same subset `parse_config()` in common.py accepts, the plugin has no YAML
+ * the same subset the core's `parse_config()` accepts, the plugin has no YAML
  * dependency, and a malformed file must degrade to "no vault here" instead of
  * throwing during plugin load.
  */
@@ -279,6 +279,11 @@ export function checkVaultHealth(cfg: PluginConfig): string | null {
  *
  * Accepts built-in short ids (index, prefs, env, rules, tools, ui, coord) or a
  * single note name (no path separators), with or without the `.md` suffix.
+ *
+ * This is a cheap pre-filter, not the authority: the core resolves the name
+ * against the real vault and answers `invalid-name` / `not-found` itself. Its
+ * job is to keep an obviously hostile shape (`../../etc/passwd`) from spawning
+ * a process, and to turn a typo into a sentence that lists the valid ids.
  */
 export function validateDocId(doc: string): { valid: true } | { valid: false; error: string } {
   if (BUILTIN_DOCS.test(doc) || isNoteName(doc)) {
@@ -292,13 +297,43 @@ export function validateDocId(doc: string): { valid: true } | { valid: false; er
   }
 }
 
+
+/**
+ * Turn a caller-supplied value into one argv token that argparse can only read
+ * as a VALUE, never as a flag.
+ *
+ * Every core subcommand takes a free-text positional (`search QUERY`,
+ * `show DOC`, `submit FACT` …). argparse scans the whole argv for options, so a
+ * token that begins with `-` is consumed as a flag no matter where it sits in
+ * the command line: `memory show -x` dies with "the following arguments are
+ * required: doc", and `memory search -- --json` is the only spelling that
+ * works. Both of those were live bugs — the tool reported an empty failure for
+ * a perfectly ordinary query beginning with a dash.
+ *
+ * The `--` terminator is the fix, but it has to be emitted by the caller right
+ * before the positional (argparse treats every token AFTER `--` as positional,
+ * so flags must precede it). These helpers exist so no call site can forget:
+ * `positional()` for the token itself, and the argv builders below place it.
+ */
+export function positional(value: string): string {
+  return String(value ?? '')
+}
+
 // ── Search limit helper ──────────────────────────────────────────────
 
 /**
  * Clamp a search limit into the valid range [1, 50].
+ *
+ * `Number('')` is 0 and `Number(null)` is 0, so an absent value is rejected
+ * before coercion; `Math.trunc` is applied because argparse's `type=int`
+ * refuses `--limit 8.5` outright (exit 2, empty stdout, indistinguishable from
+ * a dead core). The old version passed the float straight through.
  */
 export function clampLimit(raw: unknown, fallback = 8): number {
-  return Math.min(Math.max(1, Number(raw ?? fallback)), 50)
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(Math.max(1, Math.trunc(n)), 50)
 }
 
 // ── Search argv builder ──────────────────────────────────────────────
@@ -308,27 +343,42 @@ export interface SearchOptions {
   hybrid?: boolean
   format?: string
   budget?: number
+  /** Route the query to the optional remote index instead of the local one. */
+  remote?: boolean
+  /** `YYYY-MM-DD`: query the Claim Ledger for what memory believed then. */
+  asOf?: string
 }
 
 /** Valid hybrid `--format` values (mirrors core search.py FORMATS). */
 const HYBRID_FORMATS = new Set(['full', 'compact', 'narrative'])
 
+/** The only date shape `--as-of` accepts. */
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+
 /**
  * Build the argv for `memory search` from structured options.
  *
- * Pure and side-effect free so the CLI contract is unit-testable without
- * spawning the Python core. `--remote` is appended separately by the caller
- * (it needs no validation here).
+ * Every flag is emitted BEFORE the `--` terminator and the query goes after it.
+ * That ordering is not cosmetic: argparse treats every token following `--` as
+ * positional, so `['search', q, '--limit', '8']` worked only because the query
+ * happened to come first and not start with a dash. A query of `--json` was
+ * consumed as the flag itself and the call failed with no output at all.
+ *
+ * Values are filtered rather than forwarded blind — `--limit 8.5` and
+ * `--as-of nonsense` both make argparse exit 2, which the plugin cannot tell
+ * apart from a crashed core.
  */
 export function buildSearchArgv(query: string, opts: SearchOptions = {}): string[] {
-  const argv = ['search', query, '--limit', String(clampLimit(opts.limit))]
+  const argv = ['search']
+  if (opts.asOf && ISO_DATE.test(opts.asOf)) argv.push('--as-of', opts.asOf)
   if (opts.hybrid) argv.push('--hybrid')
-  if (opts.format && HYBRID_FORMATS.has(opts.format)) {
-    argv.push('--format', opts.format)
+  if (opts.format && HYBRID_FORMATS.has(opts.format)) argv.push('--format', opts.format)
+  if (typeof opts.budget === 'number' && Number.isFinite(opts.budget) && opts.budget > 0) {
+    argv.push('--budget', String(Math.trunc(opts.budget)))
   }
-  if (typeof opts.budget === 'number' && opts.budget > 0) {
-    argv.push('--budget', String(opts.budget))
-  }
+  if (opts.remote) argv.push('--remote')
+  argv.push('--limit', String(clampLimit(opts.limit)))
+  argv.push('--', positional(query))
   return argv
 }
 
@@ -337,12 +387,46 @@ export function buildSearchArgv(query: string, opts: SearchOptions = {}): string
 /**
  * Build the argv for `memory submit`.
  *
- * Pure and side-effect free, mirroring buildSearchArgv/buildPreviewArgv. The
- * `--agent` value is the submission file's prefix, so it decides who the facts
- * are attributed to: it must come from config rather than be hardcoded.
+ * The fact is free text and, in this project's own documented format, starts
+ * with `- ` on every line — which argparse reads as an option and rejects.
+ * Emitting it after `--` is what makes the documented fact shape usable at all.
+ * `--agent` is the submission's file prefix, so it decides who the facts are
+ * attributed to and must come from config, never be hardcoded.
  */
 export function buildSubmitArgv(cfg: PluginConfig, fact: string): string[] {
-  return ['submit', fact, '--agent', cfg.agentName || 'dsh']
+  return ['submit', '--agent', cfg.agentName || 'dsh', '--', positional(fact)]
+}
+
+// ── Show / note argv builders ───────────────────────────────────────
+
+/**
+ * `memory show DOC`.
+ *
+ * A document id is a caller-supplied positional; a bare `-x` made argparse
+ * answer "the following arguments are required: doc" and exit 2 with empty
+ * stdout. Placed after `--` so any name shape reaches the core and is judged
+ * there, against a real note, instead of being judged by argparse.
+ *
+ * `json` is the tool's path: without it the core prints a miss on stderr and
+ * exits 1, which reaches the model as an empty failure. With it the miss is an
+ * exit-0 envelope carrying `reason`, so the model learns what went wrong.
+ */
+export function buildShowArgv(doc: string, opts: { json?: boolean } = {}): string[] {
+  const argv = ['show']
+  if (opts.json) argv.push('--json')
+  argv.push('--', positional(doc))
+  return argv
+}
+
+/**
+ * `memory note NAME`.
+ *
+ * Submission names are file names written by other agents; none should be able
+ * to change what this call means. `--json` goes first for the same reason every
+ * other builder puts flags before `--`.
+ */
+export function buildNoteArgv(name: string): string[] {
+  return ['note', '--json', '--', positional(name)]
 }
 
 // ── Preview argv builder ─────────────────────────────────────────────
@@ -354,7 +438,9 @@ const PREVIEW_VIEWS = new Set(['pending', 'conflicts', 'forgetting', 'recent'])
  * Build the argv for `memory preview` from a view name.
  *
  * Pure and side-effect free, mirroring buildSearchArgv, so the CLI contract is
- * unit-testable without spawning the Python core.
+ * unit-testable without spawning the Python core. An unknown view throws here
+ * rather than reaching argparse, which would exit 2 with empty stdout and make
+ * a typo look like a dead core.
  */
 export function buildPreviewArgv(view: string, opts: { limit?: number; json?: boolean } = {}): string[] {
   if (!PREVIEW_VIEWS.has(view)) {
@@ -362,7 +448,8 @@ export function buildPreviewArgv(view: string, opts: { limit?: number; json?: bo
       `unknown view "${view}" — choose from ${[...PREVIEW_VIEWS].join(', ')}`,
     )
   }
-  const argv = ['preview', view, '--limit', String(opts.limit ?? 20)]
+  const limit = clampLimit(opts.limit ?? 20, 20)
+  const argv = ['preview', view, '--limit', String(limit)]
   if (opts.json) argv.push('--json')
   return argv
 }
