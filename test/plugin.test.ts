@@ -71,6 +71,10 @@ function makeCtx(opts: { profile?: string } = {}) {
   const routes: FakeRoute[] = []
   const events: Array<{ event: string; handler: unknown }> = []
   const warnings: string[] = []
+  /** Disposers returned by `ctx.effect` callbacks, in registration order. */
+  const effects: Array<() => void> = []
+  /** Route paths whose disposer actually ran. */
+  const disposed: string[] = []
 
   const services: Record<string, unknown> = {
     tools: {
@@ -82,7 +86,7 @@ function makeCtx(opts: { profile?: string } = {}) {
     webServer: {
       register: (route: FakeRoute) => {
         routes.push(route)
-        return () => {}
+        return () => { disposed.push(route.path) }
       },
     },
   }
@@ -103,6 +107,17 @@ function makeCtx(opts: { profile?: string } = {}) {
       }
       if (prop === 'logger') {
         return { warn: (message: string) => { warnings.push(message) } }
+      }
+      // `ctx.effect(fn, label)` is a Context member, like `on`: it runs `fn`
+      // immediately and keeps whatever disposer `fn` returns, calling it when
+      // the fiber is disposed. Modelling it is what lets a test observe that
+      // the plugin actually hands its HTTP route disposers to cordis.
+      if (prop === 'effect') {
+        return (fn: () => (() => void) | void, _label?: string) => {
+          const disposer = fn()
+          if (typeof disposer === 'function') effects.push(disposer)
+          return () => {}
+        }
       }
       // `ctx.get(name)` is a Context method, not a service: Cordis answers it
       // from the service registry. Only `profileContext` is modelled, because
@@ -127,7 +142,7 @@ function makeCtx(opts: { profile?: string } = {}) {
     },
   })
 
-  return { ctx, tools, routes, events, warnings }
+  return { ctx, tools, routes, events, warnings, effects, disposed }
 }
 
 function capture() {
@@ -450,6 +465,24 @@ describe('host plugin contract', () => {
     // the HOST's plugin manager to install the newer version the sidebar badge
     // found. No pnpm here, and `unsupported` when the host has no manager.
     expect(byPath.get('/api/dsh-unified-agent-memory/update')).toBe('exact')
+  })
+
+  it('hands every route disposer to the fiber, so a reload cannot duplicate them', () => {
+    // Real regression: the disposers returned by `webServer.register()` were
+    // discarded. The webserver keeps an exact route until its own disposer
+    // runs, so the next load of this plugin registered the same path twice and
+    // the entry died with
+    //   webserver: duplicate exact route "/api/dsh-unified-agent-memory/status"
+    // From the outside that is an upgrade that installs and then never appears.
+    const { ctx, routes, effects, disposed } = makeCtx()
+
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
+    expect(routes).toHaveLength(11)
+
+    // Cordis calls each effect disposer when the fiber is disposed.
+    for (const dispose of effects) dispose()
+
+    expect(new Set(disposed)).toEqual(new Set(routes.map((route) => route.path)))
   })
 
   it('answers a loopback GET with the status payload', async () => {

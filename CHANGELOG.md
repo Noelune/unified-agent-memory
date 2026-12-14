@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.14.1] — 2026-12-14 — 修：升级插件后整条插件不再激活
+
+### Fixed — 热替换/升级时 HTTP 路由重复注册，插件静默不激活
+
+实测路径：把已安装的旧版本换成新版本后，宿主报
+
+```
+dsh: warning: 1 entry did not activate
+dsh-unified-agent-memory: Error: webserver: duplicate exact route "/api/dsh-unified-agent-memory/status"
+```
+
+插件于是完全不加载，六个工具全部消失；禁用再启用也没用，只有重启 DSH 才能恢复。
+
+- **根因**：`webServer.register()` 返回一个 disposer，代码把它丢掉了，注释还写着
+  「cordis 会在 fiber 释放时自动清理」。它不会——路由一直留在 webserver 的注册表里，
+  直到那个 disposer 被调用。于是插件第二次加载时把同一个 exact 路径又注册一遍，
+  宿主判定重复并让整个条目激活失败。
+- **修法**：新增 `registerRoute()`，把每个 disposer 通过 `ctx.effect()` 绑到本插件
+  的 fiber 上，卸载时对称地注销。`ctx.effect` 用类型守卫读取，测试里那种只提供
+  `webServer` 的最小上下文仍然能注册路由。
+- **回归测试**：`test/plugin.test.ts` 新增
+  「hands every route disposer to the fiber, so a reload cannot duplicate them」，
+  模拟 fiber 释放后断言 11 条路由全部注销。测试用的假上下文补上了 `ctx.effect`。
+
+对用户的影响：在此之前，**任何**通过插件管理器升级本插件的操作都会让记忆工具消失，
+直到重启应用。0.14.1 起升级即可直接生效。
+
 ## [0.14.0] — 2026-12-14 — DSH 0.3.x 适配
 
 ### Changed — 只支持 DSH `0.3.x`，对齐 0.3.0-rc.1 的宿主契约

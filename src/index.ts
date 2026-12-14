@@ -308,8 +308,32 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   // ---- HTTP status route consumed by the browser client half ----
   // client-ui.js polls it for configuration and health data. register() returns
-  // a disposer; cordis drops it when this plugin's fiber is disposed.
-  webServer.register({
+  // a disposer, and it MUST be handed to cordis explicitly.
+  //
+  // This used to be discarded, on the assumption that the host would clean the
+  // route up when the fiber was disposed. It does not: the route lives in the
+  // webserver's registry until its own disposer runs, so the next load of this
+  // plugin registered the same exact path a second time and the whole entry
+  // failed to activate with
+  //   webserver: duplicate exact route "/api/dsh-unified-agent-memory/status"
+  // — which is exactly what a plugin upgrade looks like from the outside: the
+  // new version installs, then never appears, and memory tools vanish.
+  // Tying each disposer to this fiber via ctx.effect makes unload symmetrical.
+  const registerRoute = (route: StatusRoute): void => {
+    const dispose = webServer.register(route)
+    if (typeof dispose !== 'function') return
+    // `effect` belongs to the full Cordis context. Guarded rather than assumed:
+    // the minimal contexts the route tests build expose `webServer` and nothing
+    // else, and a host that cannot bind the disposer must still get its routes.
+    const effect = (ctx as unknown as {
+      effect?: (fn: () => () => void, label?: string) => unknown
+    }).effect
+    if (typeof effect === 'function') {
+      effect.call(ctx, () => dispose, `memory: route ${route.path}`)
+    }
+  }
+
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -357,7 +381,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // ---- HTTP search route consumed by the browser client half ----
   // Read-only retrieval over the canonical notes; the panel renders the
   // results. Registered after /status so the status endpoint stays untouched.
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -399,7 +423,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // a typo would send an operator looking at the wrong thing. 400 says "your
   // request was wrong"; `limit` is likewise clamped here, since a non-numeric or
   // non-positive value would also trip argparse.
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -427,7 +451,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   })
 
   // ---- HTTP note route: one submission's body, by name ----
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -461,7 +485,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // its own route rather than a flag on /note: the two reads have different
   // name spaces, and a shared endpoint would have to guess which one a caller
   // meant. Read-only like /search and /preview — `guard`, never `guardWrite`.
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -499,7 +523,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // exact path never routes through the host's /api auth), the name whitelisted
   // before the core is spawned, and status 200/409 chosen by the core's business
   // answer rather than by whether the process exited cleanly.
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -541,7 +565,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // other two writes. `跳过` is refused at the parser: it dequeues the entry
   // and suppresses the fact forever, which is not something a button should be
   // able to do under the name "skip".
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -593,7 +617,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // exact route never reaches the host's `/api` prefix auth, so loopback alone
   // would let a hostile page drive it (CSRF / DNS rebinding). Cross-site → 403
   // before the core is ever spawned.
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -637,7 +661,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // unconfigured, missing or crashed is NOT a server fault here — this is a
   // dashboard feed, so it degrades to 200 + `{ok:false}` exactly as /preview
   // does, and the panel renders "no figures" instead of an error banner.
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -674,7 +698,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // The payload is answered 200 even when the core is unreachable — `status`
   // carries that, and `issues: []` with `status: 'unavailable'` is emphatically
   // not the same thing as a clean bill, which the pane renders as "未读取到".
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -708,7 +732,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // the only decision it could accept is "which version", and the answer to that
   // is whatever the updater's last registry read says. A caller-supplied version
   // would be a way to install an arbitrary package under this plugin's name.
-  webServer.register({
+  registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
