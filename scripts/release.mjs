@@ -37,6 +37,17 @@ const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf-8'))
 const version = pkg.version
 const tag = `v${version}`
 
+/**
+ * How to invoke npm without a shell.
+ *
+ * `execFileSync('npm', ...)` fails on Windows twice over: the executable is
+ * `npm.cmd`, and since Node 18.20/20.12 spawning a `.cmd` without a shell
+ * throws EINVAL. `npm_execpath` is npm's own CLI path, set by npm itself, so
+ * running it through the current Node binary works on every platform and keeps
+ * each argument unquoted — a tag message containing spaces stays one argument.
+ */
+const NPM_CLI = process.env.npm_execpath
+
 function run(cmd, args, opts = {}) {
   const printable = [cmd, ...args].join(' ')
   if (!PERFORM) {
@@ -53,6 +64,22 @@ function run(cmd, args, opts = {}) {
 
 function capture(cmd, args) {
   return execFileSync(cmd, args, { cwd: ROOT, encoding: 'utf8' }).trim()
+}
+
+/** Run an npm subcommand through the CLI that invoked this script. */
+function runNpm(args, opts = {}) {
+  if (!NPM_CLI) {
+    fail('npm_execpath is unset — run this through `npm run release`, not bare node')
+  }
+  return run(process.execPath, [NPM_CLI, ...args], opts)
+}
+
+function captureNpm(args) {
+  if (!NPM_CLI) return ''
+  return execFileSync(process.execPath, [NPM_CLI, ...args], {
+    cwd: ROOT,
+    encoding: 'utf8',
+  }).trim()
 }
 
 function fail(message) {
@@ -84,7 +111,7 @@ if (!changelog.includes(`## [${version}]`)) {
 if (!SKIP_PUBLISH) {
   const published = (() => {
     try {
-      return capture('npm', ['view', pkg.name, 'versions', '--json'])
+      return captureNpm(['view', pkg.name, 'versions', '--json'])
     } catch {
       return '[]'
     }
@@ -97,7 +124,7 @@ if (!SKIP_PUBLISH) {
 // ── 2. Build ────────────────────────────────────────────────────────
 
 console.log('build')
-run('npm', ['run', 'build'])
+runNpm(['run', 'build'])
 
 // ── 3. Tag and push ─────────────────────────────────────────────────
 
@@ -119,7 +146,7 @@ if (SKIP_PUBLISH) {
   console.log('\npublish skipped (--no-publish)')
 } else {
   console.log('publish')
-  run('npm', ['publish', '--access', 'public'])
+  runNpm(['publish', '--access', 'public'])
 }
 
 if (!PERFORM) {
@@ -133,7 +160,7 @@ if (!SKIP_PUBLISH) {
   // npm's replication is not instant; a few seconds is normally enough.
   let latest = ''
   for (let attempt = 0; attempt < 10; attempt++) {
-    latest = capture('npm', ['view', pkg.name, 'version'])
+    latest = captureNpm(['view', pkg.name, 'version'])
     if (latest === version) break
     await new Promise((r) => setTimeout(r, 3000))
   }
