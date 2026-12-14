@@ -323,3 +323,26 @@ and moved install directories all follow automatically. Design notes:
   section, takes a backup, uses atomic replacement, and supports `rollback`.
   It never edits canonical vault notes, sessions, credentials, or arbitrary
   runtime configuration.
+
+### Releasing (maintainers)
+
+`0.10.0`–`0.13.0` were tagged locally but never pushed, and `0.13.0` never
+reached npm, so `latest` sat on `0.12.0` while the README pointed `0.2.x` users
+at a version the registry did not have. Every step was manual and each was
+individually skippable, which is exactly how that happened.
+
+Use the release script instead of doing it by hand:
+
+```sh
+npm run release -- --dry-run   # print the plan, change nothing
+npm run release -- --yes       # build, tag, push commit + tag, publish, verify
+```
+
+It refuses to run on a dirty tree, off `main`, when `CHANGELOG.md` has no
+`## [<version>]` section, or when the version is already on npm — the four ways
+this went wrong before. After publishing it polls the registry until `latest`
+reports the new version, so a silent `202 Accepted` cannot pass as success.
+
+Publishing needs a one-time password: npm asks for it on every publish even
+after `npm login`, so run the publish step in an interactive terminal and
+complete the browser prompt it prints. `--no-publish` stops after the tag push.
