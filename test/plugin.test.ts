@@ -485,6 +485,80 @@ describe('host plugin contract', () => {
     expect(new Set(disposed)).toEqual(new Set(routes.map((route) => route.path)))
   })
 
+  it('mounts the HTTP routes when webServer becomes active after apply', () => {
+    // Real regression (0.14.1 on DSH 0.3.0-rc.2): the HTTP server binds
+    // asynchronously, so ctx.get('webServer') at apply() time answered
+    // undefined and the early return skipped route registration for the whole
+    // session. Tools and recall stayed registered, but every panel request
+    // fell through to the host /api prefix (401) and the panel said
+    // "记忆核心暂不可用". Waiting through ctx.inject(['webServer']) must mount
+    // the routes as soon as the service appears.
+    const tools: string[] = []
+    const routes: FakeRoute[] = []
+    const disposed: string[] = []
+    const effects: Array<() => void> = []
+    const deferred: Array<(child: Record<string, unknown>) => void> = []
+    let webServerAvailable = false
+    const webServer = {
+      register: (route: FakeRoute) => {
+        routes.push(route)
+        return () => { disposed.push(route.path) }
+      },
+    }
+    const makeEffect = () => (fn: () => (() => void) | void) => {
+      const disposer = fn()
+      if (typeof disposer === 'function') effects.push(disposer)
+      return () => {}
+    }
+    const ctx = new Proxy({} as Record<string, unknown>, {
+      get(_t, prop: string) {
+        if (prop === 'then') return undefined
+        if (prop === 'on') return () => () => {}
+        if (prop === 'logger') return { info: () => {}, warn: () => {} }
+        if (prop === 'effect') return makeEffect()
+        if (prop === 'get') {
+          return (name: string) => (name === 'webServer' && webServerAvailable ? webServer : undefined)
+        }
+        if (prop === 'inject') {
+          return (deps: string[], apply: (child: Record<string, unknown>) => void) => {
+            if (deps.includes('webServer')) deferred.push(apply)
+            return {}
+          }
+        }
+        if (prop === 'tools') {
+          return { register: (t: { name?: string }) => { tools.push(t?.name ?? '?'); return () => {} } }
+        }
+        return undefined
+      },
+    })
+
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
+
+    // Tools register either way; at apply time the server is not there yet.
+    expect(tools).toContain('memory_status')
+    expect(routes).toHaveLength(0)
+    expect(deferred).toHaveLength(1)
+
+    // The server finishes binding and the injected child context activates.
+    webServerAvailable = true
+    const child = new Proxy({} as Record<string, unknown>, {
+      get(_t, prop: string) {
+        if (prop === 'then') return undefined
+        if (prop === 'webServer') return webServer
+        if (prop === 'get') return (name: string) => (name === 'webServer' ? webServer : undefined)
+        if (prop === 'effect') return makeEffect()
+        return undefined
+      },
+    })
+    for (const apply of deferred) apply(child)
+
+    expect(routes).toHaveLength(11)
+    expect(routes.map((route) => route.path)).toContain('/api/dsh-unified-agent-memory/preview')
+    // The disposers belong to the child fiber, so a reload cannot duplicate.
+    for (const dispose of effects) dispose()
+    expect(new Set(disposed)).toEqual(new Set(routes.map((route) => route.path)))
+  })
+
   it('answers a loopback GET with the status payload', async () => {
     const { ctx, routes } = makeCtx()
     host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', pythonPath: 'python' })

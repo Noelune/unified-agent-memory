@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.14.2] — 2026-12-15 — 修：webServer 异步启动时面板路由没注册
+
+### Fixed — 面板「裁决队列读不到，记忆核心暂不可用」
+
+实测：模型工具、自动召回、cron 都正常，但面板显示「裁决队列读不到，记忆核心暂不可用」，
+直接请求 `/api/dsh-unified-agent-memory/preview?view=conflicts&limit=20` 返回 401
+（落到了宿主 `/api` 前缀的鉴权，而不是插件路由）。
+
+- **根因**：DSH 0.3.x 的 webServer 是异步 `listen` 后才变为 ACTIVE 的服务。插件 `apply()`
+  只 `inject: ['tools']`，启动时同步调用 `ctx.get('webServer')` 经常拿到 `undefined`，
+  命中 `no webServer … browser panel is not mounted` 的提前 `return`——六个工具和召回照常
+  注册，但 11 条 `/api/dsh-unified-agent-memory/*` 路由整场都没挂上。
+- **修法**：把路由注册收进 `mountRoutes(webServer, hostCtx)`；`ctx.get('webServer')`
+  可用就立即挂，否则用 `ctx.inject(['webServer'], child => mountRoutes(child.webServer, child))`
+  等服务就绪后再挂（无 HTTP 的 profile 子 fiber 保持 pending，工具不受影响）。
+  路由 disposer 仍通过 `ctx.effect` 绑在各自 fiber 上，热重载不会重复注册。
+- **回归测试**：`test/plugin.test.ts` 新增
+  「mounts the HTTP routes when webServer becomes active after apply」，
+  模拟 apply 时 `ctx.get` 返回 undefined、之后 webServer 才可用，断言 11 条路由挂上且释放对称。
+
 ## [0.14.1] — 2026-12-14 — 修：升级插件后整条插件不再激活
 
 ### Fixed — 热替换/升级时 HTTP 路由重复注册，插件静默不激活

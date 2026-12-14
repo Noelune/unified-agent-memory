@@ -101,6 +101,14 @@ export const name = 'dsh-unified-agent-memory'
  * at apply time (see {@link apply}), which answers undefined instead of
  * throwing when the service is absent. The tools register either way.
  *
+ * `ctx.get('webServer')` only answers while the webServer fiber is ACTIVE.
+ * DSH 0.3.x binds the HTTP server asynchronously, so at apply() time the
+ * service can still be PENDING — the accessor answers undefined, which used
+ * to skip route registration for the whole session (tools fine, panel 401).
+ * When that happens, apply() now waits through `ctx.inject(['webServer'], …)`
+ * and mounts the routes once the service becomes active; a profile that
+ * never provides it simply keeps the child fiber pending.
+ *
  * A previous comment in this file claimed the opposite — that `webServer` had
  * to be declared because reading it through a nested `ctx.inject(...)` callback
  * threw `cannot get property "webServer" without inject`. That throw was real,
@@ -290,24 +298,29 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // (dsh-headless) must still get the tools, and `ctx.get` answers undefined
   // where `ctx.webServer` would throw. Everything below is the browser panel's
   // transport, so its absence means "no panel", never "no memory system".
-  const webServer = (ctx as unknown as {
-    get?: (name: string) => unknown
-  }).get?.call(ctx, 'webServer') as
-    | { register: (route: StatusRoute) => () => void }
-    | undefined
-
-  if (!webServer || typeof webServer.register !== 'function') {
-    // One line, and only when the host is actually there to log it: a headless
-    // run is a normal configuration, not a degradation worth shouting about.
-    ctx.logger?.info?.(
-      '[dsh-unified-agent-memory] no webServer in this profile — model tools and ' +
-      'automatic recall are active, the browser panel is not mounted',
-    )
-    return
+  //
+  // `ctx.get('webServer')` only answers while the webServer fiber is ACTIVE.
+  // DSH 0.3.x binds the HTTP server asynchronously, so at this plugin's apply()
+  // time the service is commonly still PENDING: the call returned undefined and
+  // the old early return skipped route registration for the whole session. The
+  // model tools stayed registered (they do not need webServer) while every
+  // /api/dsh-unified-agent-memory/* request fell through to the host /api
+  // prefix (401) and the panel showed "记忆核心暂不可用". So wait for the
+  // service through cordis' optional inject when it is not active yet; a
+  // profile that never mounts it simply keeps the child fiber pending and
+  // still gets the tools.
+  type WebServerLike = { register: (route: StatusRoute) => (() => void) | void }
+  const readWebServer = (target: unknown): WebServerLike | undefined => {
+    const get = (target as { get?: (name: string) => unknown } | undefined)?.get
+    const value = typeof get === 'function' ? get.call(target, 'webServer') : undefined
+    return value && typeof (value as WebServerLike).register === 'function'
+      ? value as WebServerLike
+      : undefined
   }
 
-  // ---- HTTP status route consumed by the browser client half ----
-  // client-ui.js polls it for configuration and health data. register() returns
+  // ---- HTTP routes consumed by the browser client half ----
+  // client-ui.js polls /status for configuration and health data, and reads
+  // preview/search/doctor/stats/doc/note from the same base. register() returns
   // a disposer, and it MUST be handed to cordis explicitly.
   //
   // This used to be discarded, on the assumption that the host would clean the
@@ -319,21 +332,22 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // — which is exactly what a plugin upgrade looks like from the outside: the
   // new version installs, then never appears, and memory tools vanish.
   // Tying each disposer to this fiber via ctx.effect makes unload symmetrical.
-  const registerRoute = (route: StatusRoute): void => {
-    const dispose = webServer.register(route)
-    if (typeof dispose !== 'function') return
-    // `effect` belongs to the full Cordis context. Guarded rather than assumed:
-    // the minimal contexts the route tests build expose `webServer` and nothing
-    // else, and a host that cannot bind the disposer must still get its routes.
-    const effect = (ctx as unknown as {
-      effect?: (fn: () => () => void, label?: string) => unknown
-    }).effect
-    if (typeof effect === 'function') {
-      effect.call(ctx, () => dispose, `memory: route ${route.path}`)
+  const mountRoutes = (webServer: WebServerLike, hostCtx: unknown): void => {
+    const registerRoute = (route: StatusRoute): void => {
+      const dispose = webServer.register(route)
+      if (typeof dispose !== 'function') return
+      // `effect` belongs to the full Cordis context. Guarded rather than assumed:
+      // the minimal contexts the route tests build expose `webServer` and nothing
+      // else, and a host that cannot bind the disposer must still get its routes.
+      const effect = (hostCtx as {
+        effect?: (fn: () => () => void, label?: string) => unknown
+      }).effect
+      if (typeof effect === 'function') {
+        effect.call(hostCtx, () => dispose, `memory: route ${route.path}`)
+      }
     }
-  }
 
-  registerRoute({
+    registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
     // it now answers 503 unless a live Peer authenticated the request. These
@@ -765,6 +779,26 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       })()
     },
   })
+  }
+
+  const webServer = readWebServer(ctx)
+  if (webServer) {
+    mountRoutes(webServer, ctx)
+  } else if (typeof self.inject === 'function') {
+    // Child context: read the service from IT (it declares webServer in its
+    // inject list); reading child.webServer off the outer ctx would throw.
+    self.inject(['webServer'], (child) => {
+      const late = readWebServer(child)
+      if (late) mountRoutes(late, child)
+    })
+  } else {
+    // One line, and only when the host is actually there to log it: a headless
+    // run is a normal configuration, not a degradation worth shouting about.
+    ctx.logger?.info?.(
+      '[dsh-unified-agent-memory] no webServer in this profile — model tools and ' +
+      'automatic recall are active, the browser panel is not mounted',
+    )
+  }
 }
 
 export type { PluginConfig } from './types.ts'
