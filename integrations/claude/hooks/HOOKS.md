@@ -31,7 +31,7 @@ python setup/setup.py hooks --remove # 摘除我们的三条钩子（不动你�
      compact 后重注入是特性不是浪费（包很小，≤2400 字符预算）。
    - UserPromptSubmit 带 `"timeout": 30`（秒）；SessionEnd 带 `"async": true`
      （官方文档：SessionEnd 全体钩子共享 1.5s 预算，async 不阻塞退出）。
-   - 为什么用 exec 形式（`command` + `args` 数组）而不是 shell 字符串：
+   - 为什么用 command 形式（`type: "command"` + `command` + `args` 数组）而不是 shell 字符串：
      免引号转义，Windows 上 Git Bash 与 cmd 的引号差异全部绕开。
 3. **设环境变量**（用户级，Claude Code 启动时继承）：
    - `UNIFIED_MEMORY_VAULT`：vault 绝对路径（core 既有约定；未设时回落到

@@ -540,6 +540,9 @@ else:
 | 值 | 含义 |
 |---|---|
 | `conflicts` | 该提交里有事实与记忆冲突。**不晋升、也不归档**：冲突需要人先裁决，把文件移进 `已处理/` 会让「等你裁决」和「已处理」看起来一样。冲突条目此时已进入 §5.3.2 的队列，所以什么都没丢 |
+| `changed` | 审核读取源之后、加锁写入之前文件被编辑/替换（指纹不再匹配）：不晋升旧内容、不归档，保留源文件供重新审核 |
+
+> 待晋升清单（`情境信息/待晋升.md`）在原有 `<!-- sources: [...] -->` 与可见行之外，附带一行 `<!-- review-meta: {...} -->`：记录审核时实际读取字节的 sha256 与 `conflicted_sources`。`apply_pending` 在锁内按指纹核对源文件、排除过期条目与归档资格，并对仍有未裁决冲突的源保留归档；旧清单或损坏的元数据仍可读取/预览，但执行会拒绝并提示重新审核。
 
 ### 5.3.2 `memory decide <key> <choice> --json` — 对一条冲突下判断
 
@@ -574,7 +577,7 @@ else:
 {"ok": false, "command": "decide", "data": {"ok": false, "key": "20261019030125-1", "choice": "用新", "reason": "not-found",      "applied": false, "target": null}}
 ```
 
-`reason` 枚举：`not-found`（已被裁决或文件被手工改过）/ `unknown-choice` / `unavailable`。
+`reason` 枚举：`not-found`（已被裁决或文件被手工改过）/ `unknown-choice` / `unavailable`，以及 `用新` 定位旧事实失败时的业务拒绝：`old-not-found` / `old-moved` / `old-retired` / `old-ambiguous`（队列与提交保留，可重新审核）。跨文档冲突的 `用新` 在旧事实所在笔记完成替换（旧行进 `## 已取代`），`并存` 仍写入 `目标` 指定的分类笔记。
 宿主路由另有一个 `invalid-key`：解析器直接拒掉 key 形状，进程根本没起来。
 
 > `decide --why` 是**可选**的，只落在 `事实冲突已裁决.md` 的历史日志里；`advise` 的

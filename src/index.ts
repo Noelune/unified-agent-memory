@@ -158,7 +158,20 @@ interface StatusRoute {
  */
 const STATS_TTL_MS = 30_000
 
-let statsCache: { at: number; value: StatusStats | null } | null = null
+interface StatsCacheEntry { at: number; value: StatusStats }
+
+const statsCache = new Map<string, StatsCacheEntry>()
+const statsInFlight = new Map<string, Promise<StatusStats | null>>()
+const statsEpoch = new Map<string, number>()
+
+/**
+ * Cache identity: the reading describes the vault, so the vault path is the
+ * key. Two boots pointing at the same vault share the cached counts; switching
+ * vaults must never reuse the previous vault's reading.
+ */
+function statsCacheKey(cfg: PluginConfig): string {
+  return cfg.vaultPath
+}
 
 /**
  * Read live counts from the core for the `/status` route.
@@ -169,20 +182,54 @@ let statsCache: { at: number; value: StatusStats | null } | null = null
  *
  * `data.memories` is null when the core itself degrades; that is a null result
  * too, not a zeroed one.
+ *
+ * Concurrent readers that miss the cache share one in-flight core spawn; a
+ * failed read is never cached and its in-flight entry is dropped so the next
+ * poll retries. Writes invalidate the key (and bump its epoch so a read that
+ * was already in flight cannot repopulate the cache with pre-write data).
  */
 async function readStats(cfg: PluginConfig): Promise<StatusStats | null> {
+  const key = statsCacheKey(cfg)
   const now = Date.now()
-  if (statsCache !== null && now - statsCache.at < STATS_TTL_MS) return statsCache.value
+  const cached = statsCache.get(key)
+  if (cached !== undefined && now - cached.at < STATS_TTL_MS) return cached.value
+  const inFlight = statsInFlight.get(key)
+  if (inFlight !== undefined) return inFlight
 
-  const value = await readStatsUncached(cfg)
-  // Only a real reading is cached; a degradation must be retried next poll.
-  if (value !== null) statsCache = { at: now, value }
-  return value
+  const epoch = statsEpoch.get(key) ?? 0
+  const request = (async () => {
+    const value = await readStatsUncached(cfg)
+    // Only a real reading is cached; a degradation must be retried next poll.
+    if (value !== null && (statsEpoch.get(key) ?? 0) === epoch) {
+      statsCache.set(key, { at: now, value })
+    }
+    return value
+  })()
+  statsInFlight.set(key, request)
+  try {
+    return await request
+  } finally {
+    if (statsInFlight.get(key) === request) statsInFlight.delete(key)
+  }
 }
 
-/** Drop the cached reading. Exported for the status-route tests. */
+function invalidateStatsCache(cfg: PluginConfig): void {
+  const key = statsCacheKey(cfg)
+  statsCache.delete(key)
+  statsEpoch.set(key, (statsEpoch.get(key) ?? 0) + 1)
+  statsInFlight.delete(key)
+}
+
+function clearStatsCache(): void {
+  const keys = new Set<string>([...statsCache.keys(), ...statsInFlight.keys()])
+  for (const key of keys) statsEpoch.set(key, (statsEpoch.get(key) ?? 0) + 1)
+  statsCache.clear()
+  statsInFlight.clear()
+}
+
+/** Drop every cached reading. Exported for the status-route tests. */
 export function _resetStatsCacheForTesting(): void {
-  statsCache = null
+  clearStatsCache()
 }
 
 async function readStatsUncached(cfg: PluginConfig): Promise<StatusStats | null> {
@@ -264,7 +311,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     approval: () => approvalRef,
     // setup writes a vault and a config; the live tools must stop reporting
     // "not configured" without requiring a restart.
-    reload: () => Object.assign(cfg, resolveConfig(config, { profile: hostProfile })),
+    reload: () => {
+      Object.assign(cfg, resolveConfig(config, { profile: hostProfile }))
+      clearStatsCache()
+    },
   })
 
   // ---- Automatic pre-turn recall (the merged discipline layer) ----
@@ -566,6 +616,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           return
         }
         const result = await handleAccept(cfg, name)
+        if (result.ok) invalidateStatsCache(cfg)
         sendJson(res, result.ok ? 200 : 409, result)
       })()
     },
@@ -608,6 +659,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           return
         }
         const result = await handleDecide(cfg, body.key, body.choice)
+        if (result.ok) invalidateStatsCache(cfg)
         sendJson(res, result.ok ? 200 : 409, result)
       })()
     },
@@ -664,6 +716,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           return
         }
         const result = await handleDismiss(cfg, name)
+        if (result.ok) invalidateStatsCache(cfg)
         sendJson(res, result.ok ? 200 : 409, result)
       })()
     },

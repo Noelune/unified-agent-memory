@@ -14,6 +14,27 @@ test('package.json and dsh.plugin.json versions are identical', () => {
     'dsh.plugin.json.version must equal package.json.version (build backfills it)')
 })
 
+test('CI Node version matches both declared engines ranges', () => {
+  // The JS job used to run on 22 while package.json and dsh.plugin.json both
+  // declared ^24.22.3 || >=26.13.1 — CI was verifying a runtime the package
+  // does not claim to support. The selected version must satisfy both files.
+  const ci = readFileSync(resolve(ROOT, '.github/workflows/ci.yml'), 'utf-8')
+  const match = ci.match(/node-version:\s*['\"]?([\d.]+)/)
+  assert.ok(match, 'CI must pin a concrete Node version')
+  const version = match[1].replace(/^v/, '')
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf-8'))
+  const manifest = JSON.parse(readFileSync(resolve(ROOT, 'dsh.plugin.json'), 'utf-8'))
+  assert.equal(pkg.engines.node, manifest.compatibility.node,
+    'package.json and dsh.plugin.json must declare the same Node range')
+  const [major, minor, patch] = version.split('.').map(Number)
+  const gte = (min) => {
+    const [ma, mi, pa] = min.split('.').map(Number)
+    return major > ma || (major === ma && (minor > mi || (minor === mi && patch >= pa)))
+  }
+  assert.ok(gte('26.13.1') || (gte('24.22.3') && major < 25),
+    `CI Node ${version} must satisfy ${pkg.engines.node}`)
+})
+
 test('compatibility declarations name the DSH version this build pins', () => {
   // The host validates `@deepseek-ai/dsh*` peer ranges before importing a
   // bundle, so a stale declared support matrix is how a working plugin starts

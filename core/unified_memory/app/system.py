@@ -125,7 +125,7 @@ def _reject_unrepresentable_vault(vault: Path) -> None:
         )
 
 
-def init_vault(vault: Path, force: bool = False) -> None:
+def init_vault(vault: Path, force: bool = False, persist_config: bool = True) -> None:
     vault = Path(vault)
     _reject_unrepresentable_vault(vault)
     ctx = vault / AGENT_CONTEXT
@@ -166,17 +166,22 @@ def init_vault(vault: Path, force: bool = False) -> None:
             "Never write plaintext credentials here.\n",
         )
 
-    # Persist the vault path for later invocations.
-    previous = _persist_vault(vault)
-
+    # Persist the vault path for later invocations, unless the caller is
+    # creating an isolated vault (tests, benchmarks, a second sandbox). In
+    # that mode the new vault is used by explicit path only: no config write,
+    # no backup, no accidental repointing of the machine's default vault.
+    previous = _persist_vault(vault) if persist_config else ""
     print(f"vault initialized at {vault}")
-    print(f"config written to {config_mod.default_path()}")
-    # Repointing a working machine is a legitimate request (that is what
-    # --vault means), but it must never be invisible: a silent overwrite is how
-    # a one-off probe moved this laptop's vault to a temp dir that was then
-    # deleted. Say what was replaced, and let the caller decide.
-    if previous and Path(previous) != Path(vault):
-        print(f"note: replaced the configured vault {previous} -> {vault}")
+    if persist_config:
+        print(f"config written to {config_mod.default_path()}")
+        # Repointing a working machine is a legitimate request (that is what
+        # --vault means), but it must never be invisible: a silent overwrite is
+        # how a one-off probe moved this laptop's vault to a temp dir that was
+        # then deleted. Say what was replaced, and let the caller decide.
+        if previous and Path(previous) != Path(vault):
+            print(f"note: replaced the configured vault {previous} -> {vault}")
+    else:
+        print("config unchanged — use this vault by explicit --vault / UNIFIED_MEMORY_VAULT path")
     print("next: copy integrations/AGENTS.md (Codex) and CLAUDE.md (Claude Code)")
     print("      into your agent home directories, or use the dsh plugin.")
 
@@ -249,7 +254,8 @@ def search_index(query: str, limit: int, vault: Path) -> dict:
 
 
 def cmd_init(args: Namespace) -> None:
-    init_vault(args.vault, force=args.force)
+    init_vault(args.vault, force=args.force,
+               persist_config=not getattr(args, "no_config", False))
 
 
 def cmd_status(args: Namespace) -> None:

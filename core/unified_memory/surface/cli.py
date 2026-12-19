@@ -86,6 +86,8 @@ def _add_system_parsers(sub: argparse._SubParsersAction) -> None:
     p_init = sub.add_parser("init", help="create the vault structure")
     p_init.add_argument("--vault", required=True)
     p_init.add_argument("--force", action="store_true")
+    p_init.add_argument("--no-config", action="store_true",
+                        help="create the vault without repointing the default config")
     p_init.set_defaults(fn=cmd_init)
 
     p_use = sub.add_parser("use", help="point the config at an existing vault (no writes inside it)")

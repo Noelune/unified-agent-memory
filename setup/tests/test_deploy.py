@@ -1,12 +1,21 @@
 import hashlib
+import io
+import sys
 import json
 import os
 import shutil
 import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+from unittest.mock import patch
+from contextlib import redirect_stdout
+
+import setup as _setup_ns
+
+_setup_ns.__path__ = [str(Path(__file__).resolve().parents[1])]
 from setup.deploy import (
     END_MARKER,
     MANAGED_STATE_FILE,
@@ -488,5 +497,208 @@ class ManagedSectionGuardTest(unittest.TestCase):
         self.assertFalse(again["changed"])
 
 
-if __name__ == "__main__":
-    unittest.main()
+class SetupInitNoConfigTest(unittest.TestCase):
+    """M05: setup init --no-config creates a sandbox without touching defaults."""
+
+    def setUp(self):
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix="um-setup-init-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self.root = root
+        self.vault = root / "vault"
+        self.home = root / "home"
+        self.home.mkdir()
+        self.config = self.home / ".unified-memory.yaml"
+        self.config.write_text("vault: C:\\unchanged\n", encoding="utf-8")
+        self.saved = os.environ.get("UNIFIED_MEMORY_VAULT")
+        os.environ["UNIFIED_MEMORY_VAULT"] = str(self.vault)
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        if self.saved is None:
+            os.environ.pop("UNIFIED_MEMORY_VAULT", None)
+        else:
+            os.environ["UNIFIED_MEMORY_VAULT"] = self.saved
+
+    def test_setup_cli_no_config_and_no_hooks(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("uam_setup_test", REPO / "setup" / "setup.py")
+        module = importlib.util.module_from_spec(spec)
+        import setup.deploy as deploy_mod
+
+        sys.modules.setdefault("deploy", deploy_mod)
+        import setup.deploy as deploy_mod
+
+        with patch.dict(sys.modules, {"deploy": deploy_mod}):
+            spec.loader.exec_module(module)
+        before = self.config.read_bytes()
+        env = {
+            "HOME": str(self.home), "USERPROFILE": str(self.home),
+            "UNIFIED_MEMORY_VAULT": str(self.vault),
+        }
+        from unified_memory import memory as mem_mod
+        from unified_memory.infra import config as infra_config
+
+        with patch.dict(os.environ, env), patch.object(module.Path, "home", return_value=self.home):
+            with patch.object(infra_config, "CONFIG_PATH", self.config), patch.object(
+                mem_mod, "CONFIG_PATH", self.config
+            ):
+                with redirect_stdout(io.StringIO()):
+                    with patch.object(sys, "argv", ["setup", "init", "--vault", str(self.vault),
+                                                    "--no-config", "--no-hooks"]):
+                        module.main()
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse((self.home / ".claude" / "settings.json").exists())
+        self.assertTrue((self.vault / "50-Agent-Context" / "上下文索引.md").is_file())
+
+
+class SetupSelfcheckTest(unittest.TestCase):
+    """M06: selfcheck counts submissions, not every *.md in the inbox."""
+
+    def setUp(self):
+        import tempfile
+
+        sys.path.insert(0, str(REPO / "core" / "tests"))
+        from test_common import make_scratch_vault, destroy_scratch
+
+        self.vault = make_scratch_vault()
+        self.addCleanup(destroy_scratch, self.vault)
+        self.dir = Path(tempfile.mkdtemp(prefix="um-selfcheck-"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.config = self.dir / "config.yaml"
+        self.config.write_text(f"vault: {self.vault}\n", encoding="utf-8")
+
+    def _run(self):
+        import setup as _setup_ns
+
+        _setup_ns.__path__ = [str(REPO / "setup")]
+        import setup as _setup_ns
+
+        _setup_ns.__path__ = [str(REPO / "setup")]
+        from setup import selfcheck as selfcheck_mod
+        from unified_memory.infra import config as infra_config
+
+        env = {
+            "HOME": str(self.dir), "USERPROFILE": str(self.dir),
+            "UNIFIED_MEMORY_VAULT": str(self.vault),
+        }
+        out = io.StringIO()
+        with patch.dict(os.environ, env), patch.object(
+            infra_config, "CONFIG_PATH", self.config
+        ), redirect_stdout(out):
+            code = selfcheck_mod.main()
+        return code, out.getvalue()
+
+    def test_empty_vault_reports_zero_pending(self):
+        code, out = self._run()
+        self.assertEqual(code, 0, out)
+        self.assertIn("inbox pending files: 0", out)
+
+    def test_hook_status_distinguishes_missing_legacy_and_valid(self):
+        import contextlib
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("uam_setup_mod", REPO / "setup" / "setup.py")
+        module = importlib.util.module_from_spec(spec)
+        import setup.deploy as deploy_mod
+
+        sys.modules.setdefault("deploy", deploy_mod)
+        with patch.dict(sys.modules, {"deploy": deploy_mod}), patch.object(
+            module_path := Path, "home", return_value=self.dir
+        ):
+            spec.loader.exec_module(module)
+
+        status = module.hook_status(REPO, claude_dir=self.dir / ".claude")
+        self.assertEqual(status["state"], "not-installed")
+        self.assertIn("setup.py hooks", status["fix"])
+
+        settings = self.dir / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [{
+            "type": "exec", "command": "python3",
+            "args": [str(REPO / "integrations/hooks/memory_hook.py"), "session-start"],
+        }]}]}}), encoding="utf-8")
+        status = module.hook_status(REPO, claude_dir=self.dir / ".claude")
+        self.assertEqual(status["state"], "legacy")
+        self.assertIn("setup.py hooks", status["fix"])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            module.install_claude_hooks(REPO, claude_dir=self.dir / ".claude")
+        status = module.hook_status(REPO, claude_dir=self.dir / ".claude")
+        self.assertEqual(status["state"], "valid")
+        self.assertEqual(status["recognized"], 3)
+
+    def test_one_submission_reports_one_and_archived_readme_never_counts(self):
+        inbox = self.vault / "50-Agent-Context" / "Agent提交区"
+        (inbox / "dsh-20260101-120000-01.md").write_text(
+            "- 环境路径是 C:/example/selfcheck\n", encoding="utf-8"
+        )
+        code, out = self._run()
+        self.assertEqual(code, 0, out)
+        self.assertIn("inbox pending files: 1", out)
+        self.assertNotIn("inbox pending files: 2", out)
+
+
+class SandboxInitDocsTest(unittest.TestCase):
+    """P2-8: the documented sandbox init leaves defaults/hooks untouched."""
+
+    def test_readmes_document_both_isolation_switches(self):
+        setup_readme = (REPO / "setup" / "README.md").read_text(encoding="utf-8")
+        core_readme = (REPO / "core" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("--no-config", setup_readme)
+        self.assertIn("--no-hooks", setup_readme)
+        self.assertIn("python setup/setup.py init --vault /tmp/my-sandbox-vault --no-config --no-hooks", setup_readme)
+        self.assertIn("--no-config", core_readme)
+        self.assertIn("UNIFIED_MEMORY_VAULT", core_readme)
+
+    def test_documented_setup_init_sandbox_in_subprocess(self):
+        import json
+        import subprocess
+        import tempfile
+
+        root = Path(tempfile.mkdtemp(prefix="um-doc-sandbox-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        home = root / "home"
+        home.mkdir()
+        config = home / ".unified-memory.yaml"
+        config.write_text("vault: C:\\default-vault\n", encoding="utf-8")
+        before = config.read_bytes()
+        vault = root / "sandbox vault"  # space on purpose
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith("UNIFIED_MEMORY_"):
+                env.pop(key)
+        env.update({
+            "HOME": str(home), "USERPROFILE": str(home),
+            "UNIFIED_MEMORY_INDEX_DB": str(root / "index" / "index.db"),
+            "UNIFIED_MEMORY_JOURNAL_DIR": str(root / "journal"),
+        })
+        proc = subprocess.run(
+            [sys.executable, str(REPO / "setup" / "setup.py"), "init",
+             "--vault", str(vault), "--no-config", "--no-hooks"],
+            cwd=str(REPO), env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(config.read_bytes(), before)
+        self.assertEqual(list(home.glob(".unified-memory.yaml.bak*")), [])
+        self.assertFalse((home / ".claude" / "settings.json").exists())
+        self.assertTrue((vault / "50-Agent-Context" / "上下文索引.md").is_file())
+
+        env["UNIFIED_MEMORY_VAULT"] = str(vault)
+        env["PYTHONPATH"] = str(REPO / "core")
+        status = subprocess.run(
+            [sys.executable, "-m", "unified_memory.memory", "status", "--json"],
+            cwd=str(REPO), env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        payload = json.loads(status.stdout)
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(Path(payload["data"]["vault"]).resolve(), vault.resolve())
+        search = subprocess.run(
+            [sys.executable, "-m", "unified_memory.memory", "search", "UNIFIED_MEMORY_VAULT", "--json"],
+            cwd=str(REPO), env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(search.returncode, 0, search.stdout + search.stderr)
+        self.assertTrue(json.loads(search.stdout)["ok"])

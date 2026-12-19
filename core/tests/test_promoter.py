@@ -125,7 +125,7 @@ class PromoterTest(unittest.TestCase):
     def test_apply_archives_every_source_from_the_review_snapshot(self):
         self.seed_canonical("ui", "prefers dark theme in the UI")
         duplicate = self.write_inbox("dsh-20260814-120000-01.md", ["prefers dark theme in the UI"])
-        pending = self.write_inbox("dsh-20260814-120000-02.md", ["prefers compact controls in the UI"])
+        pending = self.write_inbox("dsh-20260814-120000-02.md", ["the build cache directory lives at <your-home>/.cache"])
         result = promoter.review(self.vault, verbose=False)
         promoter.write_pending_list(self.vault, result)
         late = self.write_inbox("dsh-20260814-120000-03.md", ["arrived after review"])
@@ -440,6 +440,402 @@ class SettledSourceArchiveTest(unittest.TestCase):
         staying = self.inbox() / "dsh-20260814-120000-02.md"
         self.assertTrue(staying.exists(), "an undecided fact was archived away")
         self.assertIn("release branch is called stable", read_maybe(staying))
+
+class PendingSnapshotSafetyTest(unittest.TestCase):
+    """M02: apply_pending executes the review snapshot, not whatever is on disk now."""
+
+    A = "tester-20260101-01.md"
+    B = "tester-20260101-02.md"
+
+    def setUp(self):
+        self.vault = make_scratch_vault()
+        self.inbox = canonical_dir(self.vault) / "Agent提交区"
+        self.pending = situation_dir(self.vault) / "待晋升.md"
+
+    def tearDown(self):
+        destroy_scratch(self.vault)
+
+    def write_inbox(self, name, facts):
+        path = self.inbox / name
+        path.write_text("\n".join(f"- {f}" for f in facts) + "\n", encoding="utf-8")
+        return path
+
+    def seed_canonical(self, doc, fact):
+        path = canonical_path(self.vault, doc)
+        path.write_text(
+            path.read_text(encoding="utf-8")
+            + f"\n- {fact}（写入 2026-08-01｜来源：Agent提交区/x.md）\n",
+            encoding="utf-8",
+        )
+
+    def snapshot(self):
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+        return result
+
+    def apply(self):
+        import io
+        from contextlib import redirect_stdout
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            n = promoter.apply_pending(self.vault, verbose=True)
+        return n, out.getvalue()
+
+    def schedule(self):
+        from unified_memory.infra.schedule import read_schedule_state
+
+        return read_schedule_state(self.vault)
+
+    def test_review_records_fingerprints_and_conflicted_sources(self):
+        import hashlib
+
+        self.seed_canonical("env", "同步端口为 8443")
+        src = self.write_inbox(self.A, ["同步端口为 9443", "构建产物必须经过 typecheck 才能合并"])
+        result = promoter.review(self.vault, verbose=False)
+        expected = hashlib.sha256(src.read_bytes()).hexdigest()
+        self.assertEqual(result["source_fingerprints"][self.A], expected)
+        self.assertIn(self.A, result["conflicted_sources"])
+        promoter.write_pending_list(self.vault, result)
+
+        text = read_maybe(self.pending)
+        self.assertIn("<!-- sources: ", text)
+        self.assertIn("<!-- review-meta: ", text)
+        self.assertIn(f"来源:{self.A}", text)
+        entries = promoter.parse_pending_list(self.vault)
+        self.assertEqual([e["内容"] for e in entries], ["构建产物必须经过 typecheck 才能合并"])
+        self.assertEqual(promoter.pending_sources(self.vault, entries), {self.A})
+
+    def test_apply_pending_holds_a_conflicted_source_in_the_inbox(self):
+        self.seed_canonical("env", "同步端口为 8443")
+        src = self.write_inbox(self.A, ["同步端口为 9443"])
+        result = promoter.review(self.vault, verbose=False)
+        self.assertEqual(result["conflicts"], 1)
+        promoter.write_pending_list(self.vault, result)
+
+        n, output = self.apply()
+
+        self.assertEqual(n, 0)
+        self.assertTrue(src.is_file(), "conflicted source must stay in the inbox")
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+        self.assertEqual(len(read_conflicts(self.vault)), 1)
+        self.assertNotIn("9443", read_maybe(canonical_path(self.vault, "env")))
+        self.assertIn(self.A, output)
+        self.assertIn("last_promote", self.schedule())
+
+    def test_apply_pending_promotes_safe_facts_but_holds_the_mixed_source(self):
+        self.seed_canonical("env", "同步端口为 8443")
+        src = self.write_inbox(self.A, ["同步端口为 9443", "构建产物必须经过 typecheck 才能合并"])
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+
+        n, output = self.apply()
+
+        self.assertEqual(n, 1)
+        rules = read_maybe(canonical_path(self.vault, "rules"))
+        self.assertIn("构建产物必须经过 typecheck 才能合并", rules)
+        self.assertTrue(src.is_file(), "a source with an unresolved conflict stays in the inbox")
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+        self.assertEqual(len(read_conflicts(self.vault)), 1)
+        self.assertIn(self.A, output)
+
+        # A retry does not duplicate the promoted fact and still holds the source.
+        again, _ = self.apply()
+        self.assertEqual(again, 0)
+        self.assertEqual(read_maybe(canonical_path(self.vault, "rules")).count("typecheck"), 1)
+        self.assertTrue(src.is_file())
+
+    def test_source_edited_after_review_before_snapshot_is_not_promoted(self):
+        import hashlib
+
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/old-path"])
+        result = promoter.review(self.vault, verbose=False)
+        old_digest = result["source_fingerprints"][self.A]
+        new_text = "- 环境路径是 C:/example/new-path\n"
+        src.write_text(new_text, encoding="utf-8")
+        new_digest = hashlib.sha256(src.read_bytes()).hexdigest()
+        self.assertNotEqual(old_digest, new_digest)
+
+        promoter.write_pending_list(self.vault, result)
+
+        self.assertIn(old_digest, read_maybe(self.pending))
+        self.assertNotIn(new_digest, read_maybe(self.pending))
+        n, output = self.apply()
+        self.assertEqual(n, 0)
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        self.assertNotIn("old-path", env_text)
+        self.assertNotIn("new-path", env_text)
+        self.assertTrue(src.is_file())
+        self.assertIn("new-path", read_maybe(src))
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+        self.assertNotIn("last_promote", self.schedule())
+        self.assertIn("re-review", output)
+
+        # The new version is promoted after a fresh review, never from the old snapshot.
+        fresh = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, fresh)
+        n2, _ = self.apply()
+        self.assertEqual(n2, 1)
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        self.assertIn("new-path", env_text)
+        self.assertNotIn("old-path", env_text)
+        self.assertFalse(src.exists())
+        self.assertTrue((self.inbox / "已处理" / self.A).is_file())
+
+    def test_apply_pending_reads_legacy_list_but_refuses_to_execute(self):
+        self.seed_canonical("env", "同步端口为 8443")
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/old-path"])
+        self.pending.write_text(
+            "# 待晋升清单\n\n"
+            '<!-- sources: ["' + self.A + '"] -->\n\n'
+            f"- [ ] 1. 分类:env｜目标:50-Agent-Context/常用路径与环境.md｜来源:{self.A}｜内容:环境路径是 C:/example/old-path\n",
+            encoding="utf-8",
+        )
+        entries = promoter.parse_pending_list(self.vault)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(promoter.pending_sources(self.vault, entries), {self.A})
+        changeset = promoter.plan_promotion(self.vault, entries)
+        self.assertEqual(len(changeset.changes), 1)
+
+        n, output = self.apply()
+
+        self.assertEqual(n, 0)
+        self.assertNotIn("old-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertTrue(src.is_file())
+        self.assertNotIn("last_promote", self.schedule())
+        self.assertIn("review", output)
+
+    def test_apply_pending_refuses_corrupt_metadata(self):
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/old-path"])
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+        text = read_maybe(self.pending)
+        broken = text.replace("<!-- review-meta: ", "<!-- review-meta: {broken ", 1)
+        self.pending.write_text(broken, encoding="utf-8")
+        self.assertEqual(len(promoter.parse_pending_list(self.vault)), 1)
+
+        n, output = self.apply()
+
+        self.assertEqual(n, 0)
+        self.assertNotIn("old-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertTrue(src.is_file())
+        self.assertNotIn("last_promote", self.schedule())
+        self.assertIn("review", output)
+
+    def test_two_sources_only_one_changed(self):
+        a = self.write_inbox(self.A, ["环境路径是 C:/example/a-path"])
+        b = self.write_inbox(self.B, ["备份目录是 D:/backups"])
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+        b.write_text("- 备份目录是 D:/backups-new\n", encoding="utf-8")
+
+        n, output = self.apply()
+
+        self.assertEqual(n, 1)
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        self.assertIn("a-path", env_text)
+        self.assertNotIn("D:/backups", env_text)
+        self.assertFalse(a.exists())
+        self.assertTrue((self.inbox / "已处理" / self.A).is_file())
+        self.assertTrue(b.is_file(), "the changed source must stay for re-review")
+        self.assertFalse((self.inbox / "已处理" / self.B).exists())
+        self.assertIn("last_promote", self.schedule())
+        self.assertIn(self.B, output)
+
+    def test_deleted_and_same_name_replaced_sources_are_stale(self):
+        self.write_inbox(self.A, ["环境路径是 C:/example/a-path"])
+        self.write_inbox(self.B, ["备份目录是 D:/backups"])
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+        (self.inbox / self.A).unlink()
+        (self.inbox / self.B).write_text("- 备份目录是 E:/replaced\n", encoding="utf-8")
+
+        n, output = self.apply()
+
+        self.assertEqual(n, 0)
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        self.assertNotIn("a-path", env_text)
+        self.assertNotIn("D:/backups", env_text)
+        self.assertNotIn("E:/replaced", env_text)
+        self.assertFalse((self.inbox / self.A).exists())
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+        self.assertTrue((self.inbox / self.B).is_file())
+        self.assertIn("E:/replaced", read_maybe(self.inbox / self.B))
+        self.assertFalse((self.inbox / "已处理" / self.B).exists())
+        self.assertNotIn("last_promote", self.schedule())
+        self.assertIn("re-review", output)
+
+    def test_pure_duplicate_source_still_archives(self):
+        self.seed_canonical("ui", "prefers dark theme in the UI")
+        src = self.write_inbox(self.A, ["prefers dark theme in the UI"])
+        result = promoter.review(self.vault, verbose=False)
+        self.assertEqual(result["pending"], [])
+        self.assertEqual(result["duplicates"], 1)
+        promoter.write_pending_list(self.vault, result)
+
+        n, output = self.apply()
+
+        self.assertEqual(n, 0)
+        self.assertFalse(src.exists())
+        self.assertTrue((self.inbox / "已处理" / self.A).is_file())
+        self.assertEqual(read_maybe(canonical_path(self.vault, "ui")).count("prefers dark theme"), 1)
+        self.assertIn("last_promote", self.schedule())
+        self.assertIn("0 fact", output)
+
+    def test_no_snapshot_all_stale_and_valid_zero_changes_have_distinct_messages(self):
+        # no snapshot at all
+        _, no_snapshot = self.apply()
+        # valid snapshot with zero changes (pure duplicate)
+        self.seed_canonical("ui", "prefers dark theme in the UI")
+        self.write_inbox(self.A, ["prefers dark theme in the UI"])
+        self.snapshot()
+        _, zero_changes = self.apply()
+        # all-stale snapshot
+        self.write_inbox(self.B, ["环境路径是 C:/example/b-path"])
+        self.snapshot()
+        (self.inbox / self.B).write_text("- 环境路径是 C:/example/b2-path\n", encoding="utf-8")
+        _, all_stale = self.apply()
+
+        self.assertNotEqual(no_snapshot, all_stale)
+        self.assertNotEqual(no_snapshot, zero_changes)
+        self.assertNotEqual(zero_changes, all_stale)
+
+    def _edit_before_promote_run(self, entry_point):
+        """Edit the source between snapshot validation and canonical write."""
+        from unittest.mock import patch
+        from unified_memory.app.govern import promote as promote_mod
+
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/old-path"])
+        if entry_point in ("apply", "accept"):
+            self.snapshot()
+        real_promote = promote_mod.promote
+
+        def edit_then_promote(vault, entries, **kwargs):
+            src.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+            return real_promote(vault, entries, **kwargs)
+
+        out = []
+        with patch.object(promote_mod, "promote", side_effect=edit_then_promote):
+            if entry_point == "apply":
+                result = (lambda: self.apply())()
+                output = result[1]
+                result = result[0]
+            elif entry_point == "accept":
+                result = promoter.accept(self.vault, self.A)
+                output = ""
+            else:
+                import io
+                from contextlib import redirect_stdout
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    result = promoter.auto_promote(self.vault, verbose=True)
+                output = buf.getvalue()
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        return src, result, output, env_text
+
+    def test_source_edited_before_promote_apply_does_not_promote_old(self):
+        src, n, output, env_text = self._edit_before_promote_run("apply")
+        self.assertEqual(n, 0, output)
+        self.assertNotIn("old-path", env_text)
+        self.assertTrue(src.is_file())
+        self.assertIn("new-path", read_maybe(src))
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+        self.assertIn("re-review", output)
+        self.assertNotIn("last_promote", self.schedule())
+
+    def test_source_edited_before_promote_accept_refuses_and_keeps_new(self):
+        src, result, _output, env_text = self._edit_before_promote_run("accept")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["reason"], "changed")
+        self.assertEqual(result["promoted"], 0)
+        self.assertNotIn("old-path", env_text)
+        self.assertTrue(src.is_file())
+        self.assertIn("new-path", read_maybe(src))
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+
+    def test_source_edited_before_promote_auto_does_not_promote_or_stamp(self):
+        src, n, output, env_text = self._edit_before_promote_run("auto")
+        self.assertEqual(n, 0, output)
+        self.assertNotIn("old-path", env_text)
+        self.assertTrue(src.is_file())
+        self.assertIn("new-path", read_maybe(src))
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+        self.assertIn("re-review", output)
+        self.assertNotIn("last_promote", self.schedule())
+
+    def test_source_edited_at_archive_boundary_is_not_archived_as_ours(self):
+        from unittest.mock import patch
+        from unified_memory.app.govern import promote as promote_mod
+
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/old-path"])
+        self.snapshot()
+        real_move = promote_mod.shutil.move
+
+        def edit_at_move(*args, **kwargs):
+            src.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+            return real_move(*args, **kwargs)
+
+        with patch.object(promote_mod.shutil, "move", side_effect=edit_at_move):
+            n, output = self.apply()
+
+        archived = self.inbox / "已处理" / self.A
+        self.assertEqual(n, 1, output)
+        self.assertIn("old-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertTrue(src.is_file(), "the new version must stay in the inbox")
+        self.assertIn("new-path", read_maybe(src))
+        self.assertTrue(archived.is_file(), "the reviewed snapshot is archived as the previous revision")
+        self.assertIn("old-path", read_maybe(archived))
+        self.assertNotIn("new-path", read_maybe(archived))
+        self.assertIn("re-review", output)
+
+    def test_archive_io_failure_is_partial_and_retry_recovers(self):
+        from unittest.mock import patch
+        from unified_memory.app.govern import promote as promote_mod
+
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/old-path"])
+        self.snapshot()
+        real_move = promote_mod.shutil.move
+        state = {"failed": False}
+
+        def fail_once(*args, **kwargs):
+            if not state["failed"]:
+                state["failed"] = True
+                raise OSError("disk full")
+            return real_move(*args, **kwargs)
+
+        with patch.object(promote_mod.shutil, "move", side_effect=fail_once):
+            n, output = self.apply()
+
+        archived = self.inbox / "已处理" / self.A
+        self.assertEqual(n, 1, output)
+        self.assertIn("old-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertFalse(archived.exists(), "failed archive must not be reported as done")
+        self.assertIn("archive", output.lower())
+        self.assertTrue(src.exists(), "source is returned to the inbox for retry after archive failure")
+
+        n2, output2 = self.apply()
+        self.assertEqual(n2, 0, output2)
+        self.assertTrue(archived.is_file())
+        self.assertFalse(src.exists())
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        self.assertEqual(env_text.count("old-path"), 1)
+
+    def test_repeated_apply_is_idempotent(self):
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/old-path"])
+        self.snapshot()
+        n1, _ = self.apply()
+        n2, _ = self.apply()
+
+        self.assertEqual(n1, 1)
+        self.assertEqual(n2, 0)
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        self.assertEqual(env_text.count("old-path"), 1)
+        self.assertFalse(src.exists())
+        self.assertEqual(
+            sorted(p.name for p in (self.inbox / "已处理").glob(self.A)), [self.A]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -669,6 +669,18 @@ describe('turn a refusal into a sentence', () => {
     expect(decideReasonText('not-found')).not.toBe(decideReasonText('unavailable'))
   })
 
+  it('explains a refused replacement with the real location reason', () => {
+    const reasons = ['old-not-found', 'old-moved', 'old-retired', 'old-ambiguous']
+    const texts = reasons.map((r) => decideReasonText(r))
+    expect(new Set(texts).size).toBe(reasons.length)
+    for (const text of texts) {
+      expect(text).not.toBe(decideReasonText(null))
+      expect(text).not.toBe(decideReasonText('not-found'))
+    }
+    expect(decideReasonText('old-ambiguous')).toContain('多')
+    expect(decideReasonText('old-retired')).toContain('已取代')
+  })
+
   it('names the note a ruling wrote to', () => {
     const text = decideOutcomeText({ applied: true, target: '50-Agent-Context/环境.md', choice: '用新' })
     expect(text).toContain('取代')

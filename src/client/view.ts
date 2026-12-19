@@ -778,6 +778,10 @@ export function decideReasonText(reason: string | null | undefined): string {
   if (r === 'not-found') return '这条冲突已经不在队列里了，可能刚被裁决过 — 刷新看一下'
   if (r === 'invalid-key') return '这条冲突的编号不被接受，刷新后再试'
   if (r === 'unknown-choice') return '这个选择不被支持，刷新后再试'
+  if (r === 'old-not-found') return '旧事实已不在原笔记里，可能被移动或改写过 — 条目仍保留，请重新审核'
+  if (r === 'old-moved') return '旧事实已经挪到别的笔记，这次没有改动 — 条目仍保留，请重新审核'
+  if (r === 'old-retired') return '旧事实已经退役到「已取代」，这次没有改动 — 条目仍保留，请重新审核'
+  if (r === 'old-ambiguous') return '旧事实在多篇笔记里同时出现，无法确定改哪一篇 — 请先人工合并再裁决'
   if (r === 'unavailable') return '记忆核心暂不可用，请稍后再试'
   return '裁决没有完成，请稍后重试'
 }

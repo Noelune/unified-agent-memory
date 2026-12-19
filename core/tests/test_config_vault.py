@@ -16,9 +16,12 @@ works because init writes the `vault:` key. Two behaviours are pinned here:
 """
 import argparse
 import io
+import shutil
+import os
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -235,6 +238,69 @@ class UseExistingVaultTest(unittest.TestCase):
         first = self.config.read_text(encoding="utf-8")
         self._run_use()
         self.assertEqual(first, self.config.read_text(encoding="utf-8"))
+
+
+class InitWithoutConfigTest(unittest.TestCase):
+    """M05: create a scratch vault WITHOUT repointing the user's default config."""
+
+    def setUp(self):
+        import tempfile
+
+        self.root = Path(tempfile.mkdtemp(prefix="um-init-sandbox-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.vault = self.root / "vault"
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.config = self.home / ".unified-memory.yaml"
+        self.config.write_text("# my config\nvault: C:\\unchanged\ndigest: enabled\n", encoding="utf-8")
+        self.saved_infra = infra_config.CONFIG_PATH
+        self.saved_mem = mem_mod.CONFIG_PATH
+        self.saved_env = os.environ.get("UNIFIED_MEMORY_VAULT")
+        infra_config.CONFIG_PATH = self.config
+        mem_mod.CONFIG_PATH = self.config
+        os.environ["UNIFIED_MEMORY_VAULT"] = str(self.vault)
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        infra_config.CONFIG_PATH = self.saved_infra
+        mem_mod.CONFIG_PATH = self.saved_mem
+        if self.saved_env is None:
+            os.environ.pop("UNIFIED_MEMORY_VAULT", None)
+        else:
+            os.environ["UNIFIED_MEMORY_VAULT"] = self.saved_env
+
+    def _invoke(self):
+        with patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                mem_mod.init_vault(self.vault, persist_config=False)
+            return out.getvalue()
+
+    def test_default_config_and_backups_are_untouched(self):
+        before = self.config.read_bytes()
+        out = self._invoke()
+
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(list(self.home.glob(".unified-memory.yaml.bak*")), [])
+        self.assertIn("--vault", out)
+        self.assertTrue((self.vault / "50-Agent-Context" / "上下文索引.md").is_file())
+        self.assertFalse((self.home / ".claude" / "settings.json").exists())
+
+    def test_default_behaviour_still_persists(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            mem_mod.init_vault(self.vault)
+        self.assertIn(f"vault: {self.vault}", self.config.read_text(encoding="utf-8"))
+
+    def test_core_cli_no_config_flag(self):
+        argv = ["init", "--vault", str(self.vault), "--no-config"]
+        with patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}):
+            with patch.object(mem_mod, "CONFIG_PATH", self.config), patch.object(
+                infra_config, "CONFIG_PATH", self.config
+            ):
+                with redirect_stdout(io.StringIO()):
+                    mem_mod.main(argv)
+        self.assertNotIn(str(self.vault), self.config.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

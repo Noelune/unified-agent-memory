@@ -5,7 +5,7 @@
       {
         "hooks": [
           {
-            "type": "exec",
+            "type": "command",
             "command": "python3",
             "args": [
               "${CLAUDE_PROJECT_DIR}/integrations/hooks/memory_hook.py",
@@ -19,7 +19,7 @@
       {
         "hooks": [
           {
-            "type": "exec",
+            "type": "command",
             "command": "python3",
             "args": [
               "${CLAUDE_PROJECT_DIR}/integrations/hooks/memory_hook.py",
@@ -34,7 +34,7 @@
       {
         "hooks": [
           {
-            "type": "exec",
+            "type": "command",
             "command": "python3",
             "args": [
               "${CLAUDE_PROJECT_DIR}/integrations/hooks/memory_hook.py",

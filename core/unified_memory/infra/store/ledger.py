@@ -140,6 +140,12 @@ def record_supersedence(
         "UPDATE claims SET status = 'superseded', valid_to = ? WHERE id = ?",
         (decided_at[:10], old_claim_id),
     )
+    existing = conn.execute(
+        "SELECT 1 FROM links WHERE src = ? AND dst = ? AND kind = 'supersedes'",
+        (old_claim_id, new_claim_id),
+    ).fetchone()
+    if existing:
+        return True
     conn.execute(
         "INSERT OR IGNORE INTO links (src, dst, kind, decided_by, decided_at)"
         " VALUES (?, ?, 'supersedes', ?, ?)",
@@ -151,6 +157,46 @@ def record_supersedence(
         (decided_at, actor, old_claim_id, new_claim_id),
     )
     return True
+
+
+def claim_text(conn, claim_id: str) -> str:
+    """The bare text of one claim row ("" when the id is unknown)."""
+    if not claim_id:
+        return ""
+    row = conn.execute("SELECT text FROM claims WHERE id = ?", (claim_id,)).fetchone()
+    return row["text"] if row else ""
+
+
+def claim_row(conn, claim_id: str) -> dict | None:
+    """One claim's id/text/status/valid_to row (None when unknown)."""
+    if not claim_id:
+        return None
+    row = conn.execute(
+        "SELECT id, text, status, valid_to FROM claims WHERE id = ?", (claim_id,)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def superseding_claims(conn, claim_id: str) -> list[tuple[str, str]]:
+    """All direct superseding links from ``claim_id`` as (dst_id, dst_text)."""
+    if not claim_id:
+        return []
+    rows = conn.execute(
+        "SELECT c.id, c.text FROM links l JOIN claims c ON c.id = l.dst"
+        " WHERE l.src = ? AND l.kind = 'supersedes' ORDER BY l.decided_at, c.id",
+        (claim_id,),
+    ).fetchall()
+    return [(row["id"], row["text"]) for row in rows]
+
+
+def superseding_claim(conn, claim_id: str) -> tuple[str, str]:
+    """(id, text) of the claim linked as superseding ``claim_id``, or ("", "")."""
+    row = conn.execute(
+        "SELECT c.id, c.text FROM links l JOIN claims c ON c.id = l.dst"
+        " WHERE l.src = ? AND l.kind = 'supersedes' ORDER BY l.decided_at DESC LIMIT 1",
+        (claim_id,),
+    ).fetchone()
+    return (row["id"], row["text"]) if row else ("", "")
 
 
 def claim_id_for_text(conn, text: str) -> str:

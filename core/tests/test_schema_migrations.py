@@ -104,6 +104,38 @@ class SchemaMigrationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_failed_migration_closes_the_connection(self) -> None:
+        import sqlite3
+        from unittest.mock import patch
+
+        self._downgrade_to(3)
+
+        def exploding_step(_conn: sqlite3.Connection) -> None:
+            _conn.execute("DELETE FROM memories")
+            raise RuntimeError("boom mid-migration")
+
+        original = dict(schema.MIGRATIONS)
+        schema.MIGRATIONS[4] = exploding_step
+        opened: list[sqlite3.Connection] = []
+        real_connect = sqlite3.connect
+
+        def capturing_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            opened.append(conn)
+            return conn
+
+        try:
+            with patch.object(schema.sqlite3, "connect", side_effect=capturing_connect):
+                with self.assertRaisesRegex(RuntimeError, "boom mid-migration"):
+                    schema.get_conn(self.vault)
+        finally:
+            schema.MIGRATIONS.clear()
+            schema.MIGRATIONS.update(original)
+        self.assertGreaterEqual(len(opened), 1)
+        for conn in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
     def test_failed_migration_rolls_back(self) -> None:
         db = self._downgrade_to(3)
 

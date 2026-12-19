@@ -36,6 +36,7 @@ from ...infra.vault import (
     situation_dir,
 )
 from .queue import append_conflict
+from .snapshot import encode_meta, fingerprint_bytes, parse_entries, parse_sources
 
 
 CATEGORY_RULES: list[tuple[str, re.Pattern, str]] = [
@@ -223,33 +224,30 @@ def _print_review(result: dict) -> None:
         print(f"  -> {p['doc']:6s} | {p['fact'][:60]}{mark}")
 
 
-def review(vault: Path, verbose: bool = True, only: set[str] | None = None) -> dict:
-    """Build the pending list.
+def _scan_inbox(
+    vault: Path,
+    inbox: Path,
+    only: set[str] | None,
+    adjudicated: set[str],
+    existing_cache: dict[Path, list[str]],
+) -> dict:
+    """Read every eligible submission ONCE and classify its facts.
 
-    ``only`` restricts the pass to a set of inbox file names. It exists so the
-    panel can accept ONE submission: the queue is a list of independent
-    decisions, and a per-row 收录 that quietly promoted every other row would be
-    the same lie as a per-row 不采纳 that emptied the whole inbox.
+    The bytes read here are the bytes fingerprinted into ``source_fingerprints``
+    so a later edit can never be stamped with the snapshot's approval.
     """
-    ensure_vault(vault)
-    inbox = canonical_dir(vault) / "Agent提交区"
-    if not inbox.is_dir():
-        raise SystemExit(f"inbox missing at {inbox} — run \"memory init --vault <path>\"")
-    # The cross-document pass reads the derived index; a stale index would
-    # miss candidates that a just-written note holds. Incremental and cheap.
-    update_index(vault)
     pending: list[dict] = []
     duplicates = conflicts = cross_conflicts = supersessions = settled = 0
     conflicted_sources: set[str] = set()
     source_files: set[str] = set()
-    # Conflicts a human already ruled on (why this matters: see _verdict).
-    adjudicated = _adjudicated_facts(vault)
-    existing_cache: dict[Path, list[str]] = {}
+    source_fingerprints: dict[str, str] = {}
     for src in sorted(inbox.glob("*.md")):
         if src.name in NON_SUBMISSION_FILES or (only is not None and src.name not in only):
             continue
         source_files.add(src.name)
-        text = src.read_text(encoding="utf-8", errors="replace")
+        raw = src.read_bytes()
+        source_fingerprints[src.name] = fingerprint_bytes(raw)
+        text = raw.decode("utf-8", errors="replace")
         origin = _digest_source(text)
         for fact in fact_lines(text):
             clean = redact(fact.strip())
@@ -270,7 +268,7 @@ def review(vault: Path, verbose: bool = True, only: set[str] | None = None) -> d
                 conflicted_sources.add(src.name)
             else:
                 pending.append(entry)
-    result = {
+    return {
         "pending": pending,
         "duplicates": duplicates,
         "conflicts": conflicts,
@@ -279,7 +277,29 @@ def review(vault: Path, verbose: bool = True, only: set[str] | None = None) -> d
         "adjudicated": settled,
         "source_files": source_files,
         "conflicted_sources": conflicted_sources,
+        "source_fingerprints": source_fingerprints,
     }
+
+
+def review(vault: Path, verbose: bool = True, only: set[str] | None = None) -> dict:
+    """Build the pending list.
+
+    ``only`` restricts the pass to a set of inbox file names. It exists so the
+    panel can accept ONE submission: the queue is a list of independent
+    decisions, and a per-row 收录 that quietly promoted every other row would be
+    the same lie as a per-row 不采纳 that emptied the whole inbox.
+    """
+    ensure_vault(vault)
+    inbox = canonical_dir(vault) / "Agent提交区"
+    if not inbox.is_dir():
+        raise SystemExit(f"inbox missing at {inbox} — run \"memory init --vault <path>\"")
+    # The cross-document pass reads the derived index; a stale index would
+    # miss candidates that a just-written note holds. Incremental and cheap.
+    update_index(vault)
+    # Conflicts a human already ruled on (why this matters: see _verdict).
+    adjudicated = _adjudicated_facts(vault)
+    existing_cache: dict[Path, list[str]] = {}
+    result = _scan_inbox(vault, inbox, only, adjudicated, existing_cache)
     if verbose:
         _print_review(result)
     return result
@@ -336,8 +356,12 @@ def write_pending_list(vault: Path, result: dict) -> None:
         f"> 生成于 {time.strftime('%Y-%m-%d %H:%M')}。运行 \"python -m unified_memory.promoter --apply\" 晋升；",
         "> 或 \"--auto\" 一步完成（需显式开启）。",
         "<!-- sources: " + json.dumps(sorted(result["source_files"]), ensure_ascii=False) + " -->",
-        "",
     ]
+    if "source_fingerprints" in result:
+        lines.append(encode_meta(
+            result.get("source_fingerprints", {}), result.get("conflicted_sources", set()),
+        ))
+    lines.append("")
     if not result["pending"]:
         lines.append("_无待晋升事实。_")
     for i, p in enumerate(result["pending"], 1):
@@ -351,34 +375,8 @@ def write_pending_list(vault: Path, result: dict) -> None:
 
 def pending_sources(vault: Path, entries: list[dict]) -> set[str]:
     """Return the review snapshot's source files, with legacy-list fallback."""
-    for raw in read_maybe(situation_dir(vault) / PENDING_FILE).splitlines():
-        line = raw.strip()
-        if not (line.startswith("<!-- sources: ") and line.endswith(" -->")):
-            continue
-        try:
-            values = json.loads(line[len("<!-- sources: "):-len(" -->")])
-        except json.JSONDecodeError:
-            break
-        if isinstance(values, list) and all(isinstance(value, str) for value in values):
-            return set(values)
-        break
-    return {entry.get("来源", "") for entry in entries}
+    return parse_sources(read_maybe(situation_dir(vault) / PENDING_FILE), entries)
 
 
 def parse_pending_list(vault: Path) -> list[dict]:
-    path = situation_dir(vault) / PENDING_FILE
-    entries = []
-    for raw in read_maybe(path).splitlines():
-        line = raw.strip()
-        m = re.match(r"^- \[ \]\s*\d+\.\s+(分类:.*)$", line)
-        if not m:
-            continue
-        fields: dict[str, str] = {}
-        payload = m.group(1)
-        markers = [(key, payload.find(key + ":")) for key in ("分类", "目标", "来源", "取代", "溯源", "内容")]
-        markers = [(key, pos) for key, pos in markers if pos >= 0]
-        for key, pos in markers:
-            end = min((other for _, other in markers if other > pos), default=len(payload))
-            fields[key] = payload[pos + len(key) + 1:end].rstrip("｜ ")
-        entries.append(fields)
-    return entries
+    return parse_entries(read_maybe(situation_dir(vault) / PENDING_FILE))

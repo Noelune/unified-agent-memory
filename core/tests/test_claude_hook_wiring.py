@@ -75,7 +75,7 @@ class ClaudeHookWiringTest(unittest.TestCase):
 
     def _run_event(self, event: str, payload: dict) -> subprocess.CompletedProcess:
         entry = _snippet_entries()[event]
-        self.assertEqual(entry.get("type"), "exec", event)
+        self.assertEqual(entry.get("type"), "command", event)
         self.assertIn(entry.get("command"), _HOOK_PYTHON_NAMES, event)
         args = entry["args"]
         self.assertEqual(len(args), 2, event)
@@ -140,6 +140,96 @@ class ClaudeHookWiringTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
         self.assertFalse((self.state / "queue.jsonl").exists())
+
+class ClaudeHookConfigShapeTest(unittest.TestCase):
+    """The shipped snippet must be a shape Claude Code actually recognises."""
+
+    def test_all_three_entries_are_command_hooks_with_direct_args(self):
+        entries = _snippet_entries()
+        self.assertEqual(set(entries), {"SessionStart", "UserPromptSubmit", "SessionEnd"})
+        for event, entry in entries.items():
+            self.assertEqual(entry.get("type"), "command", event)
+            self.assertIn(entry.get("command"), _HOOK_PYTHON_NAMES, event)
+            self.assertIsInstance(entry.get("args"), list, event)
+            self.assertTrue(entry["args"][0].endswith("integrations/hooks/memory_hook.py"), event)
+        self.assertEqual(entries["UserPromptSubmit"].get("timeout"), 30)
+        self.assertIs(entries["SessionEnd"].get("async"), True)
+
+    def test_installer_output_is_recognised_by_claude_validator(self):
+        """Run the real installer, then validate the resulting settings shape.
+
+        `claude plugin validate` recognises command hooks and ignores exec ones.
+        The validation plugin is synthetic; it only carries the installed hook
+        config under hooks/hooks.json. When the local CLI is unavailable, the
+        shape assertion above still runs and the boundary is recorded.
+        """
+        import contextlib
+        import io
+        import subprocess
+
+        with patch.dict(sys.modules, {"deploy": __import__("setup.deploy", fromlist=["main"])}):
+            from setup.setup import install_claude_hooks
+
+        claude_dir = Path(tempfile.mkdtemp(prefix="um-claude-config-"))
+        self.addCleanup(shutil.rmtree, claude_dir, ignore_errors=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            msg = install_claude_hooks(REPO, claude_dir=claude_dir)
+        self.assertIn("installed", msg)
+        installed = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+        for event, groups in installed["hooks"].items():
+            for group in groups:
+                for entry in group["hooks"]:
+                    self.assertEqual(entry.get("type"), "command", event)
+                    self.assertIsInstance(entry.get("args"), list)
+
+        if not shutil.which("claude"):
+            self.skipTest("claude CLI unavailable — installer shape checked, validator not run")
+        plugin = Path(tempfile.mkdtemp(prefix="um-claude-plugin-"))
+        self.addCleanup(shutil.rmtree, plugin, ignore_errors=True)
+        (plugin / ".claude-plugin").mkdir()
+        (plugin / ".claude-plugin" / "plugin.json").write_text(
+            json.dumps({
+                "name": "um-hook-shape-check", "version": "0.0.1",
+                "description": "temporary hook-shape validation fixture",
+                "author": {"name": "unified-agent-memory"},
+            }),
+            encoding="utf-8",
+        )
+        (plugin / "hooks").mkdir()
+        (plugin / "hooks" / "hooks.json").write_text(
+            json.dumps({"hooks": installed["hooks"]}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        (plugin / "README.md").write_text(
+            "# um-hook-shape-check\n\n"
+            "Temporary fixture for validating that unified-agent-memory hook entries use "
+            "the Claude Code command hook shape. It is created by the test suite, validates "
+            "the installed settings, and is removed immediately afterwards. Nothing here "
+            "is a published plugin and no hook is executed during validation.\n",
+            encoding="utf-8",
+        )
+        (plugin / "LICENSE").write_text("MIT\n", encoding="utf-8")
+        cfg = Path(tempfile.mkdtemp(prefix="um-claude-cli-cfg-"))
+        self.addCleanup(shutil.rmtree, cfg, ignore_errors=True)
+        env = os.environ.copy()
+        env["CLAUDE_CONFIG_DIR"] = str(cfg)
+        proc = subprocess.run(
+            ["claude", "plugin", "validate", str(plugin), "--json", "--strict"],
+            capture_output=True, text=True, env=env, timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["success"], report)
+        hook_entries = [c for c in report.get("contents", []) if c.get("type") == "hooks"]
+        # A clean validator run omits clean files from `contents` entirely;
+        # recognition is reported in `provides.hooks`.
+        self.assertEqual(hook_entries, [])
+        self.assertEqual(len(report["provides"]["hooks"]), 3, report["provides"]["hooks"])
+        self.assertEqual(
+            {entry["event"] for entry in report["provides"]["hooks"]},
+            {"SessionStart", "UserPromptSubmit", "SessionEnd"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

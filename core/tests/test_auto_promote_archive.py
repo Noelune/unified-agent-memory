@@ -78,5 +78,177 @@ class AutoPromoteArchiveTests(unittest.TestCase):
         promoter.auto_promote(self.vault, verbose=False)
         self.assertFalse(submission.exists())
 
+class AutoPromoteWindowTests(unittest.TestCase):
+    """M02: the review -> lock window must not promote stale or archive edited sources."""
+
+    def setUp(self) -> None:
+        self.vault = make_scratch_vault()
+        self.inbox = canonical_dir(self.vault) / "Agent提交区"
+
+    def tearDown(self) -> None:
+        destroy_scratch(self.vault)
+
+    def test_auto_promote_skips_source_edited_after_review(self) -> None:
+        from unittest.mock import patch
+        from unified_memory.app.govern import promote as promote_mod
+        from unified_memory.infra.vault import read_maybe
+
+        src = self.inbox / "tester-20260101-01.md"
+        src.write_text("- 环境路径是 C:/example/old-path\n", encoding="utf-8")
+        real_review = promote_mod.review
+
+        def review_then_edit(vault, **kwargs):
+            res = real_review(vault, **kwargs)
+            src.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+            return res
+
+        with patch.object(promote_mod, "review", side_effect=review_then_edit):
+            n = promoter.auto_promote(self.vault, verbose=False)
+
+        self.assertEqual(n, 0)
+        self.assertNotIn("old-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertTrue(src.is_file())
+        self.assertIn("new-path", read_maybe(src))
+        self.assertFalse((self.inbox / "已处理" / src.name).exists())
+
+        # A fresh pass promotes the new content and archives it.
+        n2 = promoter.auto_promote(self.vault, verbose=False)
+        self.assertEqual(n2, 1)
+        self.assertIn("new-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertFalse(src.exists())
+
+    def test_accept_refuses_when_source_changed_after_review(self) -> None:
+        from unittest.mock import patch
+        from unified_memory.app.govern import promote as promote_mod
+        from unified_memory.infra.vault import read_maybe
+
+        name = "tester-20260101-01.md"
+        src = self.inbox / name
+        src.write_text("- 环境路径是 C:/example/old-path\n", encoding="utf-8")
+        real_review = promote_mod.review
+
+        def review_then_edit(vault, **kwargs):
+            res = real_review(vault, **kwargs)
+            src.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+            return res
+
+        with patch.object(promote_mod, "review", side_effect=review_then_edit):
+            result = promoter.accept(self.vault, name)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "changed")
+        self.assertNotIn("old-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertTrue(src.is_file())
+        self.assertFalse((self.inbox / "已处理" / name).exists())
+
+        again = promoter.accept(self.vault, name)
+        self.assertTrue(again["ok"], again)
+        self.assertIn("new-path", read_maybe(canonical_path(self.vault, "env")))
+        self.assertFalse(src.exists())
+
+
+class AutoPromoteStatusSummaryTests(unittest.TestCase):
+    """P2-7: schedule stamp and summary match completed/partial/stale/zero."""
+
+    def setUp(self) -> None:
+        self.vault = make_scratch_vault()
+        self.inbox = canonical_dir(self.vault) / "Agent提交区"
+
+    def tearDown(self) -> None:
+        destroy_scratch(self.vault)
+
+    def _schedule(self):
+        from unified_memory.infra.schedule import read_schedule_state
+
+        return read_schedule_state(self.vault)
+
+    def test_all_stale_auto_does_not_stamp_and_names_the_source(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from unified_memory.app.govern import promote as promote_mod
+
+        src = self.inbox / "tester-20260101-01.md"
+        src.write_text("- 环境路径是 C:/example/old-path\n", encoding="utf-8")
+        real_review = promote_mod.review
+
+        def review_then_edit(vault, **kwargs):
+            res = real_review(vault, **kwargs)
+            src.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+            return res
+
+        buf = io.StringIO()
+        with patch.object(promote_mod, "review", side_effect=review_then_edit), redirect_stdout(buf):
+            n = promoter.auto_promote(self.vault, verbose=True)
+        self.assertEqual(n, 0)
+        self.assertNotIn("last_promote", self._schedule())
+        out = buf.getvalue()
+        self.assertIn("re-review", out)
+        self.assertIn(src.name, out)
+        self.assertIn("changed", out)
+
+    def test_partial_stale_auto_stamps_and_names_changed_source(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from unified_memory.app.govern import promote as promote_mod
+
+        good = self.inbox / "tester-20260101-01.md"
+        bad = self.inbox / "tester-20260101-02.md"
+        good.write_text("- 环境路径是 C:/example/good-path\n", encoding="utf-8")
+        bad.write_text("- 备份目录是 D:/backups\n", encoding="utf-8")
+        real_review = promote_mod.review
+
+        def review_then_edit(vault, **kwargs):
+            res = real_review(vault, **kwargs)
+            bad.write_text("- 备份目录是 E:/replaced\n", encoding="utf-8")
+            return res
+
+        buf = io.StringIO()
+        with patch.object(promote_mod, "review", side_effect=review_then_edit), redirect_stdout(buf):
+            n = promoter.auto_promote(self.vault, verbose=True)
+        self.assertEqual(n, 1)
+        self.assertIn("last_promote", self._schedule())
+        out = buf.getvalue()
+        self.assertIn(good.name, out)
+        self.assertIn(bad.name, out)
+        self.assertIn("re-review", out)
+        self.assertTrue(bad.is_file())
+        self.assertIn("E:/replaced", bad.read_text(encoding="utf-8"))
+
+    def test_zero_changes_and_all_conflict_auto_stamp_with_reasons(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        ui = canonical_path(self.vault, "ui")
+        ui.write_text(ui.read_text(encoding="utf-8") + "\n- prefers dark theme in the UI（写入 2026-08-01｜来源：Agent提交区/x.md）\n", encoding="utf-8")
+        dup = self.inbox / "tester-20260101-01.md"
+        dup.write_text("- prefers dark theme in the UI\n", encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            n = promoter.auto_promote(self.vault, verbose=True)
+        self.assertEqual(n, 0)
+        self.assertIn("last_promote", self._schedule())
+        self.assertIn(dup.name, buf.getvalue())
+        self.assertFalse(dup.exists())
+
+    def test_all_conflict_auto_stamps_and_holds_source(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        env = canonical_path(self.vault, "env")
+        env.write_text(env.read_text(encoding="utf-8") + "\n- 同步端口为 8443（写入 2026-01-01｜来源：Agent提交区/old.md）\n", encoding="utf-8")
+        conflict = self.inbox / "tester-20260101-01.md"
+        conflict.write_text("- 同步端口为 9443\n", encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            n = promoter.auto_promote(self.vault, verbose=True)
+        self.assertEqual(n, 0)
+        self.assertTrue(conflict.is_file())
+        self.assertIn("last_promote", self._schedule())
+        self.assertIn(conflict.name, buf.getvalue())
+        self.assertIn("conflict", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

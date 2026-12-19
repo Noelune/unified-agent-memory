@@ -128,8 +128,12 @@ class MemoryCoreTest(unittest.TestCase):
         result = mem_mod.search_index("api_key", 8, self.vault)
         self.assertNotIn("shortkey", str(result))
         import sqlite3
-        with sqlite3.connect(mem_mod.index_db_for(self.vault)) as conn:
+
+        conn = sqlite3.connect(mem_mod.index_db_for(self.vault))
+        try:
             content = "\n".join(row[0] for row in conn.execute("SELECT content FROM fts"))
+        finally:
+            conn.close()
         self.assertNotIn("shortkey", content)
 
     def test_index_is_isolated_per_vault_and_removes_deleted_files(self):

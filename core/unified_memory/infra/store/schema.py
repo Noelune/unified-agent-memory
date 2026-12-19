@@ -481,6 +481,10 @@ def get_conn(vault: Path, index_db: Path | None = None) -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous = NORMAL")
     except sqlite3.Error:
         pass
-    _ensure_schema(conn)
-    _migrate_schema(conn, db_path)
+    try:
+        _ensure_schema(conn)
+        _migrate_schema(conn, db_path)
+    except BaseException:
+        conn.close()
+        raise
     return conn

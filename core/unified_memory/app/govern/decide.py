@@ -11,19 +11,30 @@ Split out of promoter.py in B5.4.
 """
 from __future__ import annotations
 
+import hashlib
 import time
 from pathlib import Path
 
 from ...domain import state as domain_state
+from ...domain.conflict import entry_key
 from ...domain.facts import _comparable, active_fact_lines, append_active_facts, move_to_superseded
-from ...domain.markdown import bare_fact_line, claim_id_of, fact_lines, redact, write_stamp
+from ...domain.markdown import bare_fact_line, fact_lines, redact, write_stamp
 from ...domain.policy import ADJUDICATED_FILE, CONFLICT_FILE
 from ...infra.lock import file_lock
 from ...infra.store import get_conn, record_audit
-from ...infra.store.ledger import new_claim_id, record_supersedence, refresh_doc
+from ...infra.store.ledger import (
+    claim_text,
+    new_claim_id,
+    record_supersedence,
+    refresh_doc,
+    superseding_claim,
+)
 from ...infra.vault import atomic_write, canonical_dir, read_maybe, situation_dir
 from ..maintain.conflict_scan import PROPAGATION_SOURCE, scan_propagation
-from .promote import _resolve_target, archive_sources
+from ..maintain.drift_verify import DRIFT_SOURCE
+from . import decision_tx
+from .oldfact import active_fact_claim, locate_active_fact, normalize_fact, resolve_note_clue
+from .promote import _refresh_index, _resolve_target, archive_sources
 from .queue import append_conflict, read_conflicts, record_adjudication, remove_conflict
 from .review import _adjudicated_facts
 
@@ -99,60 +110,230 @@ def _record_decision_audit(vault: Path, entry: dict, choice: str, why: str) -> N
     )
 
 
-def _apply_replace(vault: Path, entry: dict, choice: str, why: str) -> dict:
-    """``用新`` / ``并存``: rewrite the canonical note and dequeue under one lock."""
-    target = _resolve_target(vault, entry)
-    with file_lock(vault):
-        existing = read_maybe(target)
-        # A JSON entry stores `旧` already bare; a hand-written block stores
-        # the whole markdown line, stamp and bullet included. Normalize both
-        # before comparing, or 用新 finds nothing to remove on the block
-        # shape and quietly appends the new fact beside the old one.
-        raw_old = str(entry.get("旧", "")).strip()
-        old = _comparable(raw_old) if raw_old else ""
-        old_claim_id = ""
-        if choice == "用新" and old:
-            # Batch D: the replaced line carries its claim id in the vault
-            # text — read it before the move so the ledger can close the
-            # old claim's validity window.
-            for ln in existing.splitlines():
-                if _comparable(ln) == old and claim_id_of(ln):
-                    old_claim_id = claim_id_of(ln)
-                    break
-            # Retire, do not delete: `promote` has always moved the old line
-            # under 已取代 (via _move_to_superseded), and this path deleted
-            # it outright — so the note claimed the old value had never
-            # existed and the only record of it was the adjudication log.
-            # Two writers of the same fact, two different meanings.
-            existing = move_to_superseded(existing, lambda ln: _comparable(ln) == old)
-        new = entry.get("新", "").strip()
+def _refused(choice: str, reason: str) -> dict:
+    return {"ok": False, "reason": reason, "choice": choice,
+            "applied": False, "target": None}
+
+
+def _rel(vault: Path, path: Path) -> str:
+    return str(path.relative_to(vault)) if path.is_relative_to(vault) else str(path)
+
+
+def _queue_entry_gone(vault: Path, entry: dict) -> bool:
+    """A queue-backed entry must still be pending under the lock.
+
+    Entries read through ``read_conflicts`` carry a ``format`` key; a stale
+    click (already ruled elsewhere) must come back as the existing
+    ``not-found`` instead of applying the same ruling twice. Programmatic
+    callers that pass a bare dict (no queue round-trip) keep their old
+    contract.
+    """
+    if "format" not in entry:
+        return False
+    wanted = entry_key(entry)
+    return not any(entry_key(pending) == wanted for pending in read_conflicts(vault))
+
+
+def _locate_reason(status: str) -> str:
+    return {"none": "old-not-found", "retired": "old-retired",
+            "ambiguous": "old-ambiguous"}.get(status, "old-not-found")
+
+
+def _locate_old_note(vault: Path, entry: dict, target: Path) -> tuple[Path | None, str, str]:
+    """(old note, old claim id, refusal reason) for a 用新 ruling.
+
+    The old fact must be a unique ACTIVE line in the note the entry points
+    at (the 跨文档 clue when present, otherwise the target note). A moved,
+    retired or duplicated old fact is refused rather than mis-written.
+    """
+    located = locate_active_fact(vault, str(entry.get("旧", "")))
+    if located["status"] != "unique":
+        return None, "", _locate_reason(located["status"])
+    clue = str(entry.get("跨文档") or "").strip()
+    expected = resolve_note_clue(vault, clue) if clue else Path(target).resolve()
+    if expected is None or Path(located["path"]).resolve() != Path(expected).resolve():
+        return None, "", "old-moved"
+    return located["path"], located["claim_id"], ""
+
+
+def _append_new_fact(
+    vault: Path, existing: str, entry: dict, new: str, *, check_all: bool, fresh_id: str,
+) -> tuple[str, str]:
+    """Append the incoming fact line when it is not already active."""
+    if not new:
+        return existing, fresh_id
+    if check_all:
+        exists, existing_id = active_fact_claim(vault, new)
+    else:
         prior = active_fact_lines(existing)
-        fresh_claim_id = ""
-        if new and new not in prior:
-            # Batch D: the incoming fact is born with its permanent block id.
-            fresh_claim_id = new_claim_id()
-            existing = append_active_facts(
-                existing,
-                [f"- {new}{write_stamp(entry.get('来源', 'inbox'))} ^c-{fresh_claim_id}"],
-            )
-        atomic_write(target, existing)
-        record_adjudication(vault, entry, choice, why=why, locked=True)
-        remove_conflict(vault, entry, locked=True)
-        archive_settled_source(vault, entry, locked=True)
+        exists = new in prior or normalize_fact(new) in {normalize_fact(p) for p in prior}
+        existing_id = ""
+    if exists:
+        return existing, existing_id
+    fresh_id = fresh_id or new_claim_id()
+    line = f"- {new}{write_stamp(entry.get('来源', 'inbox'))} ^c-{fresh_id}"
+    return append_active_facts(existing, [line]), fresh_id
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _save_stage(vault: Path, tx: dict) -> None:
+    decision_tx.save_decision(vault, tx)
+
+
+def _stage_index(tx: dict) -> int:
+    stage = tx.get("stage", "prepared")
+    return decision_tx.STAGES.index(stage) if stage in decision_tx.STAGES else 0
+
+
+def _execute_tx(vault: Path, entry: dict, choice: str, why: str, tx: dict) -> dict:
+    """Run/resume the durable ruling stages in order; every stage is repeatable."""
+    key, note = tx["key"], Path(vault) / tx["note_rel"]
+    idx, stages = _stage_index(tx), decision_tx.STAGES
+    if idx < stages.index("written"):
+        current = read_maybe(note)
+        digest = _sha256(current)
+        if digest == tx["after_sha"]:
+            pass
+        elif digest == tx["before_sha"]:
+            atomic_write(note, tx["after_text"])
+        else:
+            decision_tx.remove_decision(vault, key)
+            return _refused(choice, "note-changed")
+        tx["stage"] = "written"
+        _save_stage(vault, tx)
+        idx = stages.index("written")
+    if idx < stages.index("logged"):
+        if not decision_tx.adjudication_logged(vault, entry, choice):
+            record_adjudication(vault, entry, choice, why=why, locked=True)
+        tx["stage"] = "logged"
+        _save_stage(vault, tx)
+        idx = stages.index("logged")
+    if idx < stages.index("ledger"):
+        _ledger_after_replace(vault, note, str(tx.get("old_claim_id", "")), str(tx.get("fresh_claim_id", "")))
+        tx["stage"] = "ledger"
+        _save_stage(vault, tx)
+        idx = stages.index("ledger")
+    if idx < stages.index("audited"):
         _record_decision_audit(vault, entry, choice, why)
-        # Batch D: the ledger projection follows the write — the new claim's
-        # row, and (for 用新) the closed window + supersedes link + event.
-        _ledger_after_replace(vault, target, old_claim_id, fresh_claim_id)
-        # P1-3 propagation sweep (read-only scan → queue-only write): a 用新
-        # ruling retires the old value, but any OTHER active fact still saying
-        # the same thing keeps dragging the retired value into retrieval. The
-        # whole block above holds the vault file_lock, so the enqueue runs
-        # with locked=True (the queue's file_lock is not reentrant).
-        _enqueue_carriers(vault, old, new, old_claim_id, fresh_claim_id, target, choice)
-    return {
-        "ok": True, "reason": None, "choice": choice, "applied": True,
-        "target": str(target.relative_to(vault)) if target.is_relative_to(vault) else str(target),
+        tx["stage"] = "audited"
+        _save_stage(vault, tx)
+        idx = stages.index("audited")
+    if idx < stages.index("carriers"):
+        _enqueue_carriers(
+            vault,
+            str(tx.get("carrier_old", "")),
+            str(tx.get("replacement", "")),
+            str(tx.get("old_claim_id", "")),
+            str(tx.get("fresh_claim_id", "")),
+            note,
+            choice,
+        )
+        tx["stage"] = "carriers"
+        _save_stage(vault, tx)
+        idx = stages.index("carriers")
+    if idx < stages.index("dequeued"):
+        if any(decision_tx.key_for(pending) == key for pending in read_conflicts(vault)):
+            remove_conflict(vault, entry, locked=True)
+        tx["stage"] = "dequeued"
+        _save_stage(vault, tx)
+        idx = stages.index("dequeued")
+    if idx < stages.index("archived"):
+        archive_settled_source(vault, entry, locked=True)
+        tx["stage"] = "archived"
+        _save_stage(vault, tx)
+    decision_tx.remove_decision(vault, key)
+    return {"ok": True, "reason": None, "choice": choice, "applied": True,
+            "target": _rel(vault, note)}
+
+
+def _apply_propagation(vault: Path, entry: dict, target: Path, why: str) -> dict:
+    """用新 on a supersede-scan entry: retire the carrier line.
+
+    The carrier lives in 新; the final successor is resolved through the
+    ledger chain and verified ACTIVE in the canonical notes, so a retired
+    intermediate value can never be resurrected or reuse a retired claim id.
+    """
+    carrier = str(entry.get("新", "")).strip()
+    located = locate_active_fact(vault, carrier)
+    if located["status"] != "unique":
+        return _refused("用新", _locate_reason(located["status"]))
+    note = Path(located["path"])
+    if note.resolve() != Path(target).resolve():
+        return _refused("用新", "old-moved")
+    carrier_claim = located["claim_id"]
+    replacement, final_id, reason = decision_tx.resolve_final_successor(vault, entry)
+    if reason:
+        return _refused("用新", reason)
+    before = read_maybe(note)
+    existing = move_to_superseded(
+        before, lambda ln: _comparable(ln) == normalize_fact(carrier))
+    existing, fresh_claim_id = _append_new_fact(
+        vault, existing, entry, replacement, check_all=True, fresh_id=final_id)
+    tx = {
+        "version": 1, "key": decision_tx.key_for(entry), "choice": "用新", "why": why,
+        "kind": "propagation", "note_rel": _rel(vault, note),
+        "before_sha": _sha256(before), "after_sha": _sha256(existing),
+        "after_text": existing, "old_claim_id": carrier_claim,
+        "fresh_claim_id": fresh_claim_id or final_id,
+        "carrier_old": normalize_fact(carrier), "replacement": replacement,
+        "stage": "prepared", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    _save_stage(vault, tx)
+    return _execute_tx(vault, entry, "用新", why, tx)
+
+
+def _apply_normal(vault: Path, entry: dict, choice: str, why: str, target: Path) -> dict:
+    raw_old = str(entry.get("旧", "")).strip()
+    old = _comparable(raw_old) if raw_old else ""
+    new = entry.get("新", "").strip()
+    source = str(entry.get("来源", "")).strip()
+    retire_old = choice == "用新" and bool(old) and source != DRIFT_SOURCE
+    note, old_claim_id = target, ""
+    if retire_old:
+        note, old_claim_id, reason = _locate_old_note(vault, entry, target)
+        if reason:
+            return _refused(choice, reason)
+    before = read_maybe(note)
+    existing = before
+    if retire_old:
+        existing = move_to_superseded(existing, lambda ln: _comparable(ln) == old)
+    existing, fresh_claim_id = _append_new_fact(
+        vault, existing, entry, new, check_all=retire_old, fresh_id="")
+    tx = {
+        "version": 1, "key": decision_tx.key_for(entry), "choice": choice, "why": why,
+        "kind": "replace", "note_rel": _rel(vault, note),
+        "before_sha": _sha256(before), "after_sha": _sha256(existing),
+        "after_text": existing, "old_claim_id": old_claim_id,
+        "fresh_claim_id": fresh_claim_id, "carrier_old": old, "replacement": new,
+        "stage": "prepared", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    _save_stage(vault, tx)
+    return _execute_tx(vault, entry, choice, why, tx)
+
+
+def _apply_replace(vault: Path, entry: dict, choice: str, why: str) -> dict:
+    """``用新`` / ``并存``: resumable transaction under one lock."""
+    target = _resolve_target(vault, entry)
+    key = decision_tx.key_for(entry)
+    source = str(entry.get("来源", "")).strip()
+    with file_lock(vault):
+        pending = decision_tx.load_decision(vault, key)
+        if pending is not None:
+            if pending.get("choice") != choice:
+                return _refused(choice, "in-progress")
+            result = _execute_tx(vault, entry, choice, why, pending)
+        elif _queue_entry_gone(vault, entry):
+            return _refused(choice, "not-found")
+        elif choice == "用新" and source == PROPAGATION_SOURCE:
+            result = _apply_propagation(vault, entry, target, why)
+        else:
+            result = _apply_normal(vault, entry, choice, why, target)
+    if result.get("ok"):
+        _refresh_index(vault)
+    return result
 
 
 def _ledger_after_replace(vault: Path, target: Path, old_claim_id: str, fresh_claim_id: str) -> None:
@@ -199,6 +380,8 @@ def _record_only(vault: Path, entry: dict, choice: str, why: str) -> dict:
     another process cannot observe a half-resolved conflict.
     """
     with file_lock(vault):
+        if _queue_entry_gone(vault, entry):
+            return _refused(choice, "not-found")
         record_adjudication(vault, entry, choice, why=why, locked=True)
         remove_conflict(vault, entry, locked=True)
         archive_settled_source(vault, entry, locked=True)
@@ -266,6 +449,9 @@ def adjudicate(vault: Path) -> None:
         result = decide(vault, entry, choice)
         if result["ok"]:
             continue
-        print(f"  unknown choice {choice!r} — treated as 跳过")
-        decide(vault, entry, "跳过")
+        if result["reason"] == "unknown-choice":
+            print(f"  unknown choice {choice!r} — treated as 跳过")
+            decide(vault, entry, "跳过")
+        else:
+            print(f"  cannot apply {choice!r}: {result['reason']} — entry kept for re-review")
     print("\nadjudication recorded in " + str(situation_dir(vault) / ADJUDICATED_FILE))

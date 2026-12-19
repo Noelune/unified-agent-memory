@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
 
 from unified_memory import memory as mem_mod  # noqa: E402
 from unified_memory import promoter  # noqa: E402
+from unified_memory.domain.policy import NON_SUBMISSION_FILES  # noqa: E402
+from unified_memory.infra.vault import canonical_dir  # noqa: E402
 
 
 def main() -> int:
@@ -47,6 +49,12 @@ def main() -> int:
             info.append(f"promoter review ok ({len(result['pending'])} pending, {result['duplicates']} dup, {result['conflicts']} conflict)")
         except Exception as exc:  # noqa: BLE001
             failures.append(f"promoter review failed: {exc}")
+        inbox = canonical_dir(vault) / "Agent提交区"
+        pending = (
+            len([p for p in inbox.glob("*.md") if p.name not in NON_SUBMISSION_FILES])
+            if inbox.is_dir() else 0
+        )
+        info.append(f"inbox pending files: {pending}")
 
     print("selfcheck:")
     for line in info:

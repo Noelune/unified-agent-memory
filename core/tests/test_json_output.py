@@ -97,6 +97,14 @@ class AdviseCliTest(unittest.TestCase):
             "50-Agent-Context\\常用路径与环境.md",
         )
         self.key = entry_key(read_conflicts(self.vault)[0])
+        from unified_memory.infra.vault import canonical_path
+
+        env = canonical_path(self.vault, "env")
+        env.write_text(
+            read_maybe(env)
+            + "\n- 备份目录是 C:\\backups（写入 2026-10-16｜来源：Agent提交区/x.md）\n",
+            encoding="utf-8",
+        )
 
     def tearDown(self):
         destroy_scratch(self.vault)

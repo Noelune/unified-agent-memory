@@ -251,6 +251,13 @@ class ConflictFormatTest(unittest.TestCase):
 
     def test_a_target_outside_the_vault_is_never_written(self):
         outside = self.vault.parent / "escaped.md"
+        from unified_memory.infra.vault import canonical_path
+
+        env = canonical_path(self.vault, "env")
+        env.write_text(
+            read_maybe(env) + "\n- 备份目录是 C:/backups（写入 2026-10-16｜来源：Agent提交区/x.md）\n",
+            encoding="utf-8",
+        )
         self.queue.write_text(
             BLOCK.replace(
                 "- 所在：50-Agent-Context\\常用路径与环境.md",
@@ -425,7 +432,17 @@ class AdjudicationReasonTest(unittest.TestCase):
     def tearDown(self):
         destroy_scratch(self.vault)
 
+    def _seed_old_line(self):
+        from unified_memory.infra.vault import canonical_path
+
+        env = canonical_path(self.vault, "env")
+        env.write_text(
+            read_maybe(env) + "\n- 备份目录是 C:/backups（写入 2026-10-16｜来源：Agent提交区/x.md）\n",
+            encoding="utf-8",
+        )
+
     def test_the_reason_is_written_below_the_verdict_line(self):
+        self._seed_old_line()
         self.queue.write_text(BLOCK, encoding="utf-8")
         entry = read_conflicts(self.vault)[0]
 
@@ -457,6 +474,7 @@ class AdjudicationReasonTest(unittest.TestCase):
         self.assertEqual(facts, {"端口是 9090"})
 
     def test_no_reason_means_no_reason_line(self):
+        self._seed_old_line()
         self.queue.write_text(BLOCK, encoding="utf-8")
         entry = read_conflicts(self.vault)[0]
 

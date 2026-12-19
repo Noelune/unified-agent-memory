@@ -12,7 +12,11 @@ pip install -e ./core        # from this repository (editable, stdlib only)
 ## Usage
 
 ```sh
-memory init --vault ~/Documents/AgentMemory      # create the vault structure
+memory init --vault ~/Documents/AgentMemory      # create the vault structure (also write the default config)
+memory init --vault /tmp/sandbox-vault --no-config  # isolated vault: do not write/back up default config
+#   use it explicitly afterwards with --vault <path> or UNIFIED_MEMORY_VAULT=<path>;
+#   the setup entry also has --no-hooks (skip personal Claude hooks) and
+#   `python setup/setup.py init --vault <path> --no-config --no-hooks` combines both.
 memory submit "the staging server runs on 127.0.0.1:8080" --agent alpha
 memory search "staging server"                   # output is <memory-data> wrapped
 memory show prefs

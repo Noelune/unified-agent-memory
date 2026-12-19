@@ -124,7 +124,10 @@ class RemoteSearchTest(unittest.TestCase):
             )
             with self.assertRaises(urllib.error.HTTPError) as raised:
                 urllib.request.urlopen(request)
-            self.assertEqual(raised.exception.code, 400)
+            try:
+                self.assertEqual(raised.exception.code, 400)
+            finally:
+                raised.exception.close()
 
     def test_remote_text_output_keeps_the_citation_id(self):
         """The id must survive the server-side redaction.
