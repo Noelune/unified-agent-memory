@@ -326,7 +326,7 @@ translating `VaultMissing`, (5) `VaultMissing` stops deriving from
    `memory init` resolves `~/.unified-memory.yaml` from the *child* process's
    `HOME`, so a probe that ran `init` in a subprocess repointed the real file at
    a scratch directory that was deleted moments later. Restored byte-for-byte
-   (`vault: C:\Users\zhaowei\OneDrive\Desktop\Obsidian Vault`, 57 bytes) and
+   (`vault: C:\Users\<user>\OneDrive\Desktop\Obsidian Vault`, 56 bytes) and
    confirmed with `memory status --json` (478 memories, `structure: ok`). Every
    probe now sets `HOME` and `USERPROFILE`, and `init()` asserts that the config
    it wrote landed inside the scratch root before the case is allowed to run.

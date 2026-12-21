@@ -723,7 +723,7 @@
         "latency_ms": 99.6
       },
       {
-        "query": "zhaowei",
+        "query": "<user>",
         "docs": [
           "工程执行规则.md"
         ],

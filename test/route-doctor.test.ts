@@ -60,10 +60,10 @@ describe('shapeDoctorResult', () => {
     const real = JSON.stringify({
       ok: true, command: 'doctor',
       data: {
-        vault: 'C:\\Users\\zhaowei\\OneDrive\\Desktop\\Obsidian Vault',
+        vault: 'C:\\Users\\<user>\\OneDrive\\Desktop\\Obsidian Vault',
         ok: true,
         index: {
-          path: 'C:\\Users\\zhaowei\\.unified-memory\\index-71a0477711752b6b.db',
+          path: 'C:\\Users\\<user>\\.unified-memory\\index-71a0477711752b6b.db',
           bytes: 6062080, journalMode: 'wal', docs: 20,
           memories: 477, active: 477, superseded: 0, vectors: 377,
           accesses: 679, graphNodes: 1202, graphEdges: 5000,
@@ -167,11 +167,11 @@ describe('shapeDoctorResult', () => {
       ok: true, command: 'doctor',
       data: {
         ok: false,
-        vault: 'C:\\Users\\zhaowei\\definitely-not-here-xyz',
+        vault: 'C:\\Users\\<user>\\definitely-not-here-xyz',
         issues: [{
           severity: 'error',
           code: 'vault-missing',
-          message: 'vault not initialized at C:\\Users\\zhaowei\\definitely-not-here-xyz — run "memory init --vault <path>" (or set UNIFIED_MEMORY_VAULT)',
+          message: 'vault not initialized at C:\\Users\\<user>\\definitely-not-here-xyz — run "memory init --vault <path>" (or set UNIFIED_MEMORY_VAULT)',
           hint: 'Run `memory init --vault <path>` or fix ~/.unified-memory.yaml.',
         }],
       },
@@ -183,7 +183,7 @@ describe('shapeDoctorResult', () => {
     expect(p.issues).toEqual([{
       severity: 'error',
       code: 'vault-missing',
-      message: 'vault not initialized at C:\\Users\\zhaowei\\definitely-not-here-xyz — run "memory init --vault <path>" (or set UNIFIED_MEMORY_VAULT)',
+      message: 'vault not initialized at C:\\Users\\<user>\\definitely-not-here-xyz — run "memory init --vault <path>" (or set UNIFIED_MEMORY_VAULT)',
       hint: 'Run `memory init --vault <path>` or fix ~/.unified-memory.yaml.',
     }])
     // And the measurement is absent, not zero. This is the assertion that was

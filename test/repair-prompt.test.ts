@@ -20,7 +20,7 @@ import type { HealthFinding } from '../src/client/view.ts'
 const AT = '2026-10-20T01:02:03.000Z'
 
 const ENV: RepairEnv = {
-  vault: 'C:\\Users\\zhaowei\\OneDrive\\Desktop\\Obsidian Vault',
+  vault: 'C:\\Users\\<user>\\OneDrive\\Desktop\\Obsidian Vault',
   coreVersion: '0.8.0',
   counts: { memories: 476, vectors: 476, conflicts: 0, inbox: 1, duplicates: 0, orphans: 2 },
 }

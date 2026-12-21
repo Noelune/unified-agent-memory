@@ -177,7 +177,7 @@ ref.release()
 </memory-data>
 
 环境：
-- vault：C:\Users\zhaowei\OneDrive\Desktop\Obsidian Vault
+- vault：C:\Users\<user>\OneDrive\Desktop\Obsidian Vault
 - 核心调用：python -m unified_memory.memory <子命令>（PATH 上可能没有 memory 命令，优先用这个形式）
 - 你的 shell 工作目录不一定是 vault，命令请带全路径或用上面的 python 形式。
 
