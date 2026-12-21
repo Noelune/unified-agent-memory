@@ -210,17 +210,39 @@ def read_maybe(path: Path) -> str:
 # would push credential labels into search results.
 KNOWLEDGE_SUBDIRS = ("20-Knowledge", "30-Knowledge")
 
+# Areas inside 50-Agent-Context that are out of the index BY DESIGN — the
+# unindexed-notes tripwire must not fire on them. 情境信息/未归类事实.md is the
+# one exception (it IS indexed); every other file there is workflow state.
+NON_INDEXED_AREAS = frozenset({
+    SUBMISSION_DIR,
+    SESSION_DIR,
+    "Hermes会话自动归档",
+    SITUATION_DIR,
+    FORGET_DIR,
+    "知识库周报",
+})
+
+
+def _index_skip_name(name: str) -> bool:
+    """True for a file or folder name the derived index never treats as a fact note."""
+    lower = name.lower()
+    return (
+        name.startswith(("_", "."))
+        or name == "README.md"
+        or is_conflict_copy(name)
+        or ".bak" in lower
+    )
+
 
 def indexed_files(vault: Path) -> list[Path]:
     """Canonical .md files that actually hold facts (moved verbatim from
     index.py, B2 — this is vault layout, not storage).
 
-    Top-level notes, plus the one situation note the promoter writes facts
-    into. `情境信息/未归类事实.md` used to be excluded by a top-level-only
-    glob, so every fact the classifier could not place was written, stamped
-    and locked — and then permanently invisible to search. The rest of
-    情境信息/ is workflow state (待晋升 / 冲突 / 已裁决) and 已处理/ is the
-    inbox archive; indexing those would surface duplicates and stale rows.
+    Notes under ``50-Agent-Context/`` are walked recursively so a large
+    canonical note split into a sub-volume folder (``工程执行规则/*.md``)
+    stays searchable. ``情境信息/未归类事实.md`` is the one nested situation
+    note that holds facts; the rest of 情境信息/ is workflow state
+    (待晋升 / 冲突 / 已裁决) and 已处理/ is the inbox archive.
 
     Sync-client conflict copies (``note 2.md``, ``note-副本.md`` …) are skipped:
     they are an unresolved duplicate of a note, not another source of truth.
@@ -234,43 +256,35 @@ def indexed_files(vault: Path) -> list[Path]:
     search. ``40-Reference`` stays out — it is reference documentation and the
     credential tables live there, not recallable facts. The workflow/archive
     areas inside 50-Agent-Context (inbox, archives, situation, forget area)
-    stay out for the same duplicate/stale-row reasons as before.
+    stay out for the same duplicate/stale-row reasons as before. Dot-prefixed,
+    underscore-prefixed and ``.bak*`` names are skipped at every depth.
     """
     ctx = canonical_dir(vault)
     if not ctx.is_dir():
         return []
-    files = [
-        p
-        for p in sorted(ctx.glob("*.md"))
-        if p.is_file() and not is_conflict_copy(p.name) and p.name != "README.md"
-    ]
-    unclassified = ctx / UNCLASSIFIED_FACT_REL
-    if unclassified.is_file() and not is_conflict_copy(unclassified.name):
-        files.append(unclassified)
+    files: list[Path] = []
+    for p in sorted(ctx.rglob("*.md")):
+        if not p.is_file() or _index_skip_name(p.name):
+            continue
+        rel = p.relative_to(ctx)
+        if any(_index_skip_name(part) for part in rel.parts[:-1]):
+            continue
+        if len(rel.parts) > 1 and rel.parts[0] in NON_INDEXED_AREAS:
+            if rel.as_posix() != UNCLASSIFIED_FACT_REL:
+                continue
+        files.append(p)
     for subdir in KNOWLEDGE_SUBDIRS:
         base = vault / subdir
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*.md")):
-            if not p.is_file() or is_conflict_copy(p.name) or p.name == "README.md":
+            if not p.is_file() or _index_skip_name(p.name):
                 continue
-            if any(part.startswith(("_", ".")) for part in p.relative_to(base).parts):
+            if any(_index_skip_name(part) for part in p.relative_to(base).parts[:-1]):
                 continue
             files.append(p)
     return files
 
-
-# Areas inside 50-Agent-Context that are out of the index BY DESIGN — the
-# unindexed-notes tripwire must not fire on them. 情境信息/未归类事实.md is the
-# one exception (it IS indexed); every other file there is workflow state.
-NON_INDEXED_AREAS = frozenset({
-    SUBMISSION_DIR,
-    SESSION_DIR,
-    "Hermes会话自动归档",
-    SITUATION_DIR,
-    FORGET_DIR,
-    "知识库周报",
-})
 
 # Vault-template areas that hold the user's own workspace (journal, inbox,
 # reference, …), never agent memory: the unindexed-notes tripwire ignores
@@ -310,7 +324,7 @@ def unindexed_notes(vault: Path) -> dict:
         top = parts[0]
         if top in KNOWN_NON_MEMORY_DIRS:
             continue
-        if any(part.startswith(("_", ".")) for part in parts):
+        if any(_index_skip_name(part) for part in parts):
             continue
         if p.name == "README.md" or is_conflict_copy(p.name):
             continue

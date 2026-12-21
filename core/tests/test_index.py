@@ -6,7 +6,13 @@ from unified_memory.infra.store import active_memories, fts_search, get_conn, in
 from unified_memory.infra.store.search_index import _doc_match
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory.domain.policy import ADJUDICATED_FILE, PENDING_FILE
-from unified_memory.infra.vault import canonical_dir, canonical_path, situation_dir
+from unified_memory.infra.vault import (
+    canonical_dir,
+    canonical_path,
+    indexed_files,
+    situation_dir,
+    unindexed_notes,
+)
 
 class IndexTest(unittest.TestCase):
     def setUp(self):
@@ -227,6 +233,92 @@ class UnclassifiedNoteTest(unittest.TestCase):
         rows = [m["line"] for m in active_memories(self.vault)]
         self.assertFalse(any("queued-fact-token" in line for line in rows))
         self.assertFalse(any("rejected-fact-token" in line for line in rows))
+
+
+class SubVolumeIndexTest(unittest.TestCase):
+    """Canonical notes split into sub-volume folders must stay searchable.
+
+    Large notes such as 工程执行规则.md / 常用路径与环境.md are sometimes
+    split into ``50-Agent-Context/<note>/*.md``. A top-level-only glob left
+    those files out of docs / memories / FTS, which is the unindexed-notes
+    blind spot doctor reports.
+    """
+
+    def setUp(self):
+        self.vault = make_scratch_vault()
+        self.ctx = canonical_dir(self.vault)
+
+    def tearDown(self):
+        destroy_scratch(self.vault)
+
+    def _write(self, rel, body):
+        path = self.ctx / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def test_sub_volume_notes_are_indexed_and_searchable(self):
+        rules = self._write(
+            "工程执行规则/DSH 与插件.md",
+            "# DSH 与插件\n\n- 子卷规则令牌 subvol-rules-token 必须先验证\n",
+        )
+        env = self._write(
+            "常用路径与环境/本机路径.md",
+            "# 本机路径\n\n- 子卷路径令牌 subvol-env-token 指向 D:/Projects\n",
+        )
+        names = {p.resolve() for p in indexed_files(self.vault)}
+        self.assertIn(rules.resolve(), names)
+        self.assertIn(env.resolve(), names)
+        update_index(self.vault)
+        rows = [m["line"] for m in active_memories(self.vault)]
+        self.assertTrue(any("subvol-rules-token" in line for line in rows))
+        self.assertTrue(any("subvol-env-token" in line for line in rows))
+        self.assertTrue(lexical_search(self.vault, "subvol-rules-token", limit=5))
+        self.assertTrue(fts_search(self.vault, "subvol-env-token", 5)["results"])
+        with get_conn(self.vault) as conn:
+            docs = {
+                row["path"]
+                for row in conn.execute("SELECT path FROM docs").fetchall()
+            }
+        self.assertIn(str(rules), docs)
+        self.assertIn(str(env), docs)
+        report = unindexed_notes(self.vault)
+        self.assertFalse(any("DSH 与插件" in f for f in report["files"]))
+        self.assertFalse(any("本机路径" in f for f in report["files"]))
+
+    def test_non_indexed_areas_and_hidden_paths_stay_out(self):
+        excluded = {
+            "Agent提交区/inbox-note.md": "inbox-exclude-token",
+            "Agent提交区/已处理/done-note.md": "processed-exclude-token",
+            "会话归档/2026-12-01.md": "session-exclude-token",
+            "Hermes会话自动归档/2026-12-01.md": "hermes-exclude-token",
+            "记忆遗忘区/2026-12/old.md": "forget-exclude-token",
+            "情境信息/待晋升.md": "pending-exclude-token",
+            "知识库周报/week.md": "weekly-exclude-token",
+            "_drafts/hidden.md": "underscore-dir-token",
+            ".obsidian/secret.md": "dot-dir-token",
+            "工程执行规则/_scratch.md": "underscore-file-token",
+            "工程执行规则/.hidden.md": "dot-file-token",
+            "工程执行规则/rules.bak.md": "bak-file-token",
+            "工程执行规则/README.md": "readme-exclude-token",
+            "工程执行规则/note 2.md": "conflict-copy-token",
+        }
+        for rel, token in excluded.items():
+            self._write(rel, f"# skip\n\n- {token}\n")
+        kept = self._write(
+            "工程执行规则/kept.md",
+            "# kept\n\n- kept-subvol-token stays indexed\n",
+        )
+        indexed = {p.resolve() for p in indexed_files(self.vault)}
+        self.assertIn(kept.resolve(), indexed)
+        for rel in excluded:
+            self.assertNotIn((self.ctx / rel).resolve(), indexed, rel)
+        update_index(self.vault)
+        rows = [m["line"] for m in active_memories(self.vault)]
+        self.assertTrue(any("kept-subvol-token" in line for line in rows))
+        for token in excluded.values():
+            self.assertFalse(any(token in line for line in rows), token)
+
 
 class DocFallbackTest(unittest.TestCase):
     """The whole-document fallback must not hand back retired values.
