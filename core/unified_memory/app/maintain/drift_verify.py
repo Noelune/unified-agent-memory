@@ -29,6 +29,7 @@ keys both readers keep and both renderers ignore.
 """
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -81,12 +82,62 @@ def _provenance_facts(vault: Path) -> list[dict]:
     return out
 
 
+def _origin_suffix(origin: str) -> str:
+    """Lowercased suffix of a provenance origin, including Windows paths."""
+    name = origin.replace("\\", "/").rsplit("/", 1)[-1]
+    dot = name.rfind(".")
+    return name[dot:].lower() if dot >= 0 else ""
+
+
+def _is_raw_transcript_origin(origin: str) -> bool:
+    """True when provenance points at a JSON / JSONL session transcript."""
+    return _origin_suffix(origin) in {".json", ".jsonl"}
+
+
+def _is_json_log_line(line: str) -> bool:
+    """True for a raw JSON object/array line from a session transcript."""
+    text = line.strip()
+    if len(text) < 2 or text[0] not in "{[":
+        return False
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, (dict, list))
+
+
+def _prose_source(source: str) -> str:
+    """Drop raw JSON log lines so they cannot become drift anchors."""
+    return "\n".join(ln for ln in source.splitlines() if not _is_json_log_line(ln))
+
+
+def _load_prose_source(vault: Path, origin: str) -> tuple[str, str]:
+    """Return ``(prose, skip_reason)``. Empty prose means the fact is skipped."""
+    if _is_raw_transcript_origin(origin):
+        return "", f"raw transcript source: {origin}"
+    # 3A writes vault-relative origins (the archive lives under
+    # 50-Agent-Context/); a hand-edited provenance may drop the prefix, so
+    # fall back to the context-relative location before giving up.
+    raw = read_maybe(vault / origin) or read_maybe(canonical_dir(vault) / origin)
+    if not raw.strip():
+        return "", f"source missing: {origin}"
+    prose = _prose_source(raw)
+    if not prose.strip():
+        return "", f"raw transcript source: {origin}"
+    return prose, ""
+
+
 def _best_anchor(fact: str, source: str) -> tuple[float, str]:
     """(best line similarity, that line) — the anchor the fact should match.
 
     Candidate lines are stripped and at least 4 chars: headings and
-    one-character chatter lines are noise, not anchors."""
-    lines = (ln.strip() for ln in source.splitlines() if len(ln.strip()) >= 4)
+    one-character chatter lines are noise, not anchors. Raw JSON log lines
+    are skipped: they are transcript payloads, not prose facts."""
+    lines = (
+        ln.strip()
+        for ln in source.splitlines()
+        if len(ln.strip()) >= 4 and not _is_json_log_line(ln)
+    )
     return best_similarity(fact, lines)
 
 
@@ -111,6 +162,8 @@ def _entail(fact: str, source: str) -> tuple[str, bool]:
     if "支持" in text:
         return "支持", False
     return "无法判断", content is None
+
+
 def verify_drift(vault: Path, *, apply: bool = False, limit: int = 0) -> dict:
     """Re-check every provenance-carrying fact against its source archive.
 
@@ -128,14 +181,9 @@ def verify_drift(vault: Path, *, apply: bool = False, limit: int = 0) -> dict:
     }
     candidates: list[dict] = []
     for item in facts:
-        # 3A writes vault-relative origins (the archive lives under
-        # 50-Agent-Context/); a hand-edited provenance may drop the prefix, so
-        # fall back to the context-relative location before giving up.
-        source = read_maybe(vault / item["origin"]) or read_maybe(
-            canonical_dir(vault) / item["origin"]
-        )
-        if not source.strip():
-            report["skipped"].append(f"{item['fact'][:40]} (source missing: {item['origin']})")
+        source, skip_reason = _load_prose_source(vault, item["origin"])
+        if skip_reason:
+            report["skipped"].append(f"{item['fact'][:40]} ({skip_reason})")
             continue
         source = redact(source)[-MAX_INPUT_CHARS:]
         sim, anchor = _best_anchor(item["fact"], source)

@@ -251,11 +251,42 @@ class HookMainTest(HookEnv):
             input=json.dumps({"session_id": "sub", "source": "startup"}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=60,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("<memory-context>", completed.stdout)
         self.assertIn("同步端口为 9443", completed.stdout)
+
+    def test_subprocess_entry_survives_cp1252_stdio(self):
+        """Windows redirected pipes default to cp1252; CJK must still print."""
+        self._seed("env", ["同步端口为 9443"])
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        completed = subprocess.run(
+            [sys.executable, str(HOOK_PATH), "session-start"],
+            input=json.dumps({"session_id": "sub", "source": "startup"}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            env=env,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("<memory-context>", completed.stdout)
+        self.assertIn("同步端口为 9443", completed.stdout)
+        prompt = subprocess.run(
+            [sys.executable, str(HOOK_PATH), "prompt-submit"],
+            input=json.dumps({"session_id": "sub", "prompt": "上次配置的同步端口是多少"}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            env=env,
+        )
+        self.assertEqual(prompt.returncode, 0, prompt.stderr)
+        self.assertIn("<memory-data>", prompt.stdout)
+        self.assertIn("同步端口为 9443", prompt.stdout)
 
 if __name__ == "__main__":
     unittest.main()

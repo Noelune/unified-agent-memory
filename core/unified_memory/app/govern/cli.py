@@ -14,6 +14,7 @@ from pathlib import Path
 from ...domain.policy import PENDING_FILE
 from ...infra import schedule as schedule_mod
 from ...infra.config import resolve_vault
+from ...infra.console import ensure_utf8_console
 from ...infra.vault import situation_dir
 from ..maintain.repair import repair_existing
 from .decide import adjudicate
@@ -47,6 +48,7 @@ def register_cron(vault: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    ensure_utf8_console()
     parser = argparse.ArgumentParser(prog="promoter", description="unified memory promoter (sole promotion entry point)")
     parser.add_argument("--vault", default=None, help="vault path (default: config/env)")
     group = parser.add_mutually_exclusive_group()

@@ -134,6 +134,32 @@ class ForgetterScheduleTest(unittest.TestCase):
         self.assertIn(stale.rstrip(), read_maybe(forget_dir(self.vault) / ui.name))
         self.assertIn("demoted 1 line(s)", read_maybe(self.vault / "forget_weekly.log"))
 
+    def test_apply_survives_cp1252_stdio(self):
+        """`python -m unified_memory.forgetter --apply` prints a CJK forget path.
+
+        Windows redirected stdout is cp1252, so that print used to raise
+        UnicodeEncodeError and the scheduled .bat exited 1 with an empty
+        captured stderr (the traceback landed in forget_weekly.log).
+        """
+        stale = "- obsolete release note（写入 2020-01-01｜来源：test.md）\n"
+        ui = canonical_path(self.vault, "ui")
+        ui.write_text(read_maybe(ui) + stale, encoding="utf-8")
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + os.pathsep + env.get("PYTHONPATH", "")
+        completed = subprocess.run(
+            [sys.executable, "-m", "unified_memory.forgetter", "--apply", "--vault", str(self.vault)],
+            env=env,
+            capture_output=True,
+            timeout=30,
+        )
+        stderr = (completed.stderr or b"").decode("utf-8", errors="replace")
+        stdout = (completed.stdout or b"").decode("utf-8", errors="replace")
+        self.assertEqual(completed.returncode, 0, stderr)
+        self.assertIn("demoted 1 line(s)", stdout)
+        self.assertIn("记忆遗忘区", stdout)
+        self.assertNotIn(stale.rstrip(), read_maybe(ui))
+
 class ProtectedTopicsTest(unittest.TestCase):
     """Batch C2: the explicit PROTECTED_TOPICS whitelist, not the old net."""
 
