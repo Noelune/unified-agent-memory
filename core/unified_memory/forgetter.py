@@ -38,6 +38,7 @@ from .infra import vault as vault_mod
 from .infra.config import resolve_vault
 from .infra import schedule as schedule_mod
 from .infra.schedule import mark_schedule_run
+from .infra.console import ensure_utf8_console
 from .infra.store import forget_stats
 from .infra.vault import (
     canonical_dir,
@@ -273,6 +274,7 @@ def register_cron(vault: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    ensure_utf8_console()
     parser = argparse.ArgumentParser(prog="forgetter", description="memory decay (optional)")
     parser.add_argument("--vault", default=None)
     parser.add_argument("--dry-run", action="store_true", help="list candidates without moving (default)")

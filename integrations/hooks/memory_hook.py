@@ -37,6 +37,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "core"))
 
+# Windows redirected pipes default to cp1252; CJK hook output must be UTF-8
+# or SessionStart/UserPromptSubmit print nothing and still exit 0.
+from unified_memory.infra.console import ensure_utf8_console
+
+ensure_utf8_console()
+
 # inject_context lives one directory over; its build_pack() is the ONE
 # resident-pack builder (E1: reuse, do not copy).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hermes"))

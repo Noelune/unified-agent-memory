@@ -14,13 +14,15 @@ import sys
 def ensure_utf8_console(stream=None) -> None:
     """Make a text stream tolerate CJK output on non-UTF-8 consoles.
 
-    Windows gives Python a cp1252 stdout/stderr when it is not a real console
-    (CI runners, redirected pipes), and core prints CJK paths such as 记忆遗忘区.
-    Without this the encode raises UnicodeEncodeError and the command dies.
-    Every CLI module imports common, so the call at the bottom of this file
-    covers all of them. Safe on streams that cannot be reconfigured.
+    Windows gives Python a cp1252 stdin/stdout/stderr when it is not a real
+    console (CI runners, redirected pipes), and core prints CJK paths such as
+    记忆遗忘区. Without this the encode raises UnicodeEncodeError and the
+    command dies — hooks swallow that into empty stdout, scheduled jobs exit 1.
+    Every CLI module that imports this file is covered by the call at the
+    bottom. Safe on streams that cannot be reconfigured.
     """
-    for target in (sys.stdout, sys.stderr) if stream is None else (stream,):
+    targets = (sys.stdin, sys.stdout, sys.stderr) if stream is None else (stream,)
+    for target in targets:
         reconfigure = getattr(target, "reconfigure", None)
         if reconfigure is None:
             continue

@@ -17,6 +17,7 @@ from __future__ import annotations
 from unified_memory.domain.markdown import redact, strip_suffix
 from unified_memory.domain.policy import CANONICAL_DOCS
 from unified_memory.infra.config import resolve_vault
+from unified_memory.infra.console import ensure_utf8_console
 from unified_memory.infra.vault import canonical_dir, ensure_vault
 
 import argparse
@@ -24,6 +25,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "core"))
+ensure_utf8_console()
 
 # Profile notes first: these are the stable, high-reuse facts. The index note
 # is the map and always goes first when it has content.
