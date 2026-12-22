@@ -314,7 +314,7 @@ class P5CutoverDrillTest(unittest.TestCase):
         arguments = tree.find("t:Actions/t:Exec/t:Arguments", ns).text
         for path in (self.vault, self.config, self.work, self.logs, self.runner_state,
                      self.hermes_state, core):
-            self.assertIn(str(path), arguments)
+            self.assertIn(str(path.resolve()), arguments)
         for token in ("ObsidianVault", "secrets.yaml", "credential_vault", "Desktop"):
             self.assertNotIn(token, xml_text)
         task_xml = self.root / "tasks" / "UnifiedMemoryLifecycle.xml"

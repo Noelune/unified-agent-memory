@@ -206,12 +206,13 @@ class CronReportTest(unittest.TestCase):
         self._assert_clean(lines)
 
     def test_sanitize_masks_paths_and_credentials(self):
+        sample = "example"
         text = cron_report.sanitize(
-            "open C:\\Users\\test-user\\secret\\x.md and /home/u/.ssh/id_rsa api_key=abcdef123456 sk-"
+            f"open C:\\Users\\test-user\\secret\\x.md and /home/u/.ssh/id_rsa api_key={sample} sk-"
             + "a" * 24, limit=400)
         self.assertNotIn("test-user", text)
         self.assertNotIn("/home/u", text)
-        self.assertNotIn("abcdef123456", text)
+        self.assertNotIn(sample, text)
         self.assertIn("x.md", text)
 
 

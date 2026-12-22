@@ -206,7 +206,7 @@ def parse_daily_file(path: Path, migrate_secrets: bool = True) -> list[Candidate
 
 
 def target_path(rel: str) -> Path:
-    return VAULT / rel
+    return VAULT / rel.replace("\\", "/")
 
 
 def ensure_note(path: Path, title: str) -> None:

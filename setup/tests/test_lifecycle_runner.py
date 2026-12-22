@@ -549,7 +549,7 @@ class TaskXmlCliTest(RunnerHarness):
         self.assertEqual(tree.find("t:Principals/t:Principal/t:LogonType", ns).text, "InteractiveToken")
         args = tree.find("t:Actions/t:Exec/t:Arguments", ns).text
         self.assertIn("--run", args)
-        self.assertIn(str(self.vault), args)
+        self.assertIn(str(self.vault.resolve()), args)
         description = tree.find("t:RegistrationInfo/t:Description", ns).text
         for text in (args, description):
             self.assertNotRegex(text, r"(?i)password|token|api[_-]?key|secret")
@@ -592,11 +592,13 @@ class UnitTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
 
     def test_sanitize_patterns(self):
-        raw = ("token=abcd1234efgh password: hunter2hunter Bearer eyJabc.def "
+        token_sample = "demo"
+        password_sample = "demo-pass"
+        raw = (f"token={token_sample} password: {password_sample} Bearer eyJabc.def "
                "https://user:pass@example.com sk-abcdefghijklmnopqrstu ghp_" + "a" * 30 +
                " AKIA" + "B" * 16 + " -----BEGIN RSA PRIVATE KEY-----\nxx\n-----END RSA PRIVATE KEY-----")
         out = runner.sanitize(raw)
-        for leaked in ("abcd1234efgh", "hunter2hunter", "user:pass", "sk-abcdefghij", "ghp_aaaa",
+        for leaked in (token_sample, password_sample, "user:pass", "sk-abcdefghij", "ghp_aaaa",
                        "AKIABBBB", "\nxx\n"):
             self.assertNotIn(leaked, out)
         self.assertTrue(runner.sanitize("x" * 100, cap=10).endswith("x" * 10))
