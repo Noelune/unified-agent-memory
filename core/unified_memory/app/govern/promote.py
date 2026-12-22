@@ -18,7 +18,8 @@ from ...domain import state as domain_state
 from ...domain.facts import _move_to_superseded, active_fact_lines, append_active_facts
 from ...domain.markdown import bare_fact_line, write_provenance, write_stamp
 from ...domain.model import Change, ChangeSet
-from ...domain.policy import AGENT_CONTEXT, CANONICAL_DOCS, CONFLICT_FILE, NON_SUBMISSION_FILES, SUBMISSION_DIR
+from ...domain.policy import AGENT_CONTEXT, CANONICAL_DOCS, NON_SUBMISSION_FILES, SUBMISSION_DIR
+from ...infra import journal as journal_mod
 from ...infra import vault as vault_mod
 from ...infra.lock import file_lock
 from ...infra.schedule import mark_schedule_run
@@ -34,6 +35,7 @@ from ..maintain.conflict_scan import PROPAGATION_SOURCE, scan_propagation
 from . import source_tx
 from .oldfact import resolve_target as _resolve_target
 from .queue import append_conflict, read_conflicts
+from .report import print_apply_outcome, print_auto_outcome, print_conflict_warning
 from .review import classify, parse_pending_list, pending_sources, review, target_path
 from .snapshot import read_pending_snapshot, source_fingerprint
 
@@ -349,50 +351,6 @@ def _run_claims(
     }
 
 
-def _print_apply_outcome(outcome: dict) -> None:
-    for rec in outcome.get("recovered", []):
-        action = rec.get("action")
-        if action == "archived":
-            note = " (new version kept for re-review)" if rec.get("new_version") else ""
-            print(f"recovered archive: {rec.get('name')}{note}")
-        elif action == "restored":
-            print(f"recovered claim returned to inbox: {rec.get('name')}")
-        elif action in ("partial", "failed"):
-            print(f"recovery {action}: {rec.get('name')} {rec.get('detail', '')}".rstrip())
-    if outcome["rejected"]:
-        if outcome["invalid"]:
-            print("pending list has no verifiable source fingerprint — re-review the inbox before applying")
-        else:
-            print("pending list is stale — sources changed or are missing; re-review the inbox before applying")
-        for name in outcome["stale"]:
-            print(f"  re-review needed: {name}")
-        for name in outcome["changed_held"]:
-            print(f"  kept in inbox (changed during apply — re-review): {name}")
-        return
-    if outcome["empty"]:
-        print("pending list is empty — nothing to apply")
-        return
-    print(f"applied {outcome['promoted']} fact(s) to canonical notes")
-    for line in outcome["lines"]:
-        print(f"  + {line[:100]}")
-    if outcome["archived"]:
-        print("archived to 已处理/: " + ", ".join(outcome["archived"]))
-    else:
-        print("archived 0 source(s) to 已处理/")
-    if outcome["zero_changes"]:
-        print("no new changes — snapshot is valid and up to date")
-    for name in outcome["held_conflict"]:
-        print(f"  kept in inbox (pending conflict): {name}")
-    for name in outcome["stale"]:
-        print(f"  kept in inbox (changed since review — re-review): {name}")
-    for name in outcome["changed_held"]:
-        print(f"  kept in inbox (changed during apply — re-review): {name}")
-    for name in outcome.get("new_version_held", []):
-        print(f"  kept in inbox (new version — re-review): {name}")
-    for name in outcome.get("archive_failed", []):
-        print(f"  archive failed — returned to inbox for retry: {name}")
-
-
 def _apply_snapshot(vault: Path, snap: dict) -> dict:
     """Execute one already-read pending snapshot under the vault lock."""
     outcome = {
@@ -468,7 +426,7 @@ def apply_pending(vault: Path, verbose: bool = True) -> int:
         # no matter which entry point fired it (CLI, OS cron, dsh plugin).
         mark_schedule_run(vault, "promote")
     if verbose:
-        _print_apply_outcome(outcome)
+        print_apply_outcome(outcome)
     return outcome["promoted"]
 
 
@@ -533,13 +491,26 @@ def accept(vault: Path, name: str) -> dict:
             "promoted": promoted, "duplicates": result["duplicates"], "conflicts": 0}
 
 
-def auto_promote(vault: Path, verbose: bool = True) -> int:
+def auto_promote_outcome(vault: Path) -> dict:
+    """review + claim/promote/archive in one pass; the structured outcome.
+
+    ``promoted`` lists the promoted lines; ``ran`` is True when the daily
+    stamp was written (nothing rejected, no archive failure). The review half
+    still refreshes the index and queues conflicts — the zero-write preview is
+    ``review(dry_run=True)``.
+
+    An uncommitted journal intent and interrupted claims are recovered BEFORE
+    the review: planning against journal residue saw the half-written facts as
+    duplicates, planned nothing, and archived the source after the rollback
+    removed them; a claim restored only after the review sat out the run.
+    """
+    with file_lock(vault):
+        journal_recovery = journal_mod.recover(vault)
+        recovered = source_tx.recover_pending(vault)
     result = review(vault, verbose=False)
-    if result["conflicts"]:
-        print(f"warning: {result['conflicts']} conflict(s) queued to {CONFLICT_FILE} (adjudicate manually)")
     fingerprints = result.get("source_fingerprints", {})
     with file_lock(vault):
-        recovered = source_tx.recover_pending(vault)
+        recovered += source_tx.recover_pending(vault)
         fully_recovered = {
             rec["name"] for rec in recovered
             if rec.get("action") == "archived" and not rec.get("new_version")
@@ -548,39 +519,29 @@ def auto_promote(vault: Path, verbose: bool = True) -> int:
         held = set(result["conflicted_sources"]) | _conflict_sources(vault)
         run = _run_claims(vault, result["pending"], source_files, fingerprints, held)
     _refresh_index(vault)
-    states = run["states"]
     processed = {
-        name for name, state in states.items()
+        name for name, state in run["states"].items()
         if state in ("archived", "archived-prev", "held-conflict", "archive-failed")
     }
-    changed = sorted(name for name in source_files if name not in processed)
     rejected = bool(source_files) and not processed
     ran = not rejected and not run["archive_failed"]
     if ran:
         mark_schedule_run(vault, "promote")
+    return {
+        "promoted": run["promoted"], "duplicates": result["duplicates"],
+        "conflicts": result["conflicts"], "cross_conflicts": result["cross_conflicts"],
+        "supersessions": result["supersessions"], "adjudicated": result["adjudicated"],
+        "sources": sorted(source_files), "recovered": recovered,
+        "archived": run["archived"], "held_conflict": run["held_conflict"],
+        "changed": sorted(name for name in source_files if name not in processed),
+        "new_version_held": run["new_version_held"], "archive_failed": run["archive_failed"],
+        "rejected": rejected, "ran": ran, "journal_recovered": bool(journal_recovery.get("recovered")),
+    }
+
+
+def auto_promote(vault: Path, verbose: bool = True) -> int:
+    outcome = auto_promote_outcome(vault)
+    print_conflict_warning(outcome)
     if verbose:
-        print(
-            f"auto-promoted {len(run['promoted'])} fact(s) "
-            f"({result['duplicates']} duplicate(s) skipped)"
-        )
-        for line in run["promoted"]:
-            print(f"  + {line[:100]}")
-        for rec in recovered:
-            if rec.get("action") == "archived":
-                note = " (new version kept for re-review)" if rec.get("new_version") else ""
-                print(f"  recovered archive: {rec['name']}{note}")
-            elif rec.get("action") == "restored":
-                print(f"  recovered claim returned to inbox: {rec['name']}")
-            elif rec.get("action") in ("partial", "failed"):
-                print(f"  recovery {rec['action']}: {rec['name']} {rec.get('detail', '')}".rstrip())
-        if run["archived"]:
-            print("  archived to 已处理/: " + ", ".join(run["archived"]))
-        for name in run["held_conflict"]:
-            print(f"  kept in inbox (pending conflict): {name}")
-        for name in changed:
-            print(f"  kept in inbox (changed since review — re-review): {name}")
-        for name in run["new_version_held"]:
-            print(f"  kept in inbox (new version — re-review): {name}")
-        for name in run["archive_failed"]:
-            print(f"  archive failed — returned to inbox for retry: {name}")
-    return len(run["promoted"])
+        print_auto_outcome(outcome)
+    return len(outcome["promoted"])

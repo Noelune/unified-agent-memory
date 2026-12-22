@@ -73,6 +73,7 @@ const REQUIRED = [
   'core/unified_memory/surface/cli.py',
   'core/unified_memory/domain/conflict.py',
   'core/tests/test_common.py',
+  'core/tests/fixtures/hermes_promoter/dream_memory_promoter.py',
   'lib/index.js',
   'lib/types/index.d.ts',
   'dsh.plugin.json',

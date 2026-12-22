@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""health — read-only diagnostics and reversible housekeeping.
+"""health — diagnostics and reversible housekeeping.
 
 Two commands live here:
 
-  doctor   one read-only pass over the vault, the derived index and the
-           lifecycle queues. It returns a machine-readable report plus a list
-           of issues with a severity, so a cron job or an agent can decide
-           what to do without scraping prose.
+  doctor   one diagnostic pass over the vault, the derived index and the
+           lifecycle queues. It never writes canonical notes, but it refreshes
+           the derived SQLite index and ledger. It returns a machine-readable
+           report plus a list of issues with a severity, so a cron job or an
+           agent can decide what to do without scraping prose.
   gc       removes only *derived* data: orphaned per-vault index databases,
            access_log rows older than a retention window, and a bloated
            concept graph. It never touches canonical notes, the inbox, the
@@ -379,7 +380,11 @@ def _issues(report: dict) -> list[dict]:
 
 
 def doctor(vault: Path) -> dict:
-    """Return a complete health report. Read-only; never raises on a bad index."""
+    """Return a complete health report.
+
+    Does not write canonical notes, but refreshes the derived index and ledger;
+    never raises on a bad index.
+    """
     ensure_vault(vault)
     ctx = canonical_dir(vault)
     report: dict = {

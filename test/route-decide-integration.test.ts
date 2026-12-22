@@ -33,7 +33,7 @@ const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const CORE_PATH = join(REPO_ROOT, 'core')
 
 const PYTHON_CANDIDATES = [
-  process.env.UNIFIED_MEMORY_PYTHON,
+  process.env.UAM_TEST_PYTHON,
   'python3',
   'python',
 ].filter((p): p is string => Boolean(p))

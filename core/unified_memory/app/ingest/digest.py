@@ -35,6 +35,7 @@ cursor, so switching between them never re-bills a date or skips one.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -50,7 +51,7 @@ from ...infra.config import parse_config, resolve_vault
 from ...infra import config as config_mod
 from ...infra.store import get_meta, record_audit, set_meta
 from ...infra.transcripts.claude_code import claude_code_transcript
-from ...infra.vault import atomic_create, atomic_write, canonical_dir, read_maybe
+from ...infra.vault import atomic_create, atomic_write, canonical_dir, processed_dir, read_maybe
 
 SESSION_DIRS = ("会话归档", "Hermes会话自动归档")
 CHAT_URL = "https://api.siliconflow.cn/v1/chat/completions"
@@ -259,6 +260,49 @@ def _cursor(vault: Path, key: str = CURSOR_KEY) -> str:
     return get_meta(vault, key)
 
 
+def archive_digest_batch(vault: Path, budget: int = 2) -> dict:
+    """Resume bounded LLM work on an archive snapshot without advancing its old date cursor."""
+    result = {"pending": 0, "written": 0, "skipped": 0, "deferred": 0, "chunks": 0}
+    cursor = _cursor(vault)
+    for path in _archive_files(vault):
+        if _date_of(path) <= cursor:
+            continue
+        origin = path.relative_to(vault).as_posix()
+        transcript = _transcript_of(path)
+        key = hashlib.sha256((origin + "\n" + transcript).encode("utf-8")).hexdigest()[:24]
+        state_key = "archive_digest_batch_" + key
+        saved = get_meta(vault, state_key)
+        if saved == "done":
+            continue
+        chunks = _chunk_transcript(transcript)
+        state = json.loads(saved) if saved else {"offset": 0, "facts": []}
+        result["pending"] = 1
+        if not embed.configured():
+            return {**result, "unavailable": True}
+        offset, facts = state["offset"], state["facts"]
+        for chunk in chunks[offset:offset + budget]:
+            extracted = chat_extract_facts(chunk)
+            if extracted is None:
+                return {**result, "skipped": 1}
+            facts = list(dict.fromkeys([*facts, *extracted]))[:MAX_FACTS_PER_FILE]
+            offset += 1
+            result["chunks"] += 1
+            set_meta(vault, state_key, json.dumps({"offset": offset, "facts": facts}, ensure_ascii=False))
+        if offset < len(chunks):
+            return {**result, "deferred": 1}
+        if facts:
+            name = f"digest-archive-{key}.md"
+            inbox = canonical_dir(vault) / "Agent提交区"
+            body = f"<!-- digest-source: {origin} -->\n" + "".join(f"- {fact}\n" for fact in facts)
+            if not (inbox / name).is_file() and not (processed_dir(vault) / name).is_file():
+                if not atomic_create(inbox / name, body):
+                    return {**result, "skipped": 1}
+                result["written"] = 1
+        set_meta(vault, state_key, "done")
+        return result
+    return result
+
+
 def _queue_units() -> tuple[list[tuple[str, str, str, str]], dict[str, str]]:
     """Hook-queue entries -> digest work units plus their paths (done-marking).
 
@@ -454,16 +498,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.off and args.on:
         raise SystemExit("digest: --on and --off are mutually exclusive")
     if args.off:
-        _set_enabled(config_mod.CONFIG_PATH, False)
+        _set_enabled(config_mod.default_path(), False)
         print("session digest disabled (digest.enabled=false)")
         return
     if args.on:
         # --off had no counterpart: once disabled, the only way back was to
         # hand-edit the config file that --off itself had just written.
-        _set_enabled(config_mod.CONFIG_PATH, True)
+        _set_enabled(config_mod.default_path(), True)
         print("session digest enabled (digest.enabled=true)")
         return
-    if not digest_enabled(config_mod.CONFIG_PATH):
+    if not digest_enabled(config_mod.default_path()):
         print("session digest is disabled (run `memory digest --on` to re-enable)")
         return
     source = "queue" if args.queue else args.source

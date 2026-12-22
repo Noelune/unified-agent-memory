@@ -41,7 +41,9 @@ from ..app.system import (
     cmd_sync,
     cmd_use,
 )
+from ..app.lifecycle.commands import ConfigError, report_config_error, select_config
 from ..domain.markdown import collapse_whitespace
+from .core_cli import add_core_parsers, check_core_args
 
 
 def plain_reason(value: str) -> str:
@@ -71,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
     spawning a subprocess, so a removed verb could come back unnoticed.
     """
     parser = argparse.ArgumentParser(prog="memory", description="unified agent memory CLI")
+    parser.add_argument(
+        "--config", default=None, metavar="PATH",
+        help="config file for this run (overrides UNIFIED_MEMORY_CONFIG and ~/.unified-memory.yaml; "
+             "must exist and parse)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     _add_system_parsers(sub)
@@ -78,6 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_ingest_parsers(sub)
     _add_govern_parsers(sub)
     _add_maintain_parsers(sub)
+    add_core_parsers(sub)
     return parser
 
 
@@ -231,12 +239,12 @@ def _add_drift_parsers(sub: argparse._SubParsersAction) -> None:
 
 def _add_maintain_parsers(sub: argparse._SubParsersAction) -> None:
     """doctor / gc / drift / audit / cite."""
-    p_doctor = sub.add_parser("doctor", help="read-only health report (vault, index, queues)")
+    p_doctor = sub.add_parser("doctor", help="health report; refreshes derived index/ledger (vault, index, queues)")
     p_doctor.add_argument("--json", action="store_true", help="emit the machine-readable report")
     p_doctor.add_argument("--strict", action="store_true", help="exit non-zero on warnings too")
     p_doctor.set_defaults(fn=cmd_doctor)
 
-    p_health = sub.add_parser("health", help="alias of doctor — read-only health report")
+    p_health = sub.add_parser("health", help="alias of doctor — health report; refreshes derived index/ledger")
     p_health.add_argument("--json", action="store_true", help="emit the machine-readable report")
     p_health.add_argument("--strict", action="store_true", help="exit non-zero on warnings too")
     p_health.set_defaults(fn=cmd_doctor)
@@ -289,11 +297,20 @@ def _add_maintain_parsers(sub: argparse._SubParsersAction) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    check_core_args(parser, args)
+    as_json = bool(getattr(args, "json", False))
     try:
-        args.fn(args)
+        select_config(args.config)
+        rc = args.fn(args)
+    except ConfigError as exc:
+        # An explicitly chosen config (--config / UNIFIED_MEMORY_CONFIG) that
+        # is missing or malformed: exit 3 for every verb, never a fallback.
+        raise SystemExit(report_config_error(args.command, exc, as_json)) from None
     except VaultMissing as exc:
         # One condition, one shape of answer: the message already names the
         # command that fixes it, so the stack trace added nothing but noise —
         # and `status`/`doctor` still receive it as a RuntimeError, because
         # this class is a subclass of one.
         raise SystemExit(str(exc)) from None
+    if getattr(args, "exit_contract", False) and rc:
+        raise SystemExit(rc)

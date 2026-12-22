@@ -132,6 +132,25 @@ def pending_intent(vault: Path) -> dict | None:
     return records[-1]
 
 
+def _restore(doc: Path, text: str) -> None:
+    """Atomic, byte-exact restore (same temp + fsync + rename as vault.atomic_write).
+
+    ``newline=""`` matters on Windows: a text-mode write turned every LF of the
+    restored note into CRLF, and a crash mid-write could truncate it.
+    """
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    tmp = doc.with_name(f".{doc.name}.rollback.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, doc)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def recover(vault: Path) -> dict:
     """Roll back an uncommitted intent. Call under the vault lock.
 
@@ -153,8 +172,7 @@ def recover(vault: Path) -> dict:
             continue
         before = change["before_text"]
         if before:
-            doc.parent.mkdir(parents=True, exist_ok=True)
-            doc.write_text(before, encoding="utf-8")
+            _restore(doc, before)
         else:
             doc.unlink(missing_ok=True)
         restored += 1

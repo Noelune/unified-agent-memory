@@ -29,17 +29,36 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
+import sys
 from pathlib import Path
 
 from . import forgetter, promoter
 from .app.ingest import digest as digest_mod
 from .app.maintain.backfill import ensure_backfilled
 from .app.maintain.drift_verify import verify_drift
-from .infra.config import resolve_vault
+from .infra.config import ConfigError, read_active_config, resolve_vault, use_config
 from .infra.schedule import mark_schedule_run, read_schedule_state
 from .infra.vault import ensure_vault
 
 DRIFT_DAILY_LIMIT = 10  # provenance facts re-checked per day (LLM cost ceiling)
+CATCHUP_MODE_ENV = "UNIFIED_MEMORY_CATCHUP_MODE"
+CATCHUP_MODE_KEY = "catchup.mode"
+CATCHUP_MODES = ("write", "check")
+
+
+def catchup_mode() -> str:
+    """Either valid source can impose check mode; neither can override it.
+
+    ``check`` is a production cutover guard: even a caller that invokes the
+    legacy write-mode command gets a read-only due report and cannot stamp or
+    promote. Unknown values fail closed at the CLI boundary.
+    """
+    configured = read_active_config().get(CATCHUP_MODE_KEY, "write").strip()
+    env = os.environ.get(CATCHUP_MODE_ENV, configured).strip()
+    if configured not in CATCHUP_MODES or env not in CATCHUP_MODES:
+        return "invalid"
+    return "check" if "check" in (configured, env) else "write"
 PROMOTE_HOUR = 3   # daily promotion fires at 03:00 local
 FORGET_HOUR = 4    # weekly forgetting fires Monday 04:00 local
 FORGET_WEEKDAY = 0  # Monday
@@ -183,9 +202,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault", default=None)
     parser.add_argument("--check", action="store_true", help="only report what is due; run nothing")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--config", default=None, help="config file (overrides UNIFIED_MEMORY_CONFIG and ~/.unified-memory.yaml)")
     args = parser.parse_args(argv)
-    vault = Path(args.vault) if args.vault else resolve_vault()
-    report = due(vault) if args.check else run(vault)
+    try:
+        if args.config:
+            use_config(args.config)
+        vault = Path(args.vault) if args.vault else resolve_vault()
+        mode = catchup_mode()
+        if mode not in CATCHUP_MODES:
+            detail = f"{CATCHUP_MODE_KEY} must be one of {CATCHUP_MODES}"
+            print(json.dumps({"error": "catchup-mode-invalid", "detail": detail}, ensure_ascii=False)
+                  if args.json else f"catchup: catchup-mode-invalid: {detail}", file=sys.stderr)
+            return 3
+    except ConfigError as exc:
+        print(json.dumps({"error": exc.code, "detail": str(exc)}, ensure_ascii=False) if args.json
+              else f"catchup: {exc.code}: {exc}", file=sys.stderr)
+        return 3
+    if mode == "check":
+        report = due(vault)
+        if not args.check:
+            report["mode"] = "read_only"
+    elif args.check:
+        report = due(vault)
+    else:
+        report = run(vault)
     _print_report(report, args.json)
     failed = [j for j in report.get("jobs", {}).values() if j.get("status") == "failed"]
     return 1 if failed else 0

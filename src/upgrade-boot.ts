@@ -35,6 +35,7 @@ import { dirname, join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
+import { isTestProcess } from './test-env.ts'
 import type { PluginConfig } from './types.ts'
 import type { UpgradeInfo } from './status-payload.ts'
 import { planUpgrade, planNeedsAttention, readUpgradeState, summarizePlan, upgradeStatePath } from './upgrade.ts'
@@ -235,32 +236,6 @@ function replan(cfg: PluginConfig, home: string): UpgradePlan | null {
 }
 
 /**
- * Whether this process is a test runner.
- *
- * The reason to care: `apply()` is called by unit tests that boot the host
- * half, and its default home is the *real* home directory. Before this guard
- * existed, `npm run check` silently wrote `~/.unified-memory/bin/memory` and
- * `~/.unified-memory/upgrade.json` on the developer's machine — pointing the
- * shim at the source checkout instead of the installed package. A test that
- * writes outside its temp directory is a bug in the test, but a test cannot
- * prevent it on its own: the write is scheduled from inside the module under
- * test. So the module refuses by default.
- *
- * Three runners have to be recognised, and the third is the one that was
- * missed: vitest sets `VITEST`, a hand-set suite sets `NODE_ENV=test`, and
- * `node --test` sets **only** `NODE_TEST_CONTEXT`. That last gap is not
- * theoretical — while it was open, `npm run test:node` reconciled against the
- * real home and rewrote `~/.dsh/AGENTS.md` and `~/.codex/AGENTS.md` so that
- * their managed section pointed at a test fixture (`C:/fixture-vault`). The
- * checks that noticed nothing are the ones that compare nothing about `home`.
- */
-function isTestProcess(): boolean {
-  return Boolean(process.env.VITEST)
-    || process.env.NODE_ENV === 'test'
-    || process.env.NODE_TEST_CONTEXT !== undefined
-}
-
-/**
  * Schedule the pass and forget about it.
  *
  * `setImmediate` rather than a timer: the work should start as soon as the
@@ -273,6 +248,8 @@ function isTestProcess(): boolean {
  * under a test runner, so the pass is skipped there (see `isTestProcess`).
  */
 export function startUpgradeReconcile(cfg: PluginConfig, home?: string): void {
+  // A read-only DSH startup must not add vault templates or write its registry.
+  if (cfg.catchupMode === 'check' || cfg.catchupMode === 'invalid') return
   if (home === undefined && isTestProcess()) return
   const target = home ?? homedir()
   setImmediate(() => {

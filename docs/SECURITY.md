@@ -26,10 +26,30 @@ adapter, package contents, and repository deployment helper.
 5. **Least privilege.** The core reads only the configured vault directory and
    writes only inside it (plus ~/.unified-memory.yaml and the per-vault local
    index at `~/.unified-memory/index-<vault-hash>.db`).
-6. **Multi-writer safety.** Promotion takes a vault-level lock
-   (<vault>/.lock, 30 s timeout, stale-lock breaking) and writes atomically
-   (temp file + rename). Concurrent promoters wait or fail loudly — canonical
-   notes are never half-written or overwritten.
+6. **Multi-writer safety — for core writers only.** Canonical writes that go
+   through core's executor (`infra.vault.apply`: promoter, forgetter, repair,
+   backfill, and the dsh catchup that calls them) take the vault-level lock
+   (<vault>/.lock, 30 s timeout, stale-lock breaking), journal the change and
+   write atomically (temp file + rename); those writers wait for each other
+   or fail loudly. Writers that do not go through core are **not** covered:
+   a Hermes install's own `dream_memory_promoter.py` / forgetter / hygiene
+   scripts rewrite canonical notes with backup + atomic replace but without
+   the vault lock, so running them concurrently with a core writer can still
+   lose an update. The optional Hermes adapter (`integrations/hermes/`) only routes its
+   unclassified-fact handoff through the core lock; it does not protect the
+   Hermes script's other writes.
+   Manual edits and other external scripts are also outside the core lock.
+   Journal recovery covers canonical rewrites through `infra.vault.apply` (one
+   intent before writes, one commit after); metadata such as `调度状态.json`,
+   conflict queue, audit log and retry queue use their own atomic-write/lock
+   boundaries. `repair-existing` additionally backs up the whole note under
+   `情境信息/_repair_backup_<时间戳>/`; other rewrites rely on the journal's
+   before-text. The lifecycle launcher does not register a task; its `--dry-run` is an
+   isolated-copy preview; the core `--dry-run` is a core-side read-only
+   preview and does not copy the vault. `memory doctor` does not write canonical
+   notes but refreshes the derived SQLite index and ledger, so it is not strictly
+   read-only. `src/test-env.ts` only protects test processes, and test isolation
+   is not production safety.
 
 
 ## Deployment boundary
@@ -51,7 +71,9 @@ In scope:
 - **Credential leakage** (a fact line contains a secret) → submission
   rejection + redaction on every output path.
 - **Concurrent promotion races** (two agents' promoters run at once) → file
-  lock + atomic rename.
+  lock + atomic rename, when both run through core. A non-core writer (e.g. a
+  Hermes dream promoter) racing a core writer is an open risk: the only
+  mitigation today is not to schedule them concurrently.
 - **Accidental canonical edits** (an agent "helpfully" rewrites a note) →
   documented read-only boundary + AGENTS.md/CLAUDE.md templates + plugin tools
   that never write canonical.

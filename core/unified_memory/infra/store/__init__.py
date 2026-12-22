@@ -2,6 +2,7 @@
 """infra.store — the ONLY place in the project allowed to speak SQL.
 
 schema   connection lifecycle + idempotent DDL + v4→v10 migrations
+readonly zero-write index access for dry-run / validate (P3)
 search_index  docs/fts/fts_lex tables: incremental rebuild + lexical search
 claims   memory-row use cases: access tracking, vectors, caches
 stats_queries  read-only aggregates (stats.py's storage half)
@@ -62,6 +63,7 @@ from .maintain import (
     prune_query_cache,
     vacuum_index,
 )
+from .readonly import ReadonlyForgetStats, index_state, open_readonly
 
 __all__ = [
     "SCHEMA_VERSION", "get_conn", "index_db_for",
@@ -76,4 +78,5 @@ __all__ = [
     "audit_entry_hash", "audit_rows", "audit_verify", "record_audit",
     "index_counts", "orphan_index_report", "prune_access_log",
     "prune_query_cache", "vacuum_index",
+    "ReadonlyForgetStats", "index_state", "open_readonly",
 ]

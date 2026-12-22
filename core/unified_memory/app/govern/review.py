@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """review — scan the inbox, classify each fact, and stage a pending list.
 
-Read-only until `write_pending_list` is called: `review` decides for every
-submitted fact whether it duplicates something already canonical, contradicts
-it (conflict queue), supersedes it (取代 entry), or is simply new, and returns
-that verdict as data. `promote`/`apply_pending` then execute it.
+`review` decides for every submitted fact whether it duplicates something
+already canonical, contradicts it (conflict queue), supersedes it (取代 entry),
+or is simply new, and returns that verdict as data. `promote`/`apply_pending`
+then execute it. Canonical notes are never written here, but a normal pass
+refreshes the derived index and queues conflicts; ``review(dry_run=True)`` is
+the zero-write variant (P3).
 
 Split out of promoter.py in B5.4 (the file was 1000+ lines and every command
 paid for all of it).
@@ -32,6 +34,7 @@ from ...infra.vault import (
     canonical_dir,
     canonical_path,
     ensure_vault,
+    indexed_files,
     read_maybe,
     situation_dir,
 )
@@ -100,6 +103,56 @@ def _cross_doc_hit(vault: Path, fact: str, target: Path) -> tuple[str, str] | No
     return None
 
 
+def _cross_doc_scan(
+    vault: Path, fact: str, target: Path, corpus: dict[Path, list[str]]
+) -> tuple[str, str] | None:
+    """Dry-run twin of ``_cross_doc_hit`` that never opens the index.
+
+    The index-backed recall needs ``update_index`` first (a write) and its
+    connection creates the database (another write). This scans the active
+    lines of every indexed note directly, a superset of the top-20 lexical
+    recall: it can report a cross-document conflict the apply pass would miss,
+    never the reverse.
+    """
+    if not corpus:
+        for path in indexed_files(vault):
+            corpus[path] = active_fact_lines(read_maybe(path), drop_examples=True)
+    target_key = str(target)
+    for path, lines in corpus.items():
+        if str(path) == target_key:
+            continue
+        for line in lines:
+            if line == fact:
+                continue
+            status, _hit = classify_against(fact, [line])
+            if status == "conflict":
+                return path.name, line
+    return None
+
+
+class _Sink:
+    """Where a review pass sends its side effects.
+
+    Write mode queues conflicts and recalls cross-document candidates through
+    the index; dry-run mode queues nothing and scans the notes directly, so a
+    preview leaves every byte on disk as it found it.
+    """
+
+    def __init__(self, vault: Path, dry_run: bool):
+        self.vault = vault
+        self.dry_run = dry_run
+        self.corpus: dict[Path, list[str]] = {}
+
+    def conflict(self, fact: str, old: str, src: str, doc_id: str, cross_doc: str = "") -> None:
+        if not self.dry_run:
+            append_conflict(self.vault, fact, old, src, doc_id, cross_doc=cross_doc)
+
+    def cross(self, fact: str, target: Path) -> tuple[str, str] | None:
+        if self.dry_run:
+            return _cross_doc_scan(self.vault, fact, target, self.corpus)
+        return _cross_doc_hit(self.vault, fact, target)
+
+
 def _best_overlap(fact: str, existing: list[str], min_sim: float) -> str | None:
     """Return the existing line with the highest similarity ≥ min_sim (or None)."""
     sim, line = best_similarity(fact, existing)
@@ -152,15 +205,16 @@ def _verdict(
     adjudicated: set[str],
     existing_cache: dict[Path, list[str]],
     origin: str = "",
+    sink: "_Sink | None" = None,
 ) -> tuple[str, dict | None]:
     """Decide one submitted fact and do the queue I/O it needs.
 
     Returns (kind, entry). kind ∈ settled | duplicate | supersede | conflict |
     cross | pending; entry is the pending-list entry for supersede/pending and
-    None otherwise. Queue writes (append_conflict) happen here, exactly where
-    the inline loop did them — same module, same layer, same order. ``origin``
-    is the file's digest provenance (3A), attached to every entry it yields.
+    None otherwise. Queue writes go through ``sink`` (the real conflict queue
+    unless this is a dry run). ``origin`` is the file's digest provenance (3A).
     """
+    sink = sink or _Sink(vault, dry_run=False)
     if bare_fact_line(f"- {clean}") in adjudicated:
         # A human already ruled on this fact; honouring the adjudication log
         # is what makes adjudication final (see _adjudicated_facts).
@@ -187,7 +241,7 @@ def _verdict(
         if hit and SUPERSESSION_RE.search(clean):
             # Replacement cue: keep both in history, mark old superseded.
             return "supersede", _entry(vault, clean, doc_id, target, src_name, supersede=hit, origin=origin)
-        append_conflict(vault, clean, hit or "", src_name, doc_id)
+        sink.conflict(clean, hit or "", src_name, doc_id)
         return "conflict", None
     # Below the conflict threshold, a replacement cue with a looser
     # topic overlap still supersedes (e.g. "端口已改为 9090" vs "端口为 8080").
@@ -198,9 +252,9 @@ def _verdict(
     # Contradictions living in ANOTHER note are invisible to the
     # target-note comparison above; recall candidates corpus-wide and
     # apply the same subject/value rules before queueing.
-    cross = _cross_doc_hit(vault, clean, target)
+    cross = sink.cross(clean, target)
     if cross is not None:
-        append_conflict(vault, clean, cross[1], src_name, doc_id, cross_doc=cross[0])
+        sink.conflict(clean, cross[1], src_name, doc_id, cross_doc=cross[0])
         return "cross", None
     return "pending", _entry(vault, clean, doc_id, target, src_name, origin=origin)
 
@@ -230,12 +284,14 @@ def _scan_inbox(
     only: set[str] | None,
     adjudicated: set[str],
     existing_cache: dict[Path, list[str]],
+    sink: _Sink | None = None,
 ) -> dict:
     """Read every eligible submission ONCE and classify its facts.
 
     The bytes read here are the bytes fingerprinted into ``source_fingerprints``
     so a later edit can never be stamped with the snapshot's approval.
     """
+    sink = sink or _Sink(vault, dry_run=False)
     pending: list[dict] = []
     duplicates = conflicts = cross_conflicts = supersessions = settled = 0
     conflicted_sources: set[str] = set()
@@ -251,7 +307,7 @@ def _scan_inbox(
         origin = _digest_source(text)
         for fact in fact_lines(text):
             clean = redact(fact.strip())
-            kind, entry = _verdict(vault, clean, src.name, adjudicated, existing_cache, origin=origin)
+            kind, entry = _verdict(vault, clean, src.name, adjudicated, existing_cache, origin=origin, sink=sink)
             if kind == "settled":
                 settled += 1
             elif kind == "duplicate":
@@ -281,13 +337,18 @@ def _scan_inbox(
     }
 
 
-def review(vault: Path, verbose: bool = True, only: set[str] | None = None) -> dict:
+def review(
+    vault: Path, verbose: bool = True, only: set[str] | None = None, *, dry_run: bool = False
+) -> dict:
     """Build the pending list.
 
     ``only`` restricts the pass to a set of inbox file names. It exists so the
     panel can accept ONE submission: the queue is a list of independent
     decisions, and a per-row 收录 that quietly promoted every other row would be
     the same lie as a per-row 不采纳 that emptied the whole inbox.
+
+    ``dry_run=True`` writes nothing anywhere: no index refresh, no conflict
+    queue entry, no index database creation (see ``_Sink``).
     """
     ensure_vault(vault)
     inbox = canonical_dir(vault) / "Agent提交区"
@@ -295,11 +356,12 @@ def review(vault: Path, verbose: bool = True, only: set[str] | None = None) -> d
         raise SystemExit(f"inbox missing at {inbox} — run \"memory init --vault <path>\"")
     # The cross-document pass reads the derived index; a stale index would
     # miss candidates that a just-written note holds. Incremental and cheap.
-    update_index(vault)
+    if not dry_run:
+        update_index(vault)
     # Conflicts a human already ruled on (why this matters: see _verdict).
     adjudicated = _adjudicated_facts(vault)
     existing_cache: dict[Path, list[str]] = {}
-    result = _scan_inbox(vault, inbox, only, adjudicated, existing_cache)
+    result = _scan_inbox(vault, inbox, only, adjudicated, existing_cache, _Sink(vault, dry_run))
     if verbose:
         _print_review(result)
     return result

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.16.0] — 独立核心运行时与 Hermes 生命周期
+
+- 新增独立 core CLI：显式配置、只读预览、重试队列，以及会话归档交接、块 ID 回填、队列摘要和漂移维护入口。
+- Hermes 可将归档候选幂等交给 core；DSH 可使用 `catchupMode: check` 只检查欠跑任务，不执行写入。
+- 提供清单校验、隔离预检与回滚工具。发布不会自动注册任务、接管调度或迁移现有部署。
+- 加固 journal 恢复、原子写入、Windows 锁回收和测试隔离，保留子卷索引及 JSONL 漂移过滤改进。
+- Python core 版本为 `0.4.0`，安装包包含分层子包。本版本仅在 GitHub 发布。
+
 ## [0.15.0] — 2026-12-19 — 治理一致性、Hook 安全与面板状态缓存
 
 ### Fixed

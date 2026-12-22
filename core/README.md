@@ -2,6 +2,9 @@
 
 The dependency-free Python core of the unified agent memory system.
 
+> `memory doctor` does not edit canonical notes, but it refreshes the derived
+> SQLite index and ledger; it is not strictly read-only.
+
 ## Install
 
 ```sh
@@ -21,7 +24,7 @@ memory submit "the staging server runs on 127.0.0.1:8080" --agent alpha
 memory search "staging server"                   # output is <memory-data> wrapped
 memory show prefs
 memory status
-memory doctor                                    # read-only health report
+memory doctor                                    # health report (refreshes derived index/ledger)
 memory gc                                        # dry-run: what derived data could be pruned
 memory gc --apply                                # prune orphan indexes, old logs, graph; VACUUM
 memory scan-conflicts                            # re-scan stored facts for contradictions (dry-run; --apply enqueues)

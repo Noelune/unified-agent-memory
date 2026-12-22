@@ -14,6 +14,18 @@ infra.vault are sanctioned by the architecture test's write boundary.
 ``VaultMissing`` is re-exported from infra.vault (its raise site) so the import
 surface the taskbook names keeps working; importing it from here or from the
 vault module is the same class.
+
+Which config file is read (P3), highest first:
+
+  1. ``--config PATH`` on the command line (``use_config``);
+  2. the ``UNIFIED_MEMORY_CONFIG`` environment variable;
+  3. ``CONFIG_PATH`` (``~/.unified-memory.yaml``), resolved at call time.
+
+An explicitly named file (1 or 2) is validated strictly and a missing or
+malformed one raises ``ConfigError``; the default file keeps the old tolerant
+reading (absent file = empty config). Which vault is used, highest first:
+``--vault`` where a command offers it > ``vault:`` in a ``--config`` file >
+``UNIFIED_MEMORY_VAULT`` > ``vault:`` in an env/default config > ``~/AgentMemory``.
 """
 from __future__ import annotations
 
@@ -27,9 +39,26 @@ from .vault import VaultMissing, atomic_write  # noqa: F401  (VaultMissing re-ex
 
 CONFIG_PATH = Path.home() / ".unified-memory.yaml"
 DEFAULT_VAULT = Path.home() / "AgentMemory"
+CONFIG_ENV = "UNIFIED_MEMORY_CONFIG"
 
 LOCK_TIMEOUT_S = 10.0
 LOCK_POLL_S = 0.05
+
+# Set once per process by the CLI's ``--config``; None means "not given".
+_explicit_config: Path | None = None
+
+
+class ConfigError(RuntimeError):
+    """An explicitly selected config file is missing, unreadable or malformed.
+
+    ``code`` is stable (config-missing / config-unreadable / config-invalid);
+    the message names the file (base name only) and, for a bad line, its
+    number — never the line's content, which could be a credential.
+    """
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 def parse_config(path: Path) -> dict[str, str]:
@@ -46,26 +75,90 @@ def parse_config(path: Path) -> dict[str, str]:
     return result
 
 
+def load_config_strict(path: Path) -> dict[str, str]:
+    """Parse an explicitly selected config file, refusing anything ambiguous.
+
+    Same ``key: value`` grammar as ``parse_config``, but a missing file, a
+    non-UTF-8 file or a non-comment line without ``key:`` is an error instead
+    of being skipped: a config someone pointed at on purpose must not silently
+    fall back to defaults.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise ConfigError("config-missing", f"config file not found: {path.name}")
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+    except OSError as exc:
+        raise ConfigError("config-unreadable", f"config file unreadable: {path.name} ({type(exc).__name__})") from None
+    except UnicodeDecodeError:
+        raise ConfigError("config-invalid", f"config file is not UTF-8: {path.name}") from None
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, sep, _value = line.partition(":")
+        if not sep or not key.strip():
+            raise ConfigError("config-invalid", f"config line {number} is not 'key: value': {path.name}")
+    return parse_config(path)
+
+
+def use_config(path: str | Path) -> Path:
+    """Select ``path`` as this process's config (the CLI's ``--config``)."""
+    global _explicit_config
+    chosen = Path(path).expanduser().absolute()
+    load_config_strict(chosen)
+    _explicit_config = chosen
+    return chosen
+
+
+def clear_config_override() -> None:
+    """Forget a ``--config`` selection (tests; long-lived callers)."""
+    global _explicit_config
+    _explicit_config = None
+
+
+def config_source() -> tuple[Path, str]:
+    """(config path, where it came from: "cli" / "env" / "default")."""
+    if _explicit_config is not None:
+        return _explicit_config, "cli"
+    env = os.environ.get(CONFIG_ENV, "").strip()
+    if env:
+        return Path(env).expanduser(), "env"
+    return Path(CONFIG_PATH), "default"
+
+
+def read_active_config() -> dict[str, str]:
+    """The selected config's keys; strict when it was chosen explicitly."""
+    path, source = config_source()
+    if source == "default":
+        return parse_config(path)
+    return load_config_strict(path)
+
+
 def resolve_vault() -> Path:
+    _path, source = config_source()
+    cfg = read_active_config()
+    if source == "cli" and cfg.get("vault"):
+        return Path(cfg["vault"])
     env = os.environ.get(VAULT_ENV)
     if env:
         return Path(env)
-    cfg = parse_config(CONFIG_PATH)
     if "vault" in cfg:
         return Path(cfg["vault"])
     return DEFAULT_VAULT
 
 
 def default_path() -> Path:
-    """Resolve ``CONFIG_PATH`` at call time, never at import time.
+    """The selected config file, resolved at call time, never at import time.
 
     A module-level ``from .config import CONFIG_PATH`` in a *caller* would
     freeze whatever the value was when that caller was first imported, so a
     caller (or a test) that rebinds ``infra.config.CONFIG_PATH`` afterwards
     would keep writing the old file. Readers that need the current value call
-    this.
+    this; it honours ``--config`` and ``UNIFIED_MEMORY_CONFIG`` the same way
+    ``resolve_vault`` does.
     """
-    return Path(CONFIG_PATH)
+    return config_source()[0]
 
 
 def _lock_path(path: Path) -> Path:

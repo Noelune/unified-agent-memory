@@ -174,7 +174,7 @@ describe('status route: corrupt core readings degrade the whole stats object', (
    * against a controlled payload. (`pythonPath` cannot point at the .py file
    * itself: Windows refuses to execFile a script it cannot associate — EFTYPE.)
    */
-  const PYTHON = process.env.UNIFIED_MEMORY_PYTHON ?? 'python'
+  const PYTHON = process.env.UAM_TEST_PYTHON ?? 'python'
 
   function stubCore(payload: string): string {
     const dir = mkdtempSync(join(tmpdir(), 'dsh-stub-core-'))
@@ -251,7 +251,7 @@ describe('status route: corrupt core readings degrade the whole stats object', (
  * until the TTL expired even after the core came up.
  */
 describe('status route: the stats reading is cached, degradations are not', () => {
-  const PYTHON = process.env.UNIFIED_MEMORY_PYTHON ?? 'python'
+  const PYTHON = process.env.UAM_TEST_PYTHON ?? 'python'
   let dirs: string[] = []
 
   function stubCore(payload: Record<string, unknown>): string {

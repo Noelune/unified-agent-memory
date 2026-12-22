@@ -200,6 +200,15 @@ export interface ResolveOptions {
  *
  * Every field has a valid fallback, so this never throws.
  */
+
+/** DSH lifecycle catchup: `check` is the production cutover guard. */
+export type CatchupMode = PluginConfig['catchupMode']
+
+export function resolveCatchupMode(value: unknown): CatchupMode {
+  if (value === undefined || value === 'write') return 'write'
+  return value === 'check' ? 'check' : 'invalid'
+}
+
 export function resolveConfig(
   config: Record<string, unknown> = {},
   opts: ResolveOptions = {},
@@ -242,6 +251,8 @@ export function resolveConfig(
         join(HERE, '..', 'core'),
     ),
     remoteEnabled: toBool(config.remoteEnabled ?? env.UNIFIED_MEMORY_REMOTE, false),
+    catchupMode: resolveCatchupMode(config.catchupMode === undefined
+      ? env.UNIFIED_MEMORY_CATCHUP_MODE : config.catchupMode),
     // Automatic recall (the merged discipline layer). Defaults mirror the
     // standalone plugin so an existing user's behaviour does not change when
     // they drop the second package: sensitive-topic gate, 5 entries, 1600
@@ -488,6 +499,8 @@ export interface RunCoreOptions {
    * `unified_memory.catchup` entry point instead.
    */
   module?: string
+  /** Extra environment overrides for a specific core invocation. */
+  env?: Record<string, string>
 }
 
 /**
@@ -509,7 +522,7 @@ export function runCore(
 ): Promise<CoreResult> {
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS
   return new Promise((resolvePromise) => {
-    const env: Record<string, string> = { ...process.env } as Record<string, string>
+    const env: Record<string, string> = { ...process.env, ...(opts.env ?? {}) } as Record<string, string>
     if (cfg.vaultPath) env.UNIFIED_MEMORY_VAULT = cfg.vaultPath
     if (cfg.corePath) {
       const sep = process.platform === 'win32' ? ';' : ':'

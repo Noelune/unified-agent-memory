@@ -3,6 +3,9 @@
 本文档定义 `memory` CLI 的机器可读输出契约，供消费方（脚本、宿主适配层、其他 Agent）依赖。
 所有字段名均按**实际代码**为准记录；若本文与代码不一致，以代码为准。
 
+> `memory doctor` 不改 canonical，
+> 但会刷新派生索引/ledger，不是严格只读。
+
 适用范围：
 
 | 命令 | 说明 |
@@ -10,10 +13,11 @@
 | `memory status --json` | 配置与索引健康度（§3） |
 | `memory search <query> --json` | 本地 FTS5 检索（plain，§4.1） |
 | `memory search <query> --hybrid --json` | 混合检索（lexical + 向量 + 图，§4.2） |
-| `memory doctor --json` | 只读健康报告；`data.ok` 表示健康，命令本身的 `ok` 固定为 true（`orphanIndexes` 见 §5.4） |
+| `memory doctor --json` | 健康报告；不改 canonical，但会刷新派生索引/ledger；`data.ok` 表示健康，命令本身的 `ok` 固定为 true（`orphanIndexes` 见 §5.4） |
 | `memory gc --json` | 派生数据清理报告（默认 dry-run；`--apply` 才删除） |
 | `memory scan-conflicts --json` | 已入库事实的跨文档矛盾复扫（默认 dry-run；`--apply` 才入裁决队列，§5.5） |
 | `memory verify-drift --json` | 溯源事实对源会话的漂移复核（默认 dry-run；`--apply` 才入队，§5.6；每次对有锚点的事实调一次 LLM） |
+| `memory maintain archive-handoff\|backfill\|queue-digest\|drift --json` | 独立维护入口（默认只检查；`--apply` 才写/执行；archive-handoff 走确定性收件箱 + 来源保留 + 重试队列；无 key 的 queue-digest/drift 返回 unavailable） |
 | `memory search <query> --remote --json` | **例外：不产出信封**，见 §1.2 / §4.3 |
 | `memory preview <view> --json` | 只读治理视图（§5） |
 | `memory note <name> --json` | 读**一条**提交区条目的正文（§5.2） |

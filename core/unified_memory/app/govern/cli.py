@@ -9,11 +9,12 @@ grammar, and `unified_memory.promoter` can stay a pure re-export shim.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from ...domain.policy import PENDING_FILE
 from ...infra import schedule as schedule_mod
-from ...infra.config import resolve_vault
+from ...infra.config import ConfigError, resolve_vault, use_config
 from ...infra.console import ensure_utf8_console
 from ...infra.vault import situation_dir
 from ..maintain.repair import repair_existing
@@ -58,10 +59,19 @@ def main(argv: list[str] | None = None) -> None:
     group.add_argument("--cron", action="store_true", help="register a daily schedule")
     group.add_argument("--adjudicate", action="store_true", help="interactive conflict resolution")
     group.add_argument("--repair-existing", action="store_true", help="canonical hygiene: drop duplicate/template-placeholder lines (with backup)")
-    parser.add_argument("--dry-run", action="store_true", help="with --repair-existing: preview only, change nothing")
+    parser.add_argument("--dry-run", action="store_true", help="with --review (default) or --repair-existing: preview only, write nothing")
+    parser.add_argument("--config", default=None, help="config file (overrides UNIFIED_MEMORY_CONFIG and ~/.unified-memory.yaml)")
     args = parser.parse_args(argv)
 
-    vault = Path(args.vault) if args.vault else resolve_vault()
+    try:
+        if args.config:
+            use_config(args.config)
+        vault = Path(args.vault) if args.vault else resolve_vault()
+    except ConfigError as exc:
+        print(f"promoter: {exc.code}: {exc}", file=sys.stderr)
+        raise SystemExit(3) from None
+    if args.dry_run and (args.apply or args.auto):
+        parser.error("--dry-run cannot be combined with --apply/--auto")
     if args.adjudicate:
         adjudicate(vault)
         return
@@ -78,6 +88,10 @@ def main(argv: list[str] | None = None) -> None:
         auto_promote(vault)
         return
     # default: --review
+    if args.dry_run:
+        review(vault, dry_run=True)
+        print("dry-run: nothing written (no pending list, conflict queue or index)")
+        return
     result = review(vault)
     write_pending_list(vault, result)
     pending_file = situation_dir(vault) / PENDING_FILE

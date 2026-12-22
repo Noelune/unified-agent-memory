@@ -139,9 +139,6 @@ class NoDeclaredOwnerTest(unittest.TestCase):
             if isinstance(action, argparse._SubParsersAction):
                 verbs.update(action.choices)
         self.assertNotIn("owner", verbs)
-        # `search`, not `promote`: promotion is its own entry point
-        # (`python -m unified_memory.promoter`), so this also documents that the
-        # two CLIs are separate surfaces.
         self.assertIn("search", verbs)  # the parser was actually inspected
 
 

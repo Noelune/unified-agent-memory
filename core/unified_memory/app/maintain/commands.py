@@ -97,7 +97,10 @@ def cmd_backfill_ids(args: Namespace) -> None:
 
 
 def cmd_doctor(args: Namespace) -> None:
-    """Read-only health report over vault, index and lifecycle queues."""
+    """Health report over vault, index and lifecycle queues.
+
+    Does not write canonical notes; refreshes the derived index and ledger.
+    """
     vault = resolve_vault()
     report = _doctor_report(vault)
     if getattr(args, "json", False):

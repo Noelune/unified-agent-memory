@@ -22,5 +22,5 @@ memory = "unified_memory.memory:main"
 unified-memory-promoter = "unified_memory.promoter:main"
 unified-memory-forgetter = "unified_memory.forgetter:main"
 
-[tool.setuptools]
-packages = ["unified_memory"]
+[tool.setuptools.packages.find]
+include = ["unified_memory*"]

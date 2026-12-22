@@ -34,6 +34,8 @@ from unified_memory import memory as mem_mod
 from unified_memory.infra.store import schema
 from unified_memory.infra import config as infra_config
 from unified_memory.infra import journal as infra_journal
+from unified_memory.infra import taskqueue as infra_taskqueue
+from unified_memory.infra.providers import embed as infra_embed
 from unified_memory.domain.markdown import is_versioned, parse_stamp, redact, source_agent, strip_suffix
 from unified_memory.domain.policy import is_conflict_copy
 from unified_memory.infra.console import ensure_utf8_console
@@ -71,6 +73,7 @@ _GUARD_CONFIG = _GUARD_ROOT / "config.yaml"
 # B4's executor writes one per apply, so without this pin every promoting test
 # left a journal behind in the developer's real home (183 files in one day).
 _GUARD_JOURNAL = _GUARD_ROOT / "journal"
+_GUARD_STATE = _GUARD_ROOT / "state"
 
 # Fingerprint of the user's real config, taken before any test runs.
 #
@@ -112,6 +115,16 @@ def _arm_guard() -> None:
     # var covers spawned children (see infra.journal._base_dir).
     infra_journal.JOURNAL_BASE = _GUARD_JOURNAL
     os.environ["UNIFIED_MEMORY_JOURNAL_DIR"] = str(_GUARD_JOURNAL)
+    # P3: the retry queue's state dir is the fourth real-home escape hatch,
+    # and an inherited UNIFIED_MEMORY_CONFIG / --config selection would point
+    # every resolve_vault() at a config this suite does not own.
+    infra_taskqueue.STATE_BASE = _GUARD_STATE
+    os.environ["UNIFIED_MEMORY_STATE_DIR"] = str(_GUARD_STATE)
+    os.environ.pop(infra_config.CONFIG_ENV, None)
+    infra_config.clear_config_override()
+    # The real ~/.unified-memory/secrets.yaml must never be read (or have its
+    # ACL rewritten by _harden_secrets_file) by a test that calls configured().
+    infra_embed.SECRETS_PATH = _GUARD_ROOT / "secrets.yaml"
     # UNIFIED_MEMORY_VAULT keeps resolve_vault() off the real config file. It is
     # overwritten per scratch vault and only restored to the guard dir (never
     # to the real vault) so no test can reach the real one.

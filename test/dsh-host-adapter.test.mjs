@@ -26,19 +26,45 @@
  *     which is exactly what happened when the fallback was added.
  */
 
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import {
+// `plugin.apply()` starts background work (catch-up, upgrade reconcile, the
+// registry update watch) that resolves the vault from `~/.unified-memory.yaml`
+// when the config names none. On 2026-12-22 that ran a write-mode catch-up
+// against a live vault. The isolation preload (test/support/node-preload.mjs,
+// wired into `npm run test:node`) gives this process a temp home, a scrubbed
+// environment and a fail-closed guard; without it this file refuses to run.
+// The check sits before `lib/` is loaded because `CORE_CONFIG_PATH` is computed
+// from `homedir()` at import time.
+const isolation = globalThis.__uamTestIsolation
+if (!isolation?.guarded || !homedir().startsWith(isolation.info.home)) {
+  throw new Error('test isolation is not active: run `npm run test:node` (node --import ./test/support/node-preload.mjs --test ...)')
+}
+
+const {
   validateDocId, clampLimit, buildSearchArgv, buildPreviewArgv, resolveConfig,
-} from '../lib/utils.js'
+} = await import('../lib/utils.js')
 
 const plugin = await import('../lib/index.js')
+
+/** A real, empty vault directory inside the isolation root. */
+const fixtureVault = mkdtempSync(join(isolation.info.root, 'vault-'))
+after(() => rmSync(fixtureVault, { recursive: true, force: true }))
+
+const PRELOAD = pathToFileURL(fileURLToPath(new URL('./support/node-preload.mjs', import.meta.url))).href
+
+test('runs against an isolated home that names no vault', () => {
+  const cfg = resolveConfig({})
+  assert.equal(cfg.vaultPath, '', 'no vault may be reachable from this suite')
+  assert.equal(cfg.pythonPath, process.env.UNIFIED_MEMORY_PYTHON)
+  assert.ok(cfg.pythonPath.startsWith(isolation.info.root), 'the default interpreter must be the fake one')
+})
 
 /** Every exact HTTP route the host half registers, in registration order. */
 const ROUTE_PATHS = [
@@ -198,7 +224,7 @@ test('answers with a setup guide instead of failing when no vault is configured'
     console.log(JSON.stringify(out))
   `
   try {
-    const raw = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    const raw = execFileSync(process.execPath, ['--import', PRELOAD, '--input-type=module', '-e', script], {
       encoding: 'utf8',
       env: {
         ...process.env,
@@ -232,7 +258,7 @@ test('answers with a setup guide instead of failing when no vault is configured'
 
 test('rejects path traversal document names without invoking the core', async () => {
   const { ctx, toolsList } = makeContext()
-  plugin.apply(ctx, { vaultPath: 'C:/fixture-vault' })
+  plugin.apply(ctx, { vaultPath: fixtureVault })
 
   const show = toolsList.find((tool) => tool.name === 'memory_show')
   const result = await show.execute({ doc: '../secret.md' })
@@ -243,13 +269,24 @@ test('rejects path traversal document names without invoking the core', async ()
 
 test('rejects an unknown preview view without invoking the core', async () => {
   const { ctx, toolsList } = makeContext()
-  plugin.apply(ctx, { vaultPath: 'C:/fixture-vault' })
+  plugin.apply(ctx, { vaultPath: fixtureVault })
 
   const preview = toolsList.find((tool) => tool.name === 'memory_preview')
   const result = await preview.execute({ view: 'nonsense' })
 
   assert.equal(result.ok, false)
   assert.match(result.output, /unknown view/)
+})
+
+test('booting the plugin with a temp vault starts no core process and writes nothing', async () => {
+  const before = isolation.spawns.length
+  const { ctx } = makeContext()
+  plugin.apply(ctx, { vaultPath: fixtureVault })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+
+  const started = isolation.spawns.slice(before).filter((s) => s.module.startsWith('unified_memory'))
+  assert.deepEqual(started, [], 'no core subprocess may start from apply() under a test runner')
+  assert.deepEqual(readdirSync(fixtureVault), [], 'the vault must stay untouched')
 })
 
 // ── Pure helpers the adapter delegates to ───────────────────────────

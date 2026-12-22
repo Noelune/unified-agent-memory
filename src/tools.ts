@@ -276,7 +276,8 @@ function defineStatusTool(cfg: PluginConfig) {
       'Show the memory system configuration and index health (vault path, ' +
       'FTS5 availability, pending inbox files). On a fresh install this ' +
       'also reports whether the agent-driven deployment is done. For a full ' +
-      'issue list, run the CLI command `memory doctor` (read-only).',
+      'issue list, run the CLI command `memory doctor` (it does not edit ' +
+      'canonical notes, but refreshes the derived index and ledger; not strictly read-only).',
     parameters: {},
     output: { schema: TOOL_OUTPUT_SCHEMA, render: renderText },
     async execute() {

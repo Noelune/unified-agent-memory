@@ -20,6 +20,7 @@
  * @module src/catchup-boot
  */
 
+import { isTestProcess } from './test-env.ts'
 import { runCore } from './utils.ts'
 import type { PluginConfig } from './types.ts'
 
@@ -60,9 +61,11 @@ let lastState: CatchupState = { ran: false, detail: null, at: null, failed: fals
 
 let started = false
 
-function isTestProcess(): boolean {
-  return Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test'
-}
+/**
+ * What `startMemoryCatchup` decided. Only `started` schedules a pass; the
+ * others are explicit so a caller (or a test) can tell a skip from a start.
+ */
+export type CatchupStart = 'started' | 'already-started' | 'no-vault' | 'skipped-test-process' | 'invalid-mode'
 
 /** One-line summary of the last pass; null before the first one. */
 export function catchupSummary(): string | null {
@@ -80,11 +83,14 @@ export function _resetCatchupForTesting(): void {
 }
 
 /** Run `python -m unified_memory.catchup --json` via the real core. */
-const defaultRunner: CatchupRunner = async (cfg) =>
-  runCore(cfg, ['--json'], {
+const defaultRunner: CatchupRunner = async (cfg) => {
+  const env = cfg.catchupMode === 'check' ? { UNIFIED_MEMORY_CATCHUP_MODE: 'check' } : undefined
+  return runCore(cfg, cfg.catchupMode === 'check' ? ['--check', '--json'] : ['--json'], {
     module: 'unified_memory.catchup',
     timeoutMs: CATCHUP_TIMEOUT_MS,
+    env,
   })
+}
 
 async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
   const at = new Date().toISOString()
@@ -121,7 +127,13 @@ function summarize(stdout: string): string {
   try {
     const report = JSON.parse(text) as {
       jobs?: Record<string, { status?: string }>
+      promote?: boolean
+      forget?: boolean
       drift?: { status?: string }
+    }
+    if (typeof report.promote === 'boolean' && !report.jobs) {
+      return 'read-only check: ' + ([report.promote && 'promote due', report.forget && 'forget due']
+        .filter(Boolean).join(' · ') || 'nothing due')
     }
     const parts: string[] = []
     for (const [job, outcome] of Object.entries(report.jobs ?? {})) {
@@ -138,14 +150,19 @@ function summarize(stdout: string): string {
  * Start the catch-up pass: once immediately, then hourly. Never awaited, so
  * boot stays as fast as it was; a failure here cannot cost the user their
  * tools. Skipped when the vault is not configured yet (the setup flow is the
- * user's explicit next step) and under a test runner, mirroring the guards
- * `startUpgradeReconcile` uses.
+ * user's explicit next step) and, for the default runner, under a test runner
+ * (`isTestProcess`, shared with `startUpgradeReconcile`). An injected runner
+ * is the caller's own and always runs.
  */
-export function startMemoryCatchup(cfg: PluginConfig, runner: CatchupRunner = defaultRunner): void {
-  if (started) return
+export function startMemoryCatchup(cfg: PluginConfig, runner: CatchupRunner = defaultRunner): CatchupStart {
+  if (started) return 'already-started'
   started = true
-  if (!cfg.vaultPath) return
-  if (runner === defaultRunner && isTestProcess()) return
+  if (!cfg.vaultPath) return 'no-vault'
+  if (cfg.catchupMode === 'invalid') {
+    lastState = { ran: false, failed: true, detail: 'catchupMode must be write or check', at: null }
+    return 'invalid-mode'
+  }
+  if (runner === defaultRunner && isTestProcess()) return 'skipped-test-process'
   const tick = (): void => {
     void pass(cfg, runner)
   }
@@ -153,4 +170,5 @@ export function startMemoryCatchup(cfg: PluginConfig, runner: CatchupRunner = de
   const timer = setInterval(tick, RECHECK_MS)
   const handle = timer as unknown as { unref?: () => void }
   if (typeof handle.unref === 'function') handle.unref()
+  return 'started'
 }

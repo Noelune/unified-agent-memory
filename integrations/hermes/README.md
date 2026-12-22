@@ -20,6 +20,32 @@ any runtime with a scheduler).
 3. **Tools** — expose `memory_search` / `memory_show` / `memory_submit`
    the same way the dsh plugin does.
 
+### Optional adapter for a Hermes dream promoter (not wired by installation)
+
+`hermes_run_adapter.py`, `unclassified_handoff.py`, `promoter_wiring.py` and
+`cron_report.py` replace the whole entry (`main()` + `run()`) of a Hermes
+`dream_memory_promoter.py` with precise per-source state closure. Status, kept
+deliberately separate:
+
+- **Code:** in this repository, covered by `core/tests/test_hermes_*.py`.
+- **Isolated drills:** legacy → wired → rollback on temporary script copies
+  (synthetic fixture by default; a real-script copy when
+  `UNIFIED_MEMORY_HERMES_PROMOTER` points to one).
+- **Deployment:** requires explicit wiring. The handoff lock does not cover
+  the legacy script’s other canonical writes.
+
+### Side-duty isolation runner
+
+`side_duties.py` keeps the duties historically bundled into the Hermes cron
+wrapper independently runnable in a temporary vault: `repair-existing` and
+Monday `forgetter` call the existing core entry points (repair leaves a
+whole-note backup); TDAI and OpenClaw pull/ack/publish accept injected
+transports in tests and report `unavailable` when no real transport exists.
+It does not register a task. For an existing Hermes cron integration,
+`cutover_entry.py` can delegate canonical writes to core while reusing
+explicitly supplied TDAI/OpenClaw integrations. See the
+[deployment guide](../../docs/DEPLOY.md).
+
 ## Hygiene contract (keep every consumer in sync)
 
 Every Hermes-side consumer must agree on three rules. In a full Hermes

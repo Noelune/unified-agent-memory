@@ -87,6 +87,8 @@ export function buildStatusPayload(
     pythonPath: cfg.pythonPath,
     corePath: cfg.corePath,
     remoteEnabled: cfg.remoteEnabled,
+    // Exposed so a cutover can be verified from /status without reading config files.
+    catchupMode: cfg.catchupMode,
     // The submission prefix and its provenance: two runtimes sharing a vault
     // must be visibly different, and a `fallback` source is a warning sign.
     agentName: cfg.agentName,

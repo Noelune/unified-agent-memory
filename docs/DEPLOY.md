@@ -122,6 +122,10 @@ submissions are promoted late rather than never. The run stamps live in
 `50-Agent-Context/调度状态.json` inside the vault, which keeps a synced fleet
 from double-running.
 
+If another scheduler owns writes, set the DSH plugin option `catchupMode: check`
+(or core config `catchup.mode: check`). This reports overdue work without
+running jobs or updating schedule stamps.
+
 The OS schedules are the timer; dsh is the owner that catches what the timer
 missed. In human-confirmed promotion mode, prefer having dsh drive
 `promoter --review` → adjudicate → `--apply` as its daily task instead of the
@@ -168,9 +172,11 @@ are logged together, so six months later you can still see why it was decided.
 
 ### Health check and housekeeping
 
-Run `memory doctor` after deployment and whenever memory behaves oddly. It is a
-single read-only pass over the vault, the derived index and the lifecycle
-queues; `--json` returns the same report for a scheduler. A non-zero exit means
+Run `memory doctor` after deployment and whenever memory behaves oddly. It
+inspects the vault, the derived index and the lifecycle queues without writing
+canonical notes, but it is not side-effect free: it refreshes the derived
+SQLite index and ledger (both rebuildable from the vault). `--json` returns
+the same report for a scheduler. A non-zero exit means
 at least one `error` (use `--strict` to fail on warnings too).
 
 ```sh
@@ -215,7 +221,11 @@ users do not necessarily run anything else. Give it an explicit daily task
    never lost.
 
 Hermes users can alternatively point their existing daily dream-cron at the
-promoter, and Codex / Claude Code schedulers work the same way. The promoter
+promoter, and Codex / Claude Code schedulers work the same way. (A Hermes
+install that keeps its own `dream_memory_promoter.py` is a second canonical
+writer outside the core lock. The [optional Hermes adapter](../integrations/hermes/README.md)
+requires explicit wiring and does not lock every legacy write. Do not run
+legacy Hermes promotion concurrently with a core scheduler.) The promoter
 itself is scheduler-agnostic — it only needs the vault path. The bare system
 cron registered by `setup.py cron` (running `--auto`) is the fully-automatic
 fallback; prefer the agent-driven review flow in human-confirmed mode.

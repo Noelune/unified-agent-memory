@@ -18,6 +18,8 @@ export interface PluginConfig {
   corePath: string
   /** Whether the remote index server is enabled. */
   remoteEnabled: boolean
+  /** Lifecycle catchup mode; `check` makes DSH catchup read-only. */
+  catchupMode: 'write' | 'check' | 'invalid'
   /**
    * Submission prefix this runtime writes under (`<agentName>-<stamp>-<nn>.md`).
    *

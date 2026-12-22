@@ -227,7 +227,11 @@ The same flow in words:
   weekly forgetting (Mon 04:00); successful runs stamp
   `50-Agent-Context/调度状态.json`, shared across a synced fleet
 - **Hermes integration** — `daily_cron.py` (promote/repair/forget),
-  `archive_session.py`, `inject_context.py`
+  `archive_session.py`, `inject_context.py`. A Hermes install may instead run
+  its own `dream_memory_promoter.py`. The optional `hermes_run_adapter.py` is not wired
+  by installation. It adds state prechecks, pending daily-source recovery and
+  fair retries when both `main()` and `run()` delegate to it. See the
+  [Hermes integration guide](../integrations/hermes/README.md).
 - **Remote index** (optional) — HTTP server exposing the same index with Bearer
   auth; client falls back to local on failure.
 
@@ -243,8 +247,13 @@ The same flow in words:
 4. **Human-confirmed promotion by default.** `--review` builds the pending
    list; `--apply` executes it; conflicts are never silently overwritten;
    supersession keeps history under `已取代`.
-5. **Multi-writer safe.** Vault-level file lock + atomic writes; the promoter
-   re-checks dedup under the lock.
+5. **Multi-writer safe for core writers only.** Vault-level file lock + atomic
+   writes; the promoter re-checks dedup under the lock. This covers writers that
+   go through core (`infra.vault.apply`: promoter / forgetter / repair / backfill,
+   plus the core catchup that calls them). A Hermes `dream_memory_promoter.py`
+   writes canonical notes through its own backup-and-replace path without this
+   lock (the optional adapter only routes its unclassified handoff through core), so it is not
+   covered; manual edits and other external scripts are not covered either.
 6. **Privacy at the boundary.** Credential-shaped text is redacted before it
    reaches the index, the LLM, or any output; submissions are rejected if they
    contain plaintext credentials.
@@ -275,13 +284,28 @@ The core package is deliberately separated from agent-specific adapters:
 | `src/recall.ts` | optional pre-step recall and memory-discipline instructions | No |
 | `Agent提交区/` | isolated cross-agent submission files | Submission files only |
 
-Derived state has one writer each, and they are not the canonical-note paths:
+Within core, derived state has one writer each, and they are not the canonical-note
+paths. This is a code-boundary statement, not proof of a single production writer
+across external schedulers:
 
 | Vault state | Sole writer |
 |---|---|
 | 收件箱 `Agent提交区/` (submission files) | `app/ingest/commands.py::cmd_submit`, `app/ingest/digest.py::_write_digest_facts` |
 | 审计日志 (hash-chained audit log) | `infra/store/audit.py::record_audit` |
 | 调度状态 (`调度状态.json`) | `infra/schedule.py::mark_schedule_run` |
+
+### Core runtime, CLI contract and optional adapters
+
+The core includes an `app/lifecycle/` package (validate, promote/forget dry-run and
+apply, retry queue, maintenance jobs, adapter registry) mounted on the one
+`memory` parser by `surface/core_cli.py`, plus `infra/taskqueue.py` (retry
+queue storage, outside the vault) and `infra/store/readonly.py` (read-only
+index access for previews). Config selection is explicit (`--config` >
+`UNIFIED_MEMORY_CONFIG` > `~/.unified-memory.yaml`). External systems
+(Hermes, TDAI, OpenClaw) are adapters with a declared I/O contract; core never
+imports them, and a post-commit adapter failure is queued, never rolled into
+the local write. `setup/runtime_layout.py` defines a manifest-verified release
+layout under an explicit `--root`. See [CORE-RUNTIME.md](CORE-RUNTIME.md).
 
 ### Hermes-side pipeline (external to this repo)
 

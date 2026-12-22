@@ -185,7 +185,16 @@ describe('reconcile — an installed machine', () => {
 })
 
 describe('startUpgradeReconcile', () => {
-  it('returns immediately instead of waiting for the pass', () => {
+  it.each(['check', 'invalid'] as const)('leaves automatic bootstrap untouched in %s mode', async (catchupMode) => {
+    const before = readdirSync(home)
+    startUpgradeReconcile(cfg({ catchupMode }), home)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(getUpgradeReport()).toBeNull()
+    expect(readdirSync(home)).toEqual(before)
+    expect(readdirSync(vault)).toEqual([])
+  })
+
+  it('returns immediately instead of waiting for the pass', async () => {
     // The whole point: a slow deploy.py must not delay the tools and the panel
     // on every boot. If this ever awaited, the call would block here.
     const started = Date.now()
@@ -193,6 +202,9 @@ describe('startUpgradeReconcile', () => {
     expect(Date.now() - started).toBeLessThan(1000)
     // The pass has been scheduled but has not planned yet.
     expect(getUpgradeReport()).toBeNull()
+    // Let it finish before afterEach removes `home`: a pass still running after
+    // the test ends re-creates the temp directory it just deleted.
+    await vi.waitFor(() => expect(getUpgradeReport()).not.toBeNull(), { timeout: 10_000 })
   })
 
   it('swallows a failure instead of rejecting into the host', async () => {

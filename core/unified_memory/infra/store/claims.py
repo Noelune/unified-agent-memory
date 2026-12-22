@@ -158,6 +158,14 @@ def forget_stats(vault: Path, doc: str, bare: str) -> tuple[float, int, str] | N
     """
     conn = get_conn(vault)
     try:
+        return forget_stats_on(conn, doc, bare)
+    finally:
+        conn.close()
+
+
+def forget_stats_on(conn, doc: str, bare: str) -> tuple[float, int, str] | None:
+    """The ``forget_stats`` query on an already-open connection (read-only)."""
+    try:
         row = conn.execute(
             "SELECT m.importance, "
             "(SELECT COUNT(*) FROM access_log a WHERE a.memory_id = m.id AND a.event = 'used') AS used, "
@@ -178,8 +186,6 @@ def forget_stats(vault: Path, doc: str, bare: str) -> tuple[float, int, str] | N
         return float(row["importance"]), int(row["used"]), str(row["last_access"] or "")
     except Exception:  # noqa: BLE001 — never let the index break forgetting
         return None
-    finally:
-        conn.close()
 
 
 # --------------------------------------------------------------------------

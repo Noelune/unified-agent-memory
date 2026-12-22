@@ -5,4 +5,4 @@ notes, writes facts to the submission inbox, and a promoter promotes them.
 
 This package is intentionally dependency-free (Python standard library only).
 """
-__version__ = "0.3.0"
+__version__ = "0.4.0"

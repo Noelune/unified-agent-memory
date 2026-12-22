@@ -1,6 +1,6 @@
 {
   "name": "dsh-unified-agent-memory",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Unified agent memory for DeepSeek Harness — one shared Obsidian vault for every agent (dsh, Codex, Claude, Hermes). Ships the dependency-free Python core (search/promote/adjudicate/forget), a vault template, and a dsh plugin with six tools (memory_search / memory_show / memory_submit / memory_status / memory_preview / memory_setup). · 统一 Agent 记忆系统：多 Agent 共享一个 Obsidian vault，附零依赖 Python core 与 dsh 插件。",
   "type": "module",
   "main": "lib/index.js",
@@ -36,6 +36,7 @@
     "core/README.md",
     "core/unified_memory",
     "core/tests/*.py",
+    "core/tests/fixtures/hermes_promoter/*.py",
     "setup/*.py",
     "setup/README.md",
     "!**/__pycache__",
@@ -55,7 +56,7 @@
     "test": "python -m unittest discover -s core/tests",
     "test:setup": "python -m unittest discover -s setup/tests",
     "test:js": "vitest run",
-    "test:node": "node --test test/*.test.mjs",
+    "test:node": "node --import ./test/support/node-preload.mjs --test test/*.test.mjs",
     "check": "npm run typecheck && npm run drift:check && npm run sync:check && npm run test:js && npm run test && npm run test:setup && npm run build && npm run test:node && npm run drift:python",
     "release": "node scripts/release.mjs"
   },

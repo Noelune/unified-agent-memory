@@ -8,6 +8,7 @@ runs them concurrently against one vault and fails if any of them forgets.
 """
 from __future__ import annotations
 
+import ctypes
 import threading
 import time
 import uuid
@@ -17,6 +18,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 LOCK_FILE = ".lock"
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_ERROR_INVALID_PARAMETER = 87
+_STILL_ACTIVE = 259
 
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -59,8 +63,39 @@ def _read_lock_fields(lock_path: Path) -> dict:
     )
 
 
+def _windows_pid_alive(pid: int) -> bool:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+    kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # No such process -> ERROR_INVALID_PARAMETER; anything else (access
+        # denied) means it exists.
+        return ctypes.get_last_error() != _ERROR_INVALID_PARAMETER
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _owner_alive(pid: int) -> bool:
-    """True if a process with ``pid`` exists (signal-0 probe)."""
+    """True if a process with ``pid`` exists.
+
+    POSIX: signal-0 probe. Windows has no signal 0 — ``os.kill(pid, 0)`` sends
+    CTRL_C_EVENT there and raises the same OSError for a dead pid as for any
+    other failure, so a crashed owner's lock was never recovered — query the
+    process instead. An unparsable/zero pid counts as alive (the lock may be
+    mid-creation).
+    """
+    if pid <= 0:
+        return True
+    if os.name == "nt":
+        return _windows_pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True

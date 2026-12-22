@@ -150,6 +150,16 @@ class IndexBlindSpotTest(unittest.TestCase):
         self.assertIn("note.md", names)
         self.assertNotIn("hidden.md", names)
 
+    def test_context_topic_volumes_are_indexed_but_workflow_is_not(self):
+        ctx = self.vault / "50-Agent-Context"
+        topic = ctx / "常用路径与环境" / "DSH 与插件.md"
+        archive = ctx / "会话归档" / "nested" / "fixture.md"
+        for path in (topic, archive):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("- 测试事实\n", encoding="utf-8")
+        self.assertIn(topic, indexed_files(self.vault))
+        self.assertNotIn(archive, indexed_files(self.vault))
+
     def test_unindexed_tripwire(self):
         stray = self.vault / "杂项" / "散落笔记.md"
         stray.parent.mkdir(parents=True, exist_ok=True)

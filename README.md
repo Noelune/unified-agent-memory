@@ -151,6 +151,8 @@ python setup/setup.py cron --vault ~/Documents/AgentMemory   # 6. 定时：每�
 
 Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的可选示例，不是前提条件。
 
+**核心 CLI**：`memory validate`、`memory promote [--dry-run|--apply]`、`memory forget [--dry-run|--apply]`、`memory queue`、`memory retry`、`memory maintain archive-handoff|backfill|queue-digest|drift`、`memory adapters`，统一支持 `--config PATH` / `UNIFIED_MEMORY_CONFIG`、`--json` 和固定退出码（0 ok / 1 failed / 2 usage / 3 untrusted / 4 partial / 5 locked / 6 unavailable）。校验与预览默认只读；canonical 写入必须显式 `--apply`；`memory retry` 只写重试队列（以及 adapter 自身）；`memory doctor` 会刷新派生索引/ledger，不是严格只读。用法、运行时布局与 adapter 契约见 [docs/CORE-RUNTIME.md](docs/CORE-RUNTIME.md)。
+
 ---
 
 ## 📂 仓库目录结构 (Repository Layout)

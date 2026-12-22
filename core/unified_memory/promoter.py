@@ -45,6 +45,7 @@ from .app.govern.promote import (
     apply_pending,
     archive_sources,
     auto_promote,
+    auto_promote_outcome,
     plan_promotion,
     promote,
 )
