@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.16.1] — 2026-12-24 — 适配 DSH 0.4.0-alpha.1
+
+### Changed
+
+- 放宽 `engines.dsh` 与 DSH peer 依赖范围，新增对 `0.4.0-alpha.1` 的支持，同时保留 `0.3.0-rc.1` 兼容。
+- 开发依赖升级到 DSH `0.4.0-alpha.1` 与 Cordis `~4.2.2-alpha.3`，按 0.4 升级指南核对关联服务键名、事件监听器选项与工具注册接口。
+
 ## [0.16.0] — 独立核心运行时与 Hermes 生命周期
 
 - 新增独立 core CLI：显式配置、只读预览、重试队列，以及会话归档交接、块 ID 回填、队列摘要和漂移维护入口。

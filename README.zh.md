@@ -162,7 +162,7 @@ Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的
 ## 🔧 环境要求 (Requirements)
 
 - Python ≥ 3.10 (核心 Engine，仅需 Python 标准库)
-- Node.js `^24.22.3 || >=26.13.1` + DSH `0.3.x`（`>=0.3.0-rc.1 <0.4.0-0`）(仅 dsh 插件需要；桌面端见 [docs/DESKTOP.md](docs/DESKTOP.md))
+- Node.js `^24.22.3 || >=26.13.1` + DSH `0.3.x / 0.4.x`（`>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0`）(仅 dsh 插件需要；桌面端见 [docs/DESKTOP.md](docs/DESKTOP.md))
 - 推荐使用 Obsidian 浏览和查看 Vault 知识库，但非强制要求 — 所有文件均为标准 Markdown 与 SQLite 数据库。
 
 ---
@@ -171,7 +171,7 @@ Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的
 
 - **Maintainer**: [Noelune](https://github.com/Noelune)
 - **Community-maintained** — 欢迎提交 Issue 与 Pull Request。缺陷修复通常在 1–2 周内处理，安全问题优先解决。
-- **Compatibility**: 验证目标为 DSH `0.3.0-rc.1`（Web 与桌面端）。`0.14.0` 起只支持 `0.3.x` 线；仍在 `0.2.x` 上的用户请继续使用 `0.13.0`。升级 DSH 后若工具消失，先核对 `engines.dsh`——宿主会整体跳过版本范围不匹配的插件包（[docs/DEPLOY.md › Upgrading](docs/DEPLOY.md#upgrading)）。上游 API 变更说明记录于 [CHANGELOG.md](CHANGELOG.md)。
+- **Compatibility**: `0.16.1` 已验证 DSH `0.4.0-alpha.1`（桌面端），并保留 `0.3.0-rc.1` 兼容声明；仍在 `0.2.x` 上的用户请继续使用 `0.13.0`。升级 DSH 后若工具消失，先核对 `engines.dsh`——宿主会整体跳过版本范围不匹配的插件包（[docs/DEPLOY.md › Upgrading](docs/DEPLOY.md#upgrading)）。上游 API 变更说明记录于 [CHANGELOG.md](CHANGELOG.md)。
 - **License**: **MIT License** — 允许商业化使用。
 
 ---

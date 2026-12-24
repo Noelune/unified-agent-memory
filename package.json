@@ -1,6 +1,6 @@
 {
   "name": "dsh-unified-agent-memory",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "description": "Unified agent memory for DeepSeek Harness — one shared Obsidian vault for every agent (dsh, Codex, Claude, Hermes). Ships the dependency-free Python core (search/promote/adjudicate/forget), a vault template, and a dsh plugin with six tools (memory_search / memory_show / memory_submit / memory_status / memory_preview / memory_setup). · 统一 Agent 记忆系统：多 Agent 共享一个 Obsidian vault，附零依赖 Python core 与 dsh 插件。",
   "type": "module",
   "main": "lib/index.js",
@@ -61,14 +61,14 @@
     "release": "node scripts/release.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0"
+    "@deepseek-ai/cordis": "~4.2.2-alpha.3",
+    "@deepseek-ai/dsh-host-webserver": ">=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/cordis": "~4.2.2-alpha.3",
+    "@deepseek-ai/dsh-host-webserver": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-alpha.1",
     "@types/node": "^24.13.4",
     "@types/react": "~19.3",
     "@types/react-dom": "~19.3",
@@ -79,14 +79,15 @@
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
   },
   "dsh": {
     "manifestVersion": 1,
     "compatibility": {
       "node": "^24.22.3 || >=26.13.1",
       "dshReleases": {
-        "0.3.0-rc.1": "compatible"
+        "0.3.0-rc.1": "compatible",
+        "0.4.0-alpha.1": "compatible"
       }
     },
     "bundle": {

@@ -15,10 +15,11 @@ when asked" and "the agent already knows". See
 
 ## Compatibility target
 
-The primary host target is the DSH `0.3.x` line (`engines.dsh`
-`>=0.3.0-rc.1 <0.4.0-0`, verified against `0.3.0-rc.1`) on both the CLI/Web
-profile and the Desktop app's own profile, with the Node.js range that DSH
-`0.3.x` itself requires (`^24.22.3 || >=26.13.1`). The host validates the
+The primary host target is the DSH `0.4.x` line (`engines.dsh`
+`>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0`, verified against
+`0.4.0-alpha.1` on the Desktop app's own profile, while retaining the
+`0.3.0-rc.1` declaration), with the Node.js range that DSH requires
+(`^24.22.3 || >=26.13.1`). The host validates the
 declared requirement before importing the plugin and skips a non-matching bundle
 entirely; when `engines.dsh` is present it alone decides and DSH peer ranges are
 ignored, so the supported line is declared explicitly rather than left open. The plugin

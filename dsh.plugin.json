@@ -1,11 +1,12 @@
 {
   "name": "dsh-unified-agent-memory",
   "description": "Unified agent memory for DeepSeek Harness — one shared Obsidian vault for every agent (dsh, Codex, Claude, Hermes). Ships the dependency-free Python core (search/promote/adjudicate/forget), a vault template, and a dsh plugin with six tools (memory_search / memory_show / memory_submit / memory_status / memory_preview / memory_setup).",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "compatibility": {
     "node": "^24.22.3 || >=26.13.1",
     "dshReleases": {
-      "0.3.0-rc.1": "compatible"
+      "0.3.0-rc.1": "compatible",
+      "0.4.0-alpha.1": "compatible"
     }
   },
   "entry": {

@@ -44,24 +44,24 @@ changed the precedence rules, so older notes in this repo that describe
 
 - **`engines.dsh` present → it alone decides.** `peerDependencies` on
   `@deepseek-ai/dsh*` are then ignored entirely. This is the case for this
-  package: `"engines": { "dsh": ">=0.3.0-rc.1 <0.4.0-0" }`.
+  package: `"engines": { "dsh": ">=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0" }`.
 - **`engines.dsh` absent → every `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`
   `peerDependencies` range must match.** `@deepseek-ai/cordis` and other scopes
   are never checked.
-- Pre-release versions participate in range matching, so `0.3.0-rc.1` has to be
-  covered explicitly: `^0.3.0` does **not** match it.
+- Pre-release versions participate in range matching, so `0.3.0-rc.1` and
+  `0.4.0-alpha.1` have to be covered explicitly: `^0.3.0` does **not** match
+  either of them.
 - An undeclared requirement imposes no constraint; an *invalid*, empty or
   `workspace:` range counts as incompatible.
 - A **bundle** whose requirement does not match is skipped entirely and reported
   on stderr as `skipping profile bundle …`. Its tools and routes are simply
   absent — there is no partial load and no error in the UI.
 
-The upper bound is written as `<0.4.0-0` rather than `^0.3.0-rc.1` on purpose.
-The harness matches with `includePrerelease: true`, and under normal prerelease
-ordering `0.4.0-rc.1 < 0.4.0`, so a caret range would silently admit `0.4.0`
-pre-releases that this plugin has never been verified against. `-0` is the
-lowest possible prerelease of that version, so `<0.4.0-0` excludes the whole
-`0.4.0` line including its prereleases.
+The ranges are written explicitly per verified DSH line on purpose. The harness
+matches with `includePrerelease: true`; `<0.4.0-0` is the lowest possible
+prerelease of `0.4.0`, so the first clause covers the verified `0.3.0-rc.1`
+line without admitting unverified `0.4.0` prereleases. The second clause starts
+at the verified `0.4.0-alpha.1` and covers the `0.4.x` line.
 
 ### When a version is genuinely incompatible
 

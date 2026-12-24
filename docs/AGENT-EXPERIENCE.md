@@ -6,13 +6,13 @@ This guide records portable operating practices for five Agent runtimes. It does
 
 | Runtime | Public integration boundary | Version note |
 |---|---|---|
-| DSH | Host plugin tools plus optional loopback status UI | Verified target: `0.3.0-rc.1` (Web + Desktop). `0.14.0` declares `engines.dsh` `>=0.3.0-rc.1 <0.4.0-0` and no longer supports the `0.2.x` line — use `0.13.0` there. When `engines.dsh` is present it alone decides compatibility (DSH peer ranges are then ignored); a non-matching bundle is skipped wholesale |
+| DSH | Host plugin tools plus optional loopback status UI | Verified target: `0.4.0-alpha.1` (Desktop). `0.16.1` declares `engines.dsh` `>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0` and retains `0.3.0-rc.1` compatibility; `0.13.0` is the last release that supports `0.2.x`. When `engines.dsh` is present it alone decides compatibility (DSH peer ranges are then ignored); a non-matching bundle is skipped wholesale |
 | Codex | Global instruction file plus `memory search/show` or direct canonical reads | Keep the core and instruction section versioned together |
 | Claude Code | Global instruction file plus the same read-only canonical boundary | Preserve unrelated user sections and use a marker-delimited managed section |
 | Hermes | Runtime behavior file plus its native recall mechanism or core CLI | The scheduler/promoter remains the single canonical writer |
 | AtomCode | Its documented global behavior/instruction surface plus core CLI | Do not assume DSH-specific injection names or paths |
 
-Node-based host plugins require the Node.js range the target DSH itself requires — `^24.22.3 || >=26.13.1` for DSH `0.3.x`. The npm package ships the bundled core **and** the deployment scripts (`setup/setup.py`, `setup/deploy.py`), so an npm-only installation can initialize a vault and provision instruction files without a repository checkout. A checkout is only needed to develop or test the plugin itself; a global `pip install -e ./core` is only needed when a standalone `memory` CLI on `PATH` is wanted.
+Node-based host plugins require the Node.js range the target DSH itself requires — `^24.22.3 || >=26.13.1` for DSH `0.3.x` and `0.4.x`. The npm package ships the bundled core **and** the deployment scripts (`setup/setup.py`, `setup/deploy.py`), so an npm-only installation can initialize a vault and provision instruction files without a repository checkout. A checkout is only needed to develop or test the plugin itself; a global `pip install -e ./core` is only needed when a standalone `memory` CLI on `PATH` is wanted.
 
 ## Shared read/write boundary
 
