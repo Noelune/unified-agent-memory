@@ -3,8 +3,8 @@
 
 `review` reads every submission once. `write_pending_list` records the sha256
 of exactly those bytes, plus the sources that had a queued conflict, in a
-backward-compatible Markdown comment (``<!-- review-meta: {...} -->``); the
-visible lines and their old ``来源:`` fields stay untouched. `apply_pending`,
+Markdown comment (``review-meta`` or ``review-meta-v2``); the
+visible entries carry the facts and their ``来源:`` fields. `apply_pending`,
 `accept` and `auto_promote` re-check the inbox bytes under the vault lock, so a
 source edited, deleted or replaced by a same-name file after review can never
 be promoted from the old snapshot or archived with its new content.
@@ -20,8 +20,11 @@ from ...domain.policy import PENDING_FILE, SUBMISSION_DIR
 from ...infra.vault import canonical_dir, read_maybe, situation_dir
 
 META_PREFIX = "<!-- review-meta: "
+_META_V2_PREFIX = "<!-- review-meta-v2: "
 META_SUFFIX = " -->"
-_ENTRY_RE = re.compile(r"^- \[ \]\s*\d+\.\s+(分类:.*)$")
+_ENTRY_RE = re.compile(r"^- \[ \]\s*\d+\.\s+(v2 )?(分类:.*)$")
+_FIELD_RE = re.compile(r"｜(目标|来源|取代|溯源|内容):")
+_FIELD_ORDER = ("分类", "目标", "来源", "取代", "溯源", "内容")
 
 
 def fingerprint_bytes(raw: bytes) -> str:
@@ -46,23 +49,26 @@ def source_fingerprint(vault: Path, name: str) -> str:
         return ""
 
 
-def encode_meta(fingerprints: dict, conflicted) -> str:
+def encode_meta(fingerprints: dict, conflicted, *, escaped: bool = False) -> str:
     payload = {
-        "version": 1,
+        "version": 2 if escaped else 1,
         "fingerprints": {str(k): str(v) for k, v in sorted(fingerprints.items())},
         "conflicted": sorted(str(v) for v in (conflicted or ())),
     }
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return META_PREFIX + body.replace("-->", "--\\u003e") + META_SUFFIX
+    # Older readers skip v2 rows but would still archive their sources.
+    prefix = _META_V2_PREFIX if escaped else META_PREFIX
+    return prefix + body.replace("-->", "--\\u003e") + META_SUFFIX
 
 
 def parse_meta(text: str) -> tuple[bool, dict | None]:
     """(has_meta, meta). meta is None when the comment exists but is corrupt."""
     for raw in (text or "").splitlines():
         line = raw.strip()
-        if not (line.startswith(META_PREFIX) and line.endswith(META_SUFFIX)):
+        prefix = _META_V2_PREFIX if line.startswith(_META_V2_PREFIX) else META_PREFIX
+        if not (line.startswith(prefix) and line.endswith(META_SUFFIX)):
             continue
-        body = line[len(META_PREFIX):-len(META_SUFFIX)]
+        body = line[len(prefix):-len(META_SUFFIX)]
         try:
             data = json.loads(body)
         except (json.JSONDecodeError, TypeError):
@@ -82,20 +88,44 @@ def parse_meta(text: str) -> tuple[bool, dict | None]:
     return False, None
 
 
+def encode_entry(entry: dict) -> str:
+    """Keep 内容 verbatim. Only preceding fields need delimiter escaping."""
+    fields = {"分类": entry["doc"], "目标": entry["target"], "来源": entry["source"]}
+    if entry.get("supersede"):
+        fields["取代"] = entry["supersede"]
+    if entry.get("溯源"):
+        fields["溯源"] = entry["溯源"]
+    prefix = ""
+    if any("｜" in str(value) for value in fields.values()):
+        # Tag escaped rows so literal entities in older lists stay literal.
+        prefix = "v2 "
+        fields = {key: str(value).replace("&", "&amp;").replace("｜", "&#65372;")
+                  for key, value in fields.items()}
+    fields["内容"] = entry["fact"]
+    return prefix + "｜".join(f"{key}:{value}" for key, value in fields.items())
+
+
 def parse_entries(text: str) -> list[dict]:
     entries = []
     for raw in (text or "").splitlines():
-        line = raw.strip()
-        m = _ENTRY_RE.match(line)
+        m = _ENTRY_RE.match(raw.lstrip())
         if not m:
             continue
+        escaped, payload = m.groups()
         fields: dict[str, str] = {}
-        payload = m.group(1)
-        markers = [(key, payload.find(key + ":")) for key in ("分类", "目标", "来源", "取代", "溯源", "内容")]
-        markers = [(key, pos) for key, pos in markers if pos >= 0]
-        for key, pos in markers:
-            end = min((other for _, other in markers if other > pos), default=len(payload))
-            fields[key] = payload[pos + len(key) + 1:end].rstrip("｜ ")
+        key, start = "分类", len("分类:")
+        for marker in _FIELD_RE.finditer(payload):
+            following = marker.group(1)
+            if _FIELD_ORDER.index(following) <= _FIELD_ORDER.index(key):
+                continue
+            value = payload[start:marker.start()]
+            if escaped:
+                value = value.replace("&#65372;", "｜").replace("&amp;", "&")
+            fields[key] = value
+            key, start = following, marker.end()
+            if key == "内容":
+                break
+        fields[key] = payload[start:]
         entries.append(fields)
     return entries
 

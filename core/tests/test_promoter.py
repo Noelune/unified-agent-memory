@@ -44,11 +44,32 @@ class PromoterTest(unittest.TestCase):
         self.assertIn("prefers dark theme", read_maybe(pending_file))
 
     def test_pending_facts_keep_field_markers_and_fullwidth_separators(self):
-        fact = "release label contains 来源:local｜目标:safe"
+        fact = "release label contains 来源:local｜目标:safe｜取代:old 溯源:test｜"
         self.write_inbox("dsh-20260814-120000-01.md", [fact])
         result = promoter.review(self.vault, verbose=False)
         promoter.write_pending_list(self.vault, result)
         self.assertEqual(promoter.parse_pending_list(self.vault)[0]["内容"], fact)
+
+    def test_pending_supersession_preserves_literal_field_boundaries(self):
+        old = "模板内容:默认使用英文配置｜内容:原文 &amp;｜溯源:旧版｜"
+        new = "模板内容:改为使用中文配置｜内容:中文版｜"
+        self.seed_canonical("env", old)
+        self.write_inbox("agent-20260102-01.md", [new])
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+        # A reader that skips escaped rows must not archive their source.
+        self.assertIn("<!-- review-meta-v2: ", read_maybe(situation_dir(self.vault) / "待晋升.md"))
+        entry, = promoter.parse_pending_list(self.vault)
+        self.assertEqual(entry["取代"], old)
+        self.assertEqual(entry["内容"], new)
+        self.assertNotIn("溯源", entry)
+
+        self.assertEqual(promoter.apply_pending(self.vault, verbose=False), 1)
+        text = read_maybe(canonical_path(self.vault, "env"))
+        active = promoter.active_fact_lines(text)
+        self.assertIn(new, active)
+        self.assertNotIn(old, active)
+        self.assertIn(old, text.partition("## 已取代")[2])
 
     def test_review_detects_duplicate(self):
         self.seed_canonical("ui", "prefers dark theme in the UI")
