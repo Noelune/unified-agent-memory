@@ -188,7 +188,7 @@ def _entry(
     entry = {
         "fact": clean,
         "doc": doc_id,
-        "target": str(target.relative_to(vault)) if target.is_relative_to(vault) else str(target),
+        "target": target.relative_to(vault).as_posix() if target.is_relative_to(vault) else str(target),
         "source": src_name,
     }
     if supersede is not None:
