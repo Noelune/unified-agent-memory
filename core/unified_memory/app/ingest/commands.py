@@ -30,13 +30,6 @@ from ...infra.vault import atomic_create, canonical_dir, ensure_vault, read_mayb
 from ..system import is_agent_file_prefix
 
 
-# A submission is deduplicated against at most this many existing files (the
-# inbox plus 已处理/). Unbounded, a large vault would turn every submit into a
-# full-history read; past the cap the check degrades to "no duplicate found"
-# and the promoter's own exact-text dedup remains the backstop.
-MAX_DUPLICATE_SCAN = 500
-
-
 def _find_duplicate_submission(inbox: Path, body: str) -> Path | None:
     """Return the existing submission carrying this exact text, if any.
 
@@ -45,21 +38,17 @@ def _find_duplicate_submission(inbox: Path, body: str) -> Path | None:
     caller heard nothing until review day. Identity is the exact normalized
     text — the same rule the promoter applies; similarity stays the review
     stage's judgment call, not an identity check. Two layers deep, bookkeeping
-    files skipped, capped at MAX_DUPLICATE_SCAN.
+    files skipped.
     """
     wanted = body.strip()
     if not wanted:
         return None
-    scanned = 0
     for dirpath in (inbox, inbox / PROCESSED_DIR):
         if not dirpath.is_dir():
             continue
         for path in sorted(dirpath.glob("*.md")):
             if path.name in NON_SUBMISSION_FILES:
                 continue
-            scanned += 1
-            if scanned > MAX_DUPLICATE_SCAN:
-                return None
             if read_maybe(path).strip() == wanted:
                 return path
     return None

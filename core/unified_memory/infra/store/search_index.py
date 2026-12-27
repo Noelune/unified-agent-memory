@@ -270,6 +270,8 @@ class _IndexScan:
         if sweep_orphans:
             _sweep_orphan_rows(conn, current_paths)
         backed = _backfill_fts_lex(conn) if backfill else 0
+        if self.paths.roots != NotePaths(self.vault).roots:
+            raise _ScanChanged("vault note roots changed during index scan; retry")
         if versions != self._file_versions():
             raise _ScanChanged("vault changed during index scan; retry")
         return changed, backed
@@ -337,7 +339,11 @@ def _ensure_logic_version(conn: sqlite3.Connection) -> bool:
 def update_index(vault: Path, verbose: bool = False, *, force: bool = False) -> dict:
     """Incrementally rebuild the memory database from the vault.
 
-    Set force=True to verify every digest regardless of cached file versions.
+    Ordinary refreshes reuse reliable file versions for less than 24 hours
+    after the last content check. A same-version edit (e.g. a shared mmap
+    write) can stay invisible until the first refresh at or after expiry.
+    Cache hits do not extend that window. Callers requiring current contents
+    must use force=True to verify every digest, even on a version match.
     Returns {"changed_docs": int, "fts": bool, "lexical_backfilled": int}.
     Embeddings are enriched separately by `embed_missing`.
     """
@@ -546,17 +552,14 @@ def lexical_search(vault: Path, query: str, limit: int = 20) -> list[dict]:
     try:
         match = _fts_or_query(query)
         if match:
-            try:
-                rows = conn.execute(
-                    "SELECT m.id, m.doc, m.line, m.type, m.importance, m.source_agent, "
-                    "rank AS rnk FROM fts_lex f JOIN memories m ON m.id = f.memory_id "
-                    "WHERE fts_lex MATCH ? AND m.status = 'active' ORDER BY rank LIMIT ?",
-                    (match, limit),
-                ).fetchall()
-                if rows:
-                    return [dict(r) for r in rows]
-            except sqlite3.Error:
-                pass
+            rows = conn.execute(
+                "SELECT m.id, m.doc, m.line, m.type, m.importance, m.source_agent, "
+                "rank AS rnk FROM fts_lex f JOIN memories m ON m.id = f.memory_id "
+                "WHERE fts_lex MATCH ? AND m.status = 'active' ORDER BY rank LIMIT ?",
+                (match, limit),
+            ).fetchall()
+            if rows:
+                return [dict(r) for r in rows]
         # Fallback: substring match per whitespace-separated keyword.
         keywords = [kw for kw in re.split(r"[\s,，]+", query) if kw]
         if not keywords:
@@ -570,7 +573,5 @@ def lexical_search(vault: Path, query: str, limit: int = 20) -> list[dict]:
                 if len(results) >= limit:
                     break
         return results
-    except sqlite3.Error:
-        return []
     finally:
         conn.close()

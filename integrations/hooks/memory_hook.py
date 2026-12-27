@@ -283,12 +283,21 @@ def _session_end(vault: Path, payload: dict) -> str:
     from unified_memory.infra import hookstate
 
     transcript = str(payload.get("transcript_path", "") or "").strip()
-    if not transcript or not Path(transcript).is_file():
+    if not transcript:
+        return ""
+    transcript_file = Path(transcript).expanduser()
+    if not transcript_file.is_absolute():
+        transcript_file = Path.cwd() / transcript_file
+    try:
+        transcript_file = transcript_file.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return ""
+    if not transcript_file.is_file():
         return ""
     line = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "source": str(payload.get("source", "") or ""),
-        "path": transcript,
+        "path": str(transcript_file),
         "vault_id": hookstate.vault_id(vault),
         "session_id": str(payload.get("session_id", "") or ""),
     }

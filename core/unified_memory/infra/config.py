@@ -65,7 +65,12 @@ def parse_config(path: Path, *, strict: bool = False) -> dict[str, str]:
     """Parse the tiny `key: value` subset used by ~/.unified-memory.yaml."""
     if not strict and not path.exists():
         return {}
-    text = path.read_text(encoding="utf-8-sig")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        if not strict:
+            return {}
+        raise
     result: dict[str, str] = {}
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
@@ -134,9 +139,9 @@ def read_active_config() -> dict[str, str]:
     return load_config_strict(path)
 
 
-def resolve_vault() -> Path:
+def resolve_vault(cfg: dict[str, str] | None = None) -> Path:
     _path, source = config_source()
-    cfg = read_active_config()
+    cfg = read_active_config() if cfg is None else cfg
     if source == "cli" and cfg.get("vault"):
         return Path(cfg["vault"])
     env = os.environ.get(VAULT_ENV)

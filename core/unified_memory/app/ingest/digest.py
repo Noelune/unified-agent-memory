@@ -82,6 +82,10 @@ def digest_enabled(config_path: Path) -> bool:
         cfg = parse_config(config_path)
     except OSError:
         return True
+    return digest_enabled_from_config(cfg)
+
+
+def digest_enabled_from_config(cfg: dict[str, str]) -> bool:
     return cfg.get(CONFIG_ENABLED_KEY, "true").strip().lower() != "false"
 
 
@@ -336,10 +340,14 @@ def _queue_units(vault: Path) -> tuple[list[tuple[str, str, str, str]], dict[str
             continue
         if not isinstance(entry, dict):
             continue
+        if not hookstate.entry_matches_vault(vault, entry):
+            continue
         path = str(entry.get("path", "") or "").strip()
         if not path or path in done:
             continue
         transcript_file = Path(path)
+        if not transcript_file.is_absolute():
+            continue
         if not transcript_file.is_file():
             continue
         ts = str(entry.get("ts", "") or "")

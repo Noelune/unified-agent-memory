@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -32,19 +33,8 @@ from .journal import recover as _journal_recover
 from .journal import snapshot as _journal_snapshot
 from .journal import write_commit as _journal_write_commit
 from .journal import write_intent as _journal_write_intent
+from .errors import VaultMissing
 from .lock import file_lock
-
-
-class VaultMissing(RuntimeError):
-    """This machine has no memory vault at the resolved path.
-
-    A subclass rather than a bare RuntimeError so the CLI can turn *exactly*
-    this one condition into a one-line error while leaving every other
-    RuntimeError a traceback. Ten commands call `ensure_vault` as their first
-    step, so a user who follows doctor's own advice on a fresh machine
-    (`memory gc --apply`) used to get a stack trace for a state the message
-    already knows how to fix in one documented command.
-    """
 
 
 def canonical_dir(vault: Path) -> Path:
@@ -57,6 +47,12 @@ def canonical_path(vault: Path, doc_id: str) -> Path:
             f"unknown document {doc_id!r} — choose from: {', '.join(CANONICAL_DOCS)}"
         )
     return canonical_dir(vault) / CANONICAL_DOCS[doc_id]
+
+
+def resolve_canonical_doc(vault: Path, doc_id: str) -> Path | None:
+    """Resolve a fixed document id through the same boundary checks as notes."""
+    canonical_path(vault, doc_id)
+    return resolve_canonical_note(vault, CANONICAL_DOCS[doc_id])
 
 
 def is_bare_note_name(name: str) -> bool:
@@ -119,8 +115,14 @@ def resolve_canonical_note(vault: Path, name: str) -> Path | None:
     paths = NotePaths(vault)
     for candidate in (ctx / name, ctx / UNCLASSIFIED_FACT_REL):
         if candidate.name == name:
-            target = paths.resolve(candidate)
-            if target is not None:
+            target = paths.resolve(candidate, indexed=True)
+            real_root = paths.roots.get(ctx)
+            if target is not None and real_root is not None:
+                real_rel = target.relative_to(real_root)
+                if target.suffix.lower() != ".md":
+                    continue
+                if len(real_rel.parts) > 1 and real_rel.as_posix() != UNCLASSIFIED_FACT_REL:
+                    continue
                 return target
     return None
 
@@ -263,16 +265,22 @@ class NotePaths:
 
     def __init__(self, vault: Path):
         self.roots: dict[Path, Path] = {}
+        self.base: Path | None = None
         try:
             base = vault.resolve(strict=True)
+        except PermissionError:
+            raise
         except (OSError, RuntimeError, ValueError):
             return
+        self.base = base
         for name in (AGENT_CONTEXT, *KNOWLEDGE_SUBDIRS):
             root = vault / name
             try:
                 real = root.resolve(strict=True)
-                if real != base and real.is_relative_to(base) and real.is_dir():
+                if real != base and real.is_relative_to(base) and stat.S_ISDIR(real.stat().st_mode):
                     self.roots[root] = real
+            except PermissionError:
+                raise
             except (OSError, RuntimeError, ValueError):
                 continue
 
@@ -282,16 +290,23 @@ class NotePaths:
             if not path.is_relative_to(root):
                 continue
             rel = path.relative_to(root)
-            if ".." in rel.parts or (indexed and self._excluded(root, rel)):
+            if ".." in rel.parts:
                 return None
             try:
-                target = path.resolve(strict=True)
-                if not target.is_relative_to(real_root) or not target.is_file():
+                if self._has_unopenable_link(path):
                     return None
+                target = path.resolve(strict=True)
+                if not target.is_relative_to(real_root):
+                    return None
+                if not stat.S_ISREG(target.stat().st_mode):
+                    return None
+            except PermissionError:
+                raise
             except (OSError, RuntimeError, ValueError):
                 return None
             real_rel = target.relative_to(real_root)
-            if indexed and real_rel != rel and self._excluded(root, real_rel):
+            vault_rel = target.relative_to(self.base) if self.base is not None else real_rel
+            if indexed and self._excluded(root, rel, real_rel, vault_rel):
                 return None
             return target
         return None
@@ -305,13 +320,31 @@ class NotePaths:
             or ".bak" in name.lower()
         )
 
-    @classmethod
-    def _excluded(cls, root: Path, rel: Path) -> bool:
-        if rel.suffix.lower() != ".md" or any(cls.skip_name(part) for part in rel.parts):
+    @staticmethod
+    def _has_unopenable_link(path: Path) -> bool:
+        if not path.is_symlink():
+            return False
+        try:
+            return os.readlink(path).endswith(("/", "\\"))
+        except OSError:
             return True
+
+    @classmethod
+    def _excluded(
+        cls, root: Path, rel: Path, real_rel: Path, vault_rel: Path,
+    ) -> bool:
+        for candidate in (rel, real_rel):
+            if candidate.suffix.lower() != ".md" or any(cls.skip_name(part) for part in candidate.parts):
+                return True
+        if vault_rel.parts and vault_rel.parts[0] in KNOWN_NON_MEMORY_DIRS:
+            return True
+        if vault_rel.parts[0] != AGENT_CONTEXT:
+            return False
+        context_rel = Path(*vault_rel.parts[1:])
         return (
-            root.name == AGENT_CONTEXT and len(rel.parts) > 1
-            and rel.parts[0] in NON_INDEXED_AREAS and rel.as_posix() != UNCLASSIFIED_FACT_REL
+            len(context_rel.parts) > 1
+            and context_rel.parts[0] in NON_INDEXED_AREAS
+            and context_rel.as_posix() != UNCLASSIFIED_FACT_REL
         )
 
 

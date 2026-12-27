@@ -101,6 +101,40 @@ def shlex_quote(value: str | Path) -> str:
     return shlex.quote(str(value))
 
 
+def _validate_cron_value(label: str, value: str | Path) -> None:
+    text = str(value)
+    if "\r" in text or "\n" in text:
+        raise ValueError(f"cron {label} must not contain a newline")
+    if "%" in text:
+        raise ValueError(f"cron {label} must not contain '%'")
+
+
+def _rewrite_crontab(existing: str, spec: JobSpec, line: str) -> tuple[str | None, bool]:
+    lines = existing.splitlines()
+    matches = [
+        index for index, text in enumerate(lines)
+        if spec.module in text and not text.lstrip().startswith("#")
+    ]
+    if not matches:
+        base = existing.rstrip("\n")
+        suffix = "\n".join((spec.banner, line, ""))
+        return (f"{base}\n{suffix}" if base else suffix), False
+
+    first = matches[0]
+    has_current_banner = first > 0 and lines[first - 1].strip() == spec.banner
+    if len(matches) == 1 and lines[first] == line and has_current_banner:
+        return None, True
+
+    lines[first] = line
+    for index in reversed(matches[1:]):
+        del lines[index]
+    if first > 0 and lines[first - 1].lstrip().startswith("#") and "unified-agent-memory" in lines[first - 1]:
+        lines[first - 1] = spec.banner
+    elif first == 0 or lines[first - 1].strip() != spec.banner:
+        lines.insert(first, spec.banner)
+    return "\n".join(lines).rstrip("\n") + "\n", True
+
+
 def _windows_script_text(spec: JobSpec, vault: Path, core: Path | None) -> str:
     """The .bat body, with a BOM so cmd.exe/PowerShell 5.1 read non-ASCII paths."""
     pyline = f"set \"PYTHONPATH={core};%PYTHONPATH%\"\r\n" if core else ""
@@ -132,6 +166,17 @@ def _register_windows(spec: JobSpec, vault: Path) -> None:
 
 def _register_posix(spec: JobSpec, vault: Path) -> None:
     core = core_source_dir()
+    for label, value in (
+        ("expression", spec.cron_expr),
+        ("module", spec.module),
+        ("flags", " ".join(spec.flags)),
+        ("banner", spec.banner),
+        ("interpreter", Path(sys.executable).resolve()),
+        ("core path", core or ""),
+        ("vault path", vault),
+        ("log path", vault / spec.log_name),
+    ):
+        _validate_cron_value(label, value)
     prefix = f"PYTHONPATH={shlex_quote(core)} " if core else ""
     flags = " ".join(spec.flags)
     line = (
@@ -140,12 +185,14 @@ def _register_posix(spec: JobSpec, vault: Path) -> None:
     )
     crontab_path = Path.home() / ".crontab"
     existing = read_maybe(crontab_path)
-    if spec.module in existing:
+    updated, had_entry = _rewrite_crontab(existing, spec, line)
+    if updated is None:
         print("cron entry already present — nothing changed")
         return
-    atomic_write(crontab_path, existing + "\n".join([spec.banner, line, ""]))
+    atomic_write(crontab_path, updated)
     subprocess.run(["crontab", str(crontab_path)], check=False)
-    print(f"scheduled {spec.posix_desc} via crontab")
+    action = "updated" if had_entry else "scheduled"
+    print(f"{action} {spec.posix_desc} via crontab")
     print(f"entries written to {crontab_path}")
 
 

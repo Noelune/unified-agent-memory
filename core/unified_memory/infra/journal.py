@@ -92,6 +92,12 @@ def _read_exact(doc: Path) -> str | None:
         return None
 
 
+def _fingerprint(raw: bytes | None) -> str | None:
+    if raw is None:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
 def snapshot(changeset) -> dict[Path, str | None]:
     """Capture the pre-write state without collapsing missing files or newlines."""
     return {change.doc: _read_exact(change.doc) for change in changeset.changes}
@@ -120,6 +126,7 @@ def write_intent(vault: Path, changeset, *, before: dict[Path, str | None] | Non
                 "before_exists": before[change.doc] is not None,
                 "before_text": before[change.doc] or "",
                 "after_text": change.after_text,
+                "after_sha": _fingerprint(change.after_text.encode("utf-8")),
             }
             for change in changeset.changes
             if change.before_text != change.after_text
@@ -151,7 +158,7 @@ def pending_intent(vault: Path) -> dict | None:
     return records[-1]
 
 
-def _restore(doc: Path, text: str) -> None:
+def _restore(doc: Path, text: str, expected_after: str | None = None) -> None:
     """Atomic, byte-exact restore (same temp + fsync + rename as vault.atomic_write).
 
     ``newline=""`` matters on Windows: a text-mode write turned every LF of the
@@ -164,23 +171,16 @@ def _restore(doc: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        if expected_after is not None and _fingerprint(doc.read_bytes()) != expected_after:
+            raise RuntimeError(f"journal recovery conflict: {doc} changed during rollback")
         os.replace(tmp, doc)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
 
 
-def recover(vault: Path) -> dict:
-    """Roll back an uncommitted intent. Call under the vault lock.
-
-    Preflight every path before undoing any write. Legacy intents used an
-    empty before_text for absence and read existing notes with universal
-    newlines. Only an exact after_text match authorizes a rewrite or unlink.
-    """
-    intent = pending_intent(vault)
-    if intent is None:
-        return {"recovered": False, "restored": 0}
-    undo: list[tuple[Path, str | None]] = []
+def _preflight_recovery(intent: dict) -> tuple[list[tuple[Path, str | None, str]], list[str]]:
+    undo: list[tuple[Path, str | None, str]] = []
     conflicts: list[str] = []
     for change in intent["changes"]:
         doc = Path(change["doc"])
@@ -198,9 +198,24 @@ def recover(vault: Path) -> dict:
                 and current.replace("\r\n", "\n").replace("\r", "\n") == change["before_text"]):
             continue
         if current is not None and current == change.get("after_text"):
-            undo.append((doc, before))
+            after_sha = change.get("after_sha") or _fingerprint(change["after_text"].encode("utf-8"))
+            undo.append((doc, before, after_sha))
         else:
             conflicts.append(str(doc))
+    return undo, conflicts
+
+
+def recover(vault: Path) -> dict:
+    """Roll back an uncommitted intent. Call under the vault lock.
+
+    Preflight every path before undoing any write. Legacy intents used an
+    empty before_text for absence and read existing notes with universal
+    newlines. Only an exact after_text match authorizes a rewrite or unlink.
+    """
+    intent = pending_intent(vault)
+    if intent is None:
+        return {"recovered": False, "restored": 0}
+    undo, conflicts = _preflight_recovery(intent)
     if conflicts:
         raise RuntimeError(
             f"journal recovery conflict: intent {intent['seq']} in {journal_path(vault)} remains pending; "
@@ -208,11 +223,16 @@ def recover(vault: Path) -> dict:
             "Manually restore each path to its exact recorded before or after state "
             "(including absence for a new file), retry the command, then merge the saved edits."
         )
-    for doc, before in undo:
-        if before is None:
-            doc.unlink(missing_ok=True)
-        else:
-            _restore(doc, before)
+    for doc, before, after_sha in undo:
+        try:
+            if _fingerprint(doc.read_bytes()) != after_sha:
+                raise RuntimeError(f"journal recovery conflict: {doc} changed during rollback")
+            if before is None:
+                doc.unlink()
+            else:
+                _restore(doc, before, after_sha)
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"journal recovery conflict: {doc} changed during rollback") from exc
     restored = len(undo)
     path = journal_path(vault)
     records = _read(path)

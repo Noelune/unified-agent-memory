@@ -125,7 +125,10 @@ def hook_queue_pending(vault: Path) -> int:
             entry = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        if isinstance(entry, dict) and str(entry.get("path", "")).strip() not in done | {""}:
+        if not isinstance(entry, dict) or not hookstate.entry_matches_vault(vault, entry):
+            continue
+        path = str(entry.get("path", "")).strip()
+        if path and Path(path).is_absolute() and path not in done:
             pending += 1
     return pending
 

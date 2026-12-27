@@ -35,6 +35,10 @@ def vault_id(vault: Path) -> str:
     return hashlib.sha256(os.fsencode(canonical)).hexdigest()
 
 
+def entry_matches_vault(vault: Path, entry: dict) -> bool:
+    return str(entry.get("vault_id", "") or "").strip() == vault_id(vault)
+
+
 def vault_dir(vault: Path) -> Path:
     return state_dir() / "vaults" / vault_id(vault)
 

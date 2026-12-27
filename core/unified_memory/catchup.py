@@ -40,7 +40,7 @@ from .app.ingest import digest as digest_mod
 from .app.lifecycle.commands import promote_summary
 from .app.maintain.backfill import ensure_backfilled
 from .app.maintain.drift_verify import verify_drift
-from .infra.config import ConfigError, default_path, read_active_config, resolve_vault, use_config
+from .infra.config import ConfigError, read_active_config, resolve_vault, use_config
 from .infra.schedule import mark_schedule_run, read_schedule_state
 from .infra.vault import ensure_vault
 
@@ -50,14 +50,15 @@ CATCHUP_MODE_KEY = "catchup.mode"
 CATCHUP_MODES = ("write", "check")
 
 
-def catchup_mode() -> str:
+def catchup_mode(config: dict[str, str] | None = None) -> str:
     """Either valid source can impose check mode; neither can override it.
 
     ``check`` is a production cutover guard: even a caller that invokes the
     legacy write-mode command gets a read-only due report and cannot stamp or
     promote. Unknown values fail closed at the CLI boundary.
     """
-    configured = read_active_config().get(CATCHUP_MODE_KEY, "write").strip()
+    snapshot = read_active_config() if config is None else config
+    configured = snapshot.get(CATCHUP_MODE_KEY, "write").strip()
     env = os.environ.get(CATCHUP_MODE_ENV, configured).strip()
     if configured not in CATCHUP_MODES or env not in CATCHUP_MODES:
         return "invalid"
@@ -123,7 +124,7 @@ def _run_promote_job(vault: Path, now: dt.datetime | None) -> dict:
     }
 
 
-def run(vault: Path, now: dt.datetime | None = None) -> dict:
+def run(vault: Path, now: dt.datetime | None = None, config: dict[str, str] | None = None) -> dict:
     """Run the overdue jobs, each isolated so one failure costs only itself.
 
     The jobs are exactly what the missed cron would have executed:
@@ -137,6 +138,7 @@ def run(vault: Path, now: dt.datetime | None = None) -> dict:
     participation layer works without any manual opt-in.
     """
     ensure_vault(vault)
+    config_snapshot = read_active_config() if config is None else config
     report = due(vault, now=now)
     report["jobs"] = {}
     for job in ("promote", "forget"):
@@ -163,7 +165,7 @@ def run(vault: Path, now: dt.datetime | None = None) -> dict:
         report["backfill"] = {"status": "failed", "detail": str(exc)}
     # Hook-queue drain: session transcripts → transcript adapter → digest.
     try:
-        if digest_mod.digest_enabled(default_path()):
+        if digest_mod.digest_enabled_from_config(config_snapshot):
             report["queue"] = digest_mod.digest(vault, source="queue")
         else:
             report["queue"] = {"status": "skipped", "detail": "digest disabled in config"}
@@ -232,8 +234,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.config:
             use_config(args.config)
-        vault = Path(args.vault) if args.vault else resolve_vault()
-        mode = catchup_mode()
+        config_snapshot = read_active_config()
+        vault = Path(args.vault) if args.vault else resolve_vault(config_snapshot)
+        mode = catchup_mode(config_snapshot)
         if mode not in CATCHUP_MODES:
             detail = f"{CATCHUP_MODE_KEY} must be one of {CATCHUP_MODES}"
             print(json.dumps({"error": "catchup-mode-invalid", "detail": detail}, ensure_ascii=False)
@@ -251,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         report = due(vault)
     else:
         with redirect_stdout(io.StringIO()) if args.json else nullcontext():
-            report = run(vault)
+            report = run(vault, config=config_snapshot)
     _print_report(report, args.json)
     retry = any(job["status"] == "failed" or job.get("stamped") is False
                 for job in report.get("jobs", {}).values())

@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from importlib import import_module
 from pathlib import Path
 
@@ -35,26 +35,17 @@ def _thread_lock_for(vault: Path) -> threading.Lock:
         return _THREAD_LOCKS.setdefault(key, threading.Lock())
 
 
-def _remove_lock(lock_path: Path, retries: int = 20, delay: float = 0.05) -> None:
-    """Delete the advisory lock file, retrying around Windows' open-file rule.
-
-    On POSIX deleting an open file is fine; on Windows it raises PermissionError
-    until every handle is closed. A concurrent acquirer holds the file open for
-    only a few microseconds (exclusive-create → write → close), so a short retry
-    loop makes the finally-cleanup reliable without blocking callers.
-    """
-    for _ in range(retries):
+def _remove_lock(lock_path: Path, owner_token: str, retries: int = 20, delay: float = 0.05) -> None:
+    """Recheck ownership on every attempt, including after Windows sharing violations."""
+    for attempt in range(retries + 1):
         try:
-            lock_path.unlink(missing_ok=True)
+            if _read_lock_fields(lock_path).get("token") == owner_token:
+                lock_path.unlink(missing_ok=True)
             return
         except PermissionError:
+            if attempt == retries:
+                raise
             time.sleep(delay)
-    # Give up quietly; a lock that could not be removed is broken by the stale
-    # recovery on the next acquisition instead of crashing the current writer.
-    try:
-        lock_path.unlink(missing_ok=True)
-    except PermissionError:
-        pass
 
 
 def _read_lock_fields(lock_path: Path) -> dict:
@@ -190,6 +181,21 @@ def _try_acquire(lock_path: Path, owner_token: str) -> bool:
     return True
 
 
+def _release_lock(lock_path: Path, owner_token: str, timeout_s: float, poll_s: float) -> None:
+    """Prefer a guarded release, but never strand a live writer on guard timeout.
+
+    The local mutex is still held and reclaimers cannot replace a live owner's
+    file. Only this owner can make the path available to the next writer.
+    """
+    deadline = time.monotonic() + timeout_s
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_handoff_lock(lock_path, deadline, timeout_s, poll_s))
+        except TimeoutError:
+            pass
+        _remove_lock(lock_path, owner_token)
+
+
 @contextmanager
 def file_lock(vault: Path, timeout_s: float = 30.0, poll_s: float = 0.5):
     """Exclusive lock file at <vault>/.lock; times out with a clear error.
@@ -224,13 +230,10 @@ def file_lock(vault: Path, timeout_s: float = 30.0, poll_s: float = 0.5):
             completed = True
         finally:
             try:
-                release_deadline = time.monotonic() + timeout_s
-                with _handoff_lock(lock_path, release_deadline, timeout_s, poll_s):
-                    if _read_lock_fields(lock_path).get("token") == owner_token:
-                        _remove_lock(lock_path)
+                _release_lock(lock_path, owner_token, timeout_s, poll_s)
             except (FileNotFoundError, UnicodeDecodeError, PermissionError):
                 pass
-            except TimeoutError:
+            except Exception:
                 if completed:
                     raise
     finally:
