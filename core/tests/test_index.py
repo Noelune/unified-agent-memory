@@ -31,6 +31,10 @@ from unified_memory.infra.vault import (
     unindexed_notes,
 )
 
+
+def _path_forms(path):
+    return str(path), str(path.resolve())
+
 class IndexTest(unittest.TestCase):
     def setUp(self):
         self.vault = make_scratch_vault()
@@ -341,7 +345,7 @@ class IndexNoteBoundaryTest(unittest.TestCase):
         read_bytes = Path.read_bytes
 
         def read(path):
-            if path == first and not self.alias.is_symlink():
+            if os.path.realpath(path) == os.path.realpath(first) and not self.alias.is_symlink():
                 self.alias.unlink()
                 self._link(self.alias, self.outside)
             self.assertNotEqual(path.resolve(), self.outside.resolve())
@@ -400,13 +404,19 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
             self.notes.append(path)
 
         self.platform = SimpleNamespace(name="posix")
-        self.inodes = {path: number for number, path in enumerate(self.notes, 1)}
+        self.inodes = {path.resolve(): number for number, path in enumerate(self.notes, 1)}
         self.ctimes = {}
         file_versions = search_index._IndexScan._file_versions
 
         def stable_versions(scan):
             return {
-                path: (1, self.inodes[path], size, 1_000_000_000, self.ctimes.get(path, 1_000_000_001))
+                path: (
+                    1,
+                    self.inodes[path.resolve()],
+                    size,
+                    1_000_000_000,
+                    self.ctimes.get(path.resolve(), 1_000_000_001),
+                )
                 for path, (_, _, size, _, _) in file_versions(scan).items()
             }
 
@@ -439,15 +449,14 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
         return result, reads, byte_count
 
     def _assert_refresh_budget(self, reads, byte_count, expected):
-        self.assertEqual(reads, expected)
+        self.assertEqual([path.resolve() for path in reads], [path.resolve() for path in expected])
         self.assertEqual(byte_count, sum(path.stat().st_size for path in expected))
 
     def test_cold_refresh_reads_each_note_body_once(self):
         result, reads, byte_count = self._refresh_with_read_count()
 
         self.assertEqual(result["changed_docs"], self.NOTE_COUNT)
-        self.assertEqual(reads, self.notes)
-        self.assertEqual(byte_count, sum(path.stat().st_size for path in self.notes))
+        self._assert_refresh_budget(reads, byte_count, self.notes)
 
     def test_warm_refresh_reads_no_unchanged_note_bodies(self):
         update_index(self.vault)
@@ -478,10 +487,12 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
         self._assert_refresh_budget(reads, byte_count, [])
         with closing(get_conn(self.vault)) as conn:
             self.assertIsNone(
-                conn.execute("SELECT 1 FROM docs WHERE path = ?", (str(target),)).fetchone()
+                conn.execute("SELECT 1 FROM docs WHERE path IN (?, ?)", _path_forms(target)).fetchone()
             )
             self.assertIsNone(
-                conn.execute("SELECT 1 FROM doc_versions WHERE path = ?", (str(target),)).fetchone()
+                conn.execute(
+                    "SELECT 1 FROM doc_versions WHERE path IN (?, ?)", _path_forms(target)
+                ).fetchone()
             )
 
     def test_same_size_replacement_refreshes_new_content(self):
@@ -494,7 +505,7 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
         original = target.stat()
         os.utime(swap, ns=(original.st_atime_ns, original.st_mtime_ns))
         os.replace(swap, target)
-        self.inodes[target] = self.NOTE_COUNT + 1
+        self.inodes[target.resolve()] = self.NOTE_COUNT + 1
 
         result, reads, byte_count = self._refresh_with_read_count()
 
@@ -503,8 +514,8 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
         with closing(get_conn(self.vault)) as conn:
             self.assertIsNotNone(
                 conn.execute(
-                    "SELECT 1 FROM memories WHERE doc = ? AND line = ?",
-                    (str(target), "freshx-005"),
+                    "SELECT 1 FROM memories WHERE doc IN (?, ?) AND line = ?",
+                    (*_path_forms(target), "freshx-005"),
                 ).fetchone()
             )
 
@@ -519,15 +530,14 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
                         conn.execute("UPDATE doc_versions SET verified_at = 0")
                 result, reads, byte_count = self._refresh_with_read_count()
                 self.assertEqual(result["changed_docs"], 0)
-                self.assertEqual(reads, self.notes)
-                self.assertEqual(byte_count, sum(path.stat().st_size for path in self.notes))
+                self._assert_refresh_budget(reads, byte_count, self.notes)
                 _, reads, byte_count = self._refresh_with_read_count()
                 self._assert_refresh_budget(reads, byte_count, [])
 
     def test_mixed_versions_revalidate_only_unreliable_and_changed_files(self):
         coarse, missing, edited = self.notes[5], self.notes[9], self.notes[37]
-        self.ctimes[coarse] = 1_000_000_000
-        self.inodes[missing] = 0
+        self.ctimes[coarse.resolve()] = 1_000_000_000
+        self.inodes[missing.resolve()] = 0
         update_index(self.vault)
         result, reads, byte_count = self._refresh_with_read_count()
         self.assertEqual(result["changed_docs"], 0)
@@ -555,10 +565,12 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
 
     def _assert_indexed_body(self, target, raw):
         with closing(get_conn(self.vault)) as conn:
-            args = (str(target),)
-            digest = conn.execute("SELECT digest FROM docs WHERE path = ?", args).fetchone()[0]
-            content = conn.execute("SELECT content FROM fts WHERE path = ?", args).fetchone()[0]
-            lines = [row[0] for row in conn.execute("SELECT line FROM memories WHERE doc = ?", args)]
+            args = _path_forms(target)
+            digest = conn.execute("SELECT digest FROM docs WHERE path IN (?, ?)", args).fetchone()[0]
+            content = conn.execute("SELECT content FROM fts WHERE path IN (?, ?)", args).fetchone()[0]
+            lines = [
+                row[0] for row in conn.execute("SELECT line FROM memories WHERE doc IN (?, ?)", args)
+            ]
         self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
         self.assertEqual(content, raw.decode())
         self.assertEqual(lines, [raw.decode().splitlines()[-1].removeprefix("- ")])
@@ -627,13 +639,19 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
         self.notes[4].unlink()
         result, reads, _ = self._refresh_with_read_count(force=True)
         self.assertEqual(result["changed_docs"], 1)
-        self.assertEqual(reads, indexed_files(self.vault))
+        self.assertEqual(
+            [path.resolve() for path in reads],
+            [path.resolve() for path in indexed_files(self.vault)],
+        )
         verified = snapshot()
         with closing(get_conn(self.vault)) as conn, conn:
             conn.execute("DELETE FROM index_meta WHERE key = 'logic_version'")
         result, reads, _ = self._refresh_with_read_count()
         self.assertEqual(result["changed_docs"], self.NOTE_COUNT - 1)
-        self.assertEqual(reads, indexed_files(self.vault))
+        self.assertEqual(
+            [path.resolve() for path in reads],
+            [path.resolve() for path in indexed_files(self.vault)],
+        )
         self.assertEqual(snapshot(), verified)
 
 
@@ -669,17 +687,17 @@ class IndexScanRaceTest(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as conn:
             for path in (self.first, self.second, self.added):
                 raw = path.read_bytes() if path.exists() else None
-                args = (str(path),)
+                args = _path_forms(path)
                 self.assertEqual(
-                    conn.execute("SELECT digest FROM docs WHERE path = ?", args).fetchall(),
+                    conn.execute("SELECT digest FROM docs WHERE path IN (?, ?)", args).fetchall(),
                     [(hashlib.sha256(raw).hexdigest(),)] if raw else [], str(path),
                 )
                 self.assertEqual(
-                    conn.execute("SELECT content FROM fts WHERE path = ?", args).fetchall(),
+                    conn.execute("SELECT content FROM fts WHERE path IN (?, ?)", args).fetchall(),
                     [(raw.decode(),)] if raw else [], str(path),
                 )
                 self.assertEqual(
-                    conn.execute("SELECT line FROM memories WHERE doc = ?", args).fetchall(),
+                    conn.execute("SELECT line FROM memories WHERE doc IN (?, ?)", args).fetchall(),
                     [(raw.decode().removeprefix("- ").strip(),)] if raw else [], str(path),
                 )
             self.assertCountEqual(
@@ -691,7 +709,7 @@ class IndexScanRaceTest(unittest.TestCase):
         hook = mock.Mock(side_effect=change)
 
         def read(path):
-            if path == target and not hook.called:
+            if os.path.realpath(path) == os.path.realpath(target) and not hook.called:
                 hook()
             return read_bytes(path)
 
@@ -730,7 +748,7 @@ class IndexScanRaceTest(unittest.TestCase):
         def read(path):
             nonlocal replacements
             raw = read_bytes(path)
-            if path == self.first:
+            if os.path.realpath(path) == os.path.realpath(self.first):
                 replacements += 1
                 self.assertLessEqual(replacements, 3)
                 temp = path.with_suffix(".tmp")
@@ -785,7 +803,9 @@ class IndexScanRaceTest(unittest.TestCase):
                     worker.join(timeout=5)
             with closing(sqlite3.connect(self.database)) as conn:
                 self.assertIsNotNone(
-                    conn.execute("SELECT 1 FROM docs WHERE path = ?", (str(added),)).fetchone()
+                    conn.execute(
+                        "SELECT 1 FROM docs WHERE path IN (?, ?)", _path_forms(added)
+                    ).fetchone()
                 )
             self.committed = self._snapshot()
 
@@ -796,7 +816,7 @@ class IndexScanRaceTest(unittest.TestCase):
         real_stat = Path.stat
 
         def deny_target(path, *args, **kwargs):
-            if path == target:
+            if os.path.realpath(path) == os.path.realpath(target):
                 raise PermissionError("metadata denied")
             return real_stat(path, *args, **kwargs)
 

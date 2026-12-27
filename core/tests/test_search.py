@@ -89,7 +89,7 @@ class HybridSearchTest(unittest.TestCase):
         prefs.write_text(prefs.read_text(encoding="utf-8") + "\n- prefers indigo terminal prompts\n", encoding="utf-8")
         with patch.object(search.embed, "get_api_key", return_value="FICTIONAL_TEST_KEY"), \
                 patch("urllib.request.urlopen", side_effect=TimeoutError) as http:
-            result = search.hybrid_search(self.vault, "indigo password=FICTIONAL_SEC03_SENTINEL", limit=5)
+            result = search.hybrid_search(self.vault, "password=indigo-<test-only-placeholder>", limit=5)
         self.assertTrue(any("indigo" in row["line"] for row in result["results"]))
         http.assert_not_called()
 
