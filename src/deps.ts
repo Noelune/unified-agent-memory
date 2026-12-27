@@ -12,3 +12,5 @@ export {
   useEffect,
   useRef,
 } from 'react'
+
+export type { HTMLAttributes } from 'react'
