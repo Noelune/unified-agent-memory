@@ -77,6 +77,66 @@ class JobRegistrationTest(unittest.TestCase):
             "--vault", str(vault), ">>", str(vault / "promote.log"), "2>&1",
         ])
 
+    def test_posix_cron_rejects_interpreter_newline(self):
+        executable = self.home / "python\nbroken"
+        with patch("platform.system", return_value="Linux"), \
+                patch.object(Path, "home", return_value=self.home), \
+                patch.object(schedule.sys, "executable", str(executable)), \
+                patch("unified_memory.infra.schedule.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "newline"):
+                promoter.register_cron(self.vault)
+        run.assert_not_called()
+        self.assertFalse((self.home / ".crontab").exists())
+
+    def test_posix_cron_rejects_percent_in_vault_path(self):
+        vault = self.home / "memory%vault"
+        vault.mkdir()
+        with patch("platform.system", return_value="Linux"), \
+                patch.object(Path, "home", return_value=self.home), \
+                patch("unified_memory.infra.schedule.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "%"):
+                promoter.register_cron(vault)
+        run.assert_not_called()
+        self.assertFalse((self.home / ".crontab").exists())
+
+    def test_re_register_rewrites_old_unquoted_interpreter(self):
+        old_interpreter = self.home / "old env" / "bin" / "python"
+        new_interpreter = self.home / "new env" / "bin" / "python"
+        old_interpreter.parent.mkdir(parents=True)
+        new_interpreter.parent.mkdir(parents=True)
+        old_interpreter.touch()
+        new_interpreter.touch()
+        vault = self.home / "memory vault"
+        vault.mkdir()
+        old_line = (
+            f"0 3 * * * {old_interpreter} -m unified_memory.promoter --auto "
+            f"--vault {vault} >> {vault / 'promote.log'} 2>&1"
+        )
+        (self.home / ".crontab").write_text(
+            "17 * * * * echo keep\n"
+            "# unified-agent-memory daily promotion (old install)\n"
+            + old_line + "\n",
+            encoding="utf-8",
+        )
+        calls = []
+
+        def capture(args, **kwargs):
+            calls.append((args, kwargs))
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch("platform.system", return_value="Linux"), \
+                patch.object(Path, "home", return_value=self.home), \
+                patch.object(schedule.sys, "executable", str(new_interpreter)), \
+                patch("unified_memory.infra.schedule.subprocess.run", side_effect=capture):
+            promoter.register_cron(vault)
+
+        crontab = (self.home / ".crontab").read_text(encoding="utf-8")
+        self.assertIn("17 * * * * echo keep", crontab)
+        self.assertNotIn(str(old_interpreter), crontab)
+        self.assertIn(shlex.quote(str(new_interpreter.resolve())), crontab)
+        self.assertEqual(crontab.count("unified_memory.promoter"), 1)
+        self.assertEqual(len(calls), 1)
+
     def test_forget_job_runs_apply_weekly_on_monday(self):
         calls, crontab = self._install(forgetter.register_cron)
         self.assertIn("0 4 * * 1", crontab)

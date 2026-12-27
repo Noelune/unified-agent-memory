@@ -91,11 +91,12 @@ def mark_claim(vault: Path, claim: dict, status: str) -> None:
     atomic_write(Path(claim["record_path"]), json.dumps(record, ensure_ascii=False, indent=2) + "\n")
 
 
-def _remove_record(claim: dict) -> None:
+def _remove_record(claim: dict) -> bool:
     try:
         Path(claim["record_path"]).unlink(missing_ok=True)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def claim_source(vault: Path, name: str, expected_fp: str, entries: list[dict] | None = None) -> dict:
@@ -196,15 +197,15 @@ def restore_claim(vault: Path, claim: dict) -> bool:
     src = inbox_path(vault, claim["name"])
     new_version = src.exists()
     if path.exists():
-        try:
-            if new_version:
-                _move_abandoned(vault, path, claim["id"], claim["name"])
-            else:
-                os.replace(str(path), str(src))
-        except OSError:
-            pass
+        if new_version:
+            _move_abandoned(vault, path, claim["id"], claim["name"])
+        else:
+            os.replace(str(path), str(src))
+    elif not new_version:
+        raise OSError(f"claimed source missing: {claim['name']}")
     _cleanup_claim_dir(path)
-    _remove_record(claim)
+    if not _remove_record(claim):
+        raise OSError(f"recovery record could not be removed: {claim['name']}")
     claim["state"] = "restored"
     return new_version
 

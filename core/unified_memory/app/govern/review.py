@@ -39,7 +39,7 @@ from ...infra.vault import (
     situation_dir,
 )
 from .queue import append_conflict
-from .snapshot import encode_meta, fingerprint_bytes, parse_entries, parse_sources
+from .snapshot import encode_entry, encode_meta, fingerprint_bytes, parse_entries, parse_sources
 
 
 CATEGORY_RULES: list[tuple[str, re.Pattern, str]] = [
@@ -359,9 +359,9 @@ def review(
     if not inbox.is_dir():
         raise SystemExit(f"inbox missing at {inbox} — run \"memory init --vault <path>\"")
     # The cross-document pass reads the derived index; a stale index would
-    # miss candidates that a just-written note holds. Incremental and cheap.
+    # miss candidates that a just-written note holds.
     if not dry_run:
-        update_index(vault)
+        update_index(vault, force=True)
     # Conflicts a human already ruled on (why this matters: see _verdict).
     adjudicated = _adjudicated_facts(vault)
     existing_cache: dict[Path, list[str]] = {}
@@ -423,17 +423,19 @@ def write_pending_list(vault: Path, result: dict) -> None:
         "> 或 \"--auto\" 一步完成（需显式开启）。",
         "<!-- sources: " + json.dumps(sorted(result["source_files"]), ensure_ascii=False) + " -->",
     ]
+    entries = []
+    escaped = False
+    for i, pending in enumerate(result["pending"], 1):
+        entry = encode_entry(pending)
+        escaped = escaped or entry.startswith("v2 ")
+        entries.append(f"- [ ] {i}. {entry}")
     if "source_fingerprints" in result:
         lines.append(encode_meta(
             result.get("source_fingerprints", {}), result.get("conflicted_sources", set()),
+            escaped=escaped,
         ))
     lines.append("")
-    if not result["pending"]:
-        lines.append("_无待晋升事实。_")
-    for i, p in enumerate(result["pending"], 1):
-        extra = f"｜取代:{p['supersede']}" if p.get("supersede") else ""
-        origin = f"｜溯源:{p['溯源']}" if p.get("溯源") else ""
-        lines.append(f"- [ ] {i}. 分类:{p['doc']}｜目标:{p['target']}｜来源:{p['source']}{extra}{origin}｜内容:{p['fact']}")
+    lines.extend(entries or ["_无待晋升事实。_"])
     lines.append("")
     atomic_write(path, "\n".join(lines))
     return path

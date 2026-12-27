@@ -9,6 +9,8 @@ corpus-wide candidates and applies the same subject/value rules.
 from __future__ import annotations
 
 import io
+import json
+import sqlite3
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -75,6 +77,37 @@ class CrossDocConflictTests(unittest.TestCase):
             f"Promoted {fact} despite failed cross-document search",
         )
         self.assertTrue((canonical_dir(self.vault) / "Agent提交区" / source).exists())
+
+    def test_database_error_inside_lexical_search_blocks_auto_promotion(self) -> None:
+        from unittest.mock import patch
+        from unified_memory.app.govern.review import CrossDocCheckError
+        from unified_memory.infra.schedule import read_schedule_state
+
+        rules = canonical_path(self.vault, "rules")
+        rules.write_text(read_maybe(rules) + "\n" + OLD_LINE, encoding="utf-8")
+        source = "tester-20260101-01.md"
+        _submit(self.vault, source, "同步端口为 9443")
+        promoter.review(self.vault, verbose=False)
+        entries = read_conflicts(self.vault)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["新"], "同步端口为 9443")
+        self.assertEqual(entries[0]["跨文档"], "工程执行规则.md")
+
+        class FailingConnection:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.DatabaseError("index query failed")
+
+            def close(self):
+                return None
+
+        with patch("unified_memory.app.govern.review.update_index", return_value=None), \
+                patch("unified_memory.infra.store.search_index.get_conn", return_value=FailingConnection()):
+            with self.assertRaises(CrossDocCheckError):
+                promoter.auto_promote_outcome(self.vault)
+
+        self.assertTrue((canonical_dir(self.vault) / "Agent提交区" / source).exists())
+        self.assertNotIn("同步端口为 9443", read_maybe(canonical_path(self.vault, "env")))
+        self.assertNotIn("last_promote", read_schedule_state(self.vault))
 
     def test_same_sentence_in_another_note_is_not_a_conflict(self) -> None:
         rules = canonical_path(self.vault, "rules")
@@ -500,6 +533,129 @@ class GovernanceFailureRecoveryTests(unittest.TestCase):
         self.assertFalse(src.exists())
         self.assertTrue((canonical_dir(self.vault) / "Agent提交区" / "已处理" / entry["来源"]).is_file())
 
+    def test_retry_does_not_remove_a_rewritten_conflict_with_same_id(self):
+        from unittest.mock import patch
+        from unified_memory.app.govern import decide as decide_mod, decision_tx
+
+        self._seed_rules_and_queue()
+        queue_path = situation_dir(self.vault) / "事实冲突待裁决.md"
+        lines = queue_path.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith("- [ ] 冲突"):
+                fields = json.loads(line[len("- [ ] 冲突 "):])
+                fields["id"] = "stable-decision-id"
+                lines[index] = "- [ ] 冲突 " + json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+                break
+        queue_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        original = read_conflicts(self.vault)[0]
+        key = decision_tx.key_for(original)
+
+        with patch.object(decide_mod, "remove_conflict", side_effect=OSError("dequeue interrupted")):
+            with self.assertRaisesRegex(OSError, "dequeue interrupted"):
+                decide_mod.decide(self.vault, original, "保留旧")
+
+        rewritten_lines = queue_path.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(rewritten_lines):
+            if line.startswith("- [ ] 冲突"):
+                fields = json.loads(line[len("- [ ] 冲突 "):])
+                fields["旧"] = "同步端口为 7443"
+                rewritten_lines[index] = "- [ ] 冲突 " + json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+                break
+        queue_path.write_text("\n".join(rewritten_lines) + "\n", encoding="utf-8")
+
+        result = decide_mod.decide(self.vault, original, "保留旧")
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "conflict-changed")
+        self.assertEqual(decision_tx.key_for(read_conflicts(self.vault)[0]), key)
+        self.assertEqual(read_conflicts(self.vault)[0]["旧"], "同步端口为 7443")
+        self.assertTrue(decision_tx.record_path(self.vault, key).is_file())
+
+    def test_unreadable_decision_record_rejects_an_opposite_ruling(self):
+        from unified_memory.app.govern import decision_tx
+
+        key, _notes = self._interrupt_record_only("remove_conflict")
+        record = decision_tx.record_path(self.vault, key)
+        record.write_text("{", encoding="utf-8")
+
+        result = self._decide_by_key(key, "用新")
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "transaction-unreadable")
+        self.assertTrue(record.is_file())
+        self.assertFalse(read_maybe(self.rules).count("同步端口为 9443"))
+
+    def test_refused_decision_record_remains_resumable(self):
+        from unittest.mock import patch
+        from unified_memory.app.govern import decision_tx
+
+        key, _notes = self._interrupt_record_only("remove_conflict")
+        record = decision_tx.record_path(self.vault, key)
+        real_read_text = Path.read_text
+
+        def deny_record(path, *args, **kwargs):
+            if path == record:
+                raise PermissionError("decision record denied")
+            return real_read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", deny_record):
+            result = self._decide_by_key(key, "用新")
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "transaction-unreadable")
+        self.assertTrue(record.is_file())
+
+    def test_independent_same_facts_keep_separate_rulings_and_audits(self):
+        from unified_memory.app.govern import decide as decide_mod
+        from unified_memory.app.govern.queue import append_conflict
+        from unified_memory.infra.store import audit_rows
+
+        append_conflict(
+            self.vault, "同步端口为 9443", "同步端口为 8443", "first.md", "env",
+            extra={"id": "queue-one"},
+        )
+        append_conflict(
+            self.vault, "同步端口为 9443", "同步端口为 8443", "second.md", "env",
+            extra={"id": "queue-two"},
+        )
+        entries = read_conflicts(self.vault)
+        self.assertEqual({entry["id"] for entry in entries}, {"queue-one", "queue-two"})
+
+        self.assertTrue(decide_mod.decide(self.vault, entries[0], "保留旧", why="first reason")["ok"])
+        self.assertTrue(decide_mod.decide(self.vault, entries[1], "保留旧", why="second reason")["ok"])
+
+        log = read_maybe(situation_dir(self.vault) / "事实冲突已裁决.md")
+        self.assertEqual(log.count("｜裁决：保留旧｜"), 2)
+        self.assertIn("first reason", log)
+        self.assertIn("second reason", log)
+        audits = [row for row in audit_rows(self.vault) if row["action"] == "decide:保留旧"]
+        self.assertEqual(len(audits), 2)
+        self.assertTrue(any("first reason" in row["detail"] for row in audits))
+        self.assertTrue(any("second reason" in row["detail"] for row in audits))
+        self.assertEqual(read_conflicts(self.vault), [])
+
+    def test_retry_does_not_archive_same_name_new_source(self):
+        from unittest.mock import patch
+        from unified_memory.app.govern import decide as decide_mod
+        from unified_memory.app.govern import promote as promote_mod
+
+        entry = self._seed_rules_and_queue()
+        source = canonical_dir(self.vault) / "Agent提交区" / entry["来源"]
+        with patch.object(promote_mod.shutil, "move", side_effect=OSError("archive interrupted")):
+            with self.assertRaisesRegex(OSError, "archive interrupted"):
+                decide_mod.decide(self.vault, entry, "用新")
+
+        source.write_text("- 同步端口为 7443\n", encoding="utf-8")
+        reviewed = promoter.review(self.vault, verbose=False)
+        self.assertEqual(reviewed["conflicts"], 1)
+
+        retry = decide_mod.decide(self.vault, entry, "用新")
+
+        self.assertTrue(retry["ok"], retry)
+        self.assertTrue(source.is_file())
+        self.assertEqual(read_maybe(source), "- 同步端口为 7443\n")
+        self.assertTrue(any(item["新"] == "同步端口为 7443" for item in read_conflicts(self.vault)))
+
     def test_propagation_after_two_replacements_uses_final_successor(self):
         from unified_memory.app.govern import decide as decide_mod
 
@@ -713,6 +869,7 @@ class CrossDocDecideTests(unittest.TestCase):
             self.assertEqual(occ[0]["doc"], "工程执行规则.md")
         finally:
             conn.close()
+
         # The old line keeps its identity in history (moved, not erased).
         from unified_memory.domain.markdown import claim_id_of
 
@@ -722,6 +879,33 @@ class CrossDocDecideTests(unittest.TestCase):
         new_lines = [ln for ln in self._active(self.rules).splitlines() if "同步端口为 9443" in ln]
         self.assertEqual(len(new_lines), 1)
         self.assertTrue(claim_id_of(new_lines[0]))
+
+    def test_decide_recovers_pending_journal_before_conflict_lookup(self) -> None:
+        from unified_memory.app.govern import decide as decide_mod
+        from unified_memory.domain.model import Change, ChangeSet
+        from unified_memory.infra import journal, vault as vault_mod
+
+        entry = self._queue()
+        before = self.rules.read_text(encoding="utf-8")
+        after = "".join(
+            line for line in before.splitlines(keepends=True)
+            if "同步端口为 8443" not in line
+        )
+        changeset = ChangeSet(
+            actor="test", reason="uncommitted decision source",
+            changes=(Change(op="rewrite_doc", doc=self.rules,
+                            before_text=before, after_text=after),),
+        )
+        journal.write_intent(self.vault, changeset)
+        vault_mod.atomic_write(self.rules, after)
+
+        result = decide_mod.decide(self.vault, entry, "用新")
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(read_conflicts(self.vault), [])
+        self.assertIn("同步端口为 8443", self._history(self.rules))
+        records = journal._read(journal.journal_path(self.vault))
+        self.assertEqual([record["kind"] for record in records[-2:]], ["intent", "rollback"])
 
     def test_keep_both_cross_doc_writes_new_to_target_and_keeps_old(self) -> None:
         from unified_memory.app.govern import decide as decide_mod

@@ -135,6 +135,38 @@ class VaultQueueIsolationTest(unittest.TestCase):
         self.assertEqual(self._drain(self.vault), (1, 1))
         self.extract.assert_called_once()
 
+    def test_relative_transcript_path_is_pinned_before_consume_changes_cwd(self):
+        first = self.root / "cwd-a"
+        second = self.root / "cwd-b"
+        first.mkdir()
+        second.mkdir()
+        (first / "session.jsonl").write_text(
+            '{"type":"user","message":{"content":"来自 A 工作目录"}}\n',
+            encoding="utf-8",
+        )
+        (second / "session.jsonl").write_text(
+            '{"type":"user","message":{"content":"来自 B 工作目录"}}\n',
+            encoding="utf-8",
+        )
+        self.config_path.write_text(f"vault: {self.vault}\n", encoding="utf-8")
+        previous = os.getcwd()
+        try:
+            os.chdir(first)
+            memory_hook.handle(
+                "session-end",
+                {"session_id": "relative", "transcript_path": "session.jsonl"},
+                "",
+            )
+            queued = json.loads(hookstate.queue_path(self.vault).read_text(encoding="utf-8"))
+            self.assertEqual(Path(queued["path"]), (first / "session.jsonl").resolve())
+            os.chdir(second)
+            report = digest_mod.digest(self.vault, source="queue")
+        finally:
+            os.chdir(previous)
+        self.assertEqual((report["pending"], report["written"]), (1, 1))
+        self.assertIn("来自 A 工作目录", self.extract.call_args.args[0])
+        self.assertNotIn("来自 B 工作目录", self.extract.call_args.args[0])
+
     def test_same_transcript_is_consumed_once_per_vault(self):
         other = make_scratch_vault()
         self.addCleanup(destroy_scratch, other)
@@ -196,7 +228,8 @@ class DigestQueueTest(unittest.TestCase):
         hookstate.queue_path(self.vault).parent.mkdir(parents=True, exist_ok=True)
         hookstate.queue_path(self.vault).write_text(
             json.dumps({"ts": "2026-10-31T12:00:00", "source": "clear",
-                        "path": str(transcript), "session_id": "s1"}) + "\n",
+                        "path": str(transcript), "vault_id": hookstate.vault_id(self.vault),
+                        "session_id": "s1"}) + "\n",
             encoding="utf-8",
         )
 
@@ -257,7 +290,8 @@ class DigestQueueTest(unittest.TestCase):
         hookstate.queue_path(self.vault).parent.mkdir(parents=True, exist_ok=True)
         hookstate.queue_path(self.vault).write_text(
             "{broken json\n"
-            + json.dumps({"ts": "2026-10-31T12:00:00", "path": str(transcript), "source": "clear"}) + "\n"
+            + json.dumps({"ts": "2026-10-31T12:00:00", "path": str(transcript),
+                          "vault_id": hookstate.vault_id(self.vault), "source": "clear"}) + "\n"
             + json.dumps({"ts": "2026-10-31T12:01:00", "path": "/no/such/transcript.jsonl"}) + "\n",
             encoding="utf-8",
         )
@@ -270,6 +304,33 @@ class DigestQueueTest(unittest.TestCase):
         # filtered at collection (both never reach the extraction loop).
         self.assertEqual(report["pending"], 1)
         self.assertEqual(report["written"], 1)
+
+    def test_wrong_vault_entry_is_retained_and_not_consumed(self):
+        other = make_scratch_vault()
+        self.addCleanup(destroy_scratch, other)
+        transcript = self._transcript()
+        queue = hookstate.queue_path(self.vault)
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text(
+            json.dumps({
+                "ts": "2026-10-31T12:00:00",
+                "path": str(transcript),
+                "vault_id": hookstate.vault_id(other),
+                "session_id": "wrong-vault",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        before = queue.read_bytes()
+        with patch("unified_memory.infra.providers.embed.configured", return_value=True), patch(
+            "unified_memory.app.ingest.digest.chat_extract_facts",
+            return_value=["不应被处理"],
+        ) as extract:
+            report = digest_mod.digest(self.vault, source="queue")
+        self.assertEqual((report["pending"], report["written"]), (0, 0))
+        extract.assert_not_called()
+        self.assertEqual(queue.read_bytes(), before)
+        self.assertFalse(hookstate.done_path(self.vault).exists())
+        self.assertEqual(tasks.hook_queue_pending(self.vault), 0)
 
     def test_extraction_failure_leaves_entry_unmarked(self):
         transcript = self._transcript()

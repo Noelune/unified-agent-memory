@@ -103,7 +103,8 @@ class CatchupDrainsQueueTest(unittest.TestCase):
         hookstate.queue_path(self.vault).parent.mkdir(parents=True, exist_ok=True)
         hookstate.queue_path(self.vault).write_text(
             json.dumps({"ts": "2026-10-31T12:00:00", "source": "clear",
-                        "path": str(transcript), "session_id": "s1"}) + "\n",
+                        "path": str(transcript), "vault_id": hookstate.vault_id(self.vault),
+                        "session_id": "s1"}) + "\n",
             encoding="utf-8",
         )
         from unified_memory import catchup

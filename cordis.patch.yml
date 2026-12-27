@@ -5,7 +5,7 @@
 # mechanism for making a plugin permanent (as opposed to ephemeral plugins
 # injected per-session).
 #
-# Config fields (vaultPath, pythonPath, corePath, remoteEnabled) are
+# Config fields (vaultPath, pythonPath, corePath) are
 # intentionally omitted here — they are user/deployment-specific and should
 # be set via environment variables or the plugin settings UI.
 - insert:

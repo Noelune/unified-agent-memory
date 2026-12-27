@@ -48,7 +48,8 @@ class MaintenanceJobsTest(unittest.TestCase):
             queue = hookstate.queue_path(self.root.vault)
         queue.parent.mkdir(parents=True, exist_ok=True)
         queue.write_text(
-            json.dumps({"path": str(self.root.path / "tmp" / "t.jsonl"), "agent": "claude"}) + "\n",
+            json.dumps({"path": str(self.root.path / "tmp" / "t.jsonl"),
+                        "vault_id": hookstate.vault_id(self.root.vault), "agent": "claude"}) + "\n",
             encoding="utf-8", newline="\n")
 
     def test_backfill_check_is_read_only_and_apply_is_idempotent(self):

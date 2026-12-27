@@ -37,7 +37,7 @@ class AtomicCreateTest(unittest.TestCase):
         self.body = "- first fact\n- second fact\n"
 
     def _check_publication_without_links(self, *, observe=None, fail_write=False):
-        real_fdopen = os.fdopen
+        real_open = Path.open
         failure_injected = False
 
         def unsupported_link(source, destination):
@@ -45,8 +45,11 @@ class AtomicCreateTest(unittest.TestCase):
                 observe()
             raise OSError(errno.ENOTSUP, "hard links unsupported")
 
-        def split_fdopen(*args, **kwargs):
-            stream = real_fdopen(*args, **kwargs)
+        def split_open(path, *args, **kwargs):
+            mode = args[0] if args else kwargs.get("mode", "r")
+            stream = real_open(path, *args, **kwargs)
+            if not any(flag in mode for flag in ("w", "x", "a", "+")):
+                return stream
             write = stream.write
 
             def write_in_parts(text):
@@ -64,7 +67,7 @@ class AtomicCreateTest(unittest.TestCase):
             return stream
 
         with patch("unified_memory.infra.vault.os.link", unsupported_link), patch(
-            "unified_memory.infra.vault.os.fdopen", split_fdopen
+            "unified_memory.infra.vault.Path.open", split_open
         ):
             try:
                 created = atomic_create(self.target, self.body)
@@ -79,6 +82,7 @@ class AtomicCreateTest(unittest.TestCase):
                 self.assertIs(created, True)
                 self.assertEqual(self.target.read_bytes(), self.body.encode())
                 self.assertEqual(list(self.inbox.iterdir()), [self.target])
+        return failure_injected
 
     def test_no_links_reader_never_sees_partial_submission(self):
         snapshots = []
@@ -97,7 +101,7 @@ class AtomicCreateTest(unittest.TestCase):
             self.assertIn(snapshot, (None, self.body.encode()))
 
     def test_no_links_write_failure_leaves_no_submission_or_temp(self):
-        self._check_publication_without_links(fail_write=True)
+        self.assertTrue(self._check_publication_without_links(fail_write=True))
 
         denied_target = self.inbox / "denied" / self.target.name
         with patch("unified_memory.infra.vault.os", wraps=os) as publisher:
@@ -276,6 +280,21 @@ class SubmitIdempotentTest(unittest.TestCase):
         self.assertEqual(actions.count("submit-duplicate"), 1)
         ok, broken = audit_verify(self.vault)
         self.assertTrue(ok, broken)
+
+    def test_duplicate_after_five_hundred_existing_submissions_is_found(self):
+        inbox = canonical_dir(self.vault) / "Agent提交区"
+        inbox.mkdir(parents=True, exist_ok=True)
+        for index in range(500):
+            (inbox / f"legacy-{index:04d}.md").write_text(
+                f"- 历史事实 {index}\n", encoding="utf-8"
+            )
+        target = "- 目录迁移到 D:/archive\n"
+        (inbox / "legacy-9999.md").write_text(target, encoding="utf-8")
+
+        output = _submit("dsh", target.removesuffix("\n").removeprefix("- "))
+
+        self.assertIn("duplicate submission: legacy-9999.md", output)
+        self.assertEqual(len(self._submissions()), 501)
 
     def test_a_different_agent_gets_the_same_answer(self):
         _submit("dsh", "部署脚本是 scripts/deploy.py")

@@ -220,6 +220,36 @@ class PromoteOutcomeTest(unittest.TestCase):
         self.assertTrue((self.source.parent / "已处理" / self.source.name).is_file())
         self.assertEqual(read_maybe(self.env).count("old-path"), 1)
 
+    def test_restore_failure_keeps_claim_and_blocks_same_day_stamp(self):
+        expected = promote_mod.source_tx.source_fingerprint(self.vault, self.source.name)
+        claim = promote_mod.source_tx.claim_source(self.vault, self.source.name, expected)
+        record = Path(claim["record_path"])
+        claim_path = Path(claim["claim_path"])
+        self.assertTrue(record.is_file())
+        self.assertTrue(claim_path.is_file())
+        self.assertFalse(self.source.exists())
+
+        original_replace = promote_mod.source_tx.os.replace
+
+        def deny_claim_restore(source, destination):
+            if Path(source) == claim_path:
+                raise PermissionError("restore denied")
+            return original_replace(source, destination)
+
+        with patch.object(promote_mod.source_tx.os, "replace", side_effect=deny_claim_restore):
+            failed = self._run_json(retry=True)
+
+        self.assertFalse(failed["stamped"])
+        self.assertTrue(any(item["action"] == "failed" for item in failed["recovered"]))
+        self.assertTrue(record.is_file())
+        self.assertTrue(claim_path.is_file())
+        self.assertFalse(self.source.exists())
+
+        rerun = self._run_json(retry=False)
+        self.assertEqual(rerun["promoted"], 1)
+        self.assertFalse(record.exists())
+        self.assertTrue((self.source.parent / "已处理" / self.source.name).is_file())
+
     def test_one_changed_source_is_partial_but_stamped(self):
         good = self.source.with_name("tester-20261028-02.md")
         good.write_text("- 备份目录是 C:/example/backups\n", encoding="utf-8")
@@ -254,7 +284,13 @@ class QueueSwitchTest(unittest.TestCase):
             '{"type":"user","message":{"content":[{"type":"text","text":"决定把缓存目录迁到 D 盘"}]}}\n',
             encoding="utf-8",
         )
-        entry = {"ts": "2026-10-31T12:00:00", "source": "clear", "path": str(transcript), "session_id": "s1"}
+        entry = {
+            "ts": "2026-10-31T12:00:00",
+            "source": "clear",
+            "path": str(transcript),
+            "vault_id": hookstate.vault_id(self.vault),
+            "session_id": "s1",
+        }
         queue = hookstate.queue_path(self.vault)
         queue.parent.mkdir(parents=True, exist_ok=True)
         queue.write_text(json.dumps(entry) + "\n", encoding="utf-8")
@@ -304,6 +340,10 @@ class QueueSwitchTest(unittest.TestCase):
     def test_disabled_environment_config(self):
         os.environ["UNIFIED_MEMORY_CONFIG"] = str(self.disabled)
         self._assert_disabled()
+
+    def test_disabled_snapshot_survives_second_config_read_failure(self):
+        with patch.object(catchup.digest_mod, "parse_config", side_effect=OSError("config disappeared")):
+            self._assert_disabled("--config", str(self.disabled))
 
     def test_disabled_queue_does_not_block_due_jobs(self):
         report = self._invoke("--config", str(self.disabled))

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,7 +34,7 @@ from ...infra.store.ledger import (
 from ...infra.vault import atomic_write, canonical_dir, read_maybe, situation_dir
 from ..maintain.conflict_scan import PROPAGATION_SOURCE, scan_propagation
 from ..maintain.drift_verify import DRIFT_SOURCE
-from . import decision_tx
+from . import decision_tx, source_tx
 from .oldfact import active_fact_claim, locate_active_fact, normalize_fact, resolve_note_clue
 from .promote import _refresh_index, _resolve_target, archive_sources
 from .queue import append_conflict, find_conflict, read_conflicts, record_adjudication, remove_conflict
@@ -63,7 +64,14 @@ DECISION_LABELS = {
 }
 
 
-def archive_settled_source(vault: Path, entry: dict, *, locked: bool = False) -> None:
+def archive_settled_source(
+    vault: Path,
+    entry: dict,
+    *,
+    expected_present: bool | None = None,
+    expected_sha: str | None = None,
+    locked: bool = False,
+) -> str:
     """Move a submission out of the inbox once every fact in it has been ruled on.
 
     `decide` used to leave the source file in ``Agent提交区`` forever. The
@@ -82,25 +90,34 @@ def archive_settled_source(vault: Path, entry: dict, *, locked: bool = False) ->
     """
     source = str(entry.get("来源", "") or "").strip()
     if not source:
-        return
+        return "missing"
     # `来源` is a bare file name (review() records `src.name`); anything that
     # carries a path is not one of ours and is left alone.
     if Path(source).name != source:
-        return
+        return "missing"
     src = canonical_dir(vault) / "Agent提交区" / source
+    try:
+        raw = src.read_bytes()
+    except FileNotFoundError:
+        return "missing"
+    if expected_present is False:
+        return "source-changed"
+    if expected_sha and _sha256_bytes(raw) != expected_sha:
+        return "source-changed"
     if not src.is_file():
-        return
+        return "missing"
     facts = {
         bare_fact_line(f"- {redact(fact)}")
-        for fact in fact_lines(read_maybe(src))
+        for fact in fact_lines(raw.decode("utf-8", errors="replace"))
     }
     facts.discard("")
     if not facts:
         # Nothing parseable to have decided — not ours to clear.
-        return
+        return "incomplete"
     if not facts <= _adjudicated_facts(vault):
-        return
+        return "incomplete"
     archive_sources(vault, {source}, locked=locked)
+    return "archived"
 
 
 def _record_decision_audit(vault: Path, entry: dict, choice: str, why: str) -> None:
@@ -180,70 +197,19 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _stage_index(tx: dict) -> int:
-    stage = tx.get("stage", "prepared")
-    return decision_tx.STAGES.index(stage) if stage in decision_tx.STAGES else 0
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
 
 
-def _execute_tx(vault: Path, entry: dict, choice: str, why: str, tx: dict) -> dict:
-    """Run/resume the durable ruling stages in order; every stage is repeatable."""
-    key, note = tx["key"], Path(vault) / tx["note_rel"]
-    idx, stages = _stage_index(tx), decision_tx.STAGES
-    if idx < stages.index("written"):
-        current = read_maybe(note)
-        digest = _sha256(current)
-        if digest == tx["after_sha"]:
-            pass
-        elif digest == tx["before_sha"]:
-            atomic_write(note, tx["after_text"])
-        else:
-            decision_tx.remove_decision(vault, key)
-            return _refused(choice, "note-changed")
-        tx["stage"] = "written"
-        decision_tx.save_decision(vault, tx)
-        idx = stages.index("written")
-    if idx < stages.index("logged"):
-        if not decision_tx.adjudication_logged(vault, entry, choice):
-            record_adjudication(vault, entry, choice, why=why, locked=True)
-        tx["stage"] = "logged"
-        decision_tx.save_decision(vault, tx)
-        idx = stages.index("logged")
-    if idx < stages.index("ledger"):
-        _ledger_after_replace(vault, note, str(tx.get("old_claim_id", "")), str(tx.get("fresh_claim_id", "")))
-        tx["stage"] = "ledger"
-        decision_tx.save_decision(vault, tx)
-        idx = stages.index("ledger")
-    if idx < stages.index("audited"):
-        _record_decision_audit(vault, entry, choice, why)
-        tx["stage"] = "audited"
-        decision_tx.save_decision(vault, tx)
-        idx = stages.index("audited")
-    if idx < stages.index("carriers"):
-        _enqueue_carriers(
-            vault,
-            str(tx.get("carrier_old", "")),
-            str(tx.get("replacement", "")),
-            str(tx.get("old_claim_id", "")),
-            str(tx.get("fresh_claim_id", "")),
-            note,
-            choice,
-        )
-        tx["stage"] = "carriers"
-        decision_tx.save_decision(vault, tx)
-        idx = stages.index("carriers")
-    if idx < stages.index("dequeued"):
-        if any(decision_tx.key_for(pending) == key for pending in read_conflicts(vault)):
-            remove_conflict(vault, entry, locked=True)
-        tx["stage"] = "dequeued"
-        decision_tx.save_decision(vault, tx)
-        idx = stages.index("dequeued")
-    if idx < stages.index("archived"):
-        archive_settled_source(vault, entry, locked=True)
-        tx["stage"] = "archived"
-        decision_tx.save_decision(vault, tx)
-    decision_tx.remove_decision(vault, key)
-    return {"ok": True, "reason": None, "choice": choice, "applied": True,
-            "target": _rel(vault, note)}
+def _source_snapshot(vault: Path, entry: dict) -> tuple[bool, str | None]:
+    source = str(entry.get("来源", "") or "").strip()
+    if not source or Path(source).name != source:
+        return False, None
+    path = canonical_dir(vault) / "Agent提交区" / source
+    try:
+        return True, hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return False, None
 
 
 def _apply_propagation(vault: Path, entry: dict, target: Path, why: str) -> dict:
@@ -269,6 +235,7 @@ def _apply_propagation(vault: Path, entry: dict, target: Path, why: str) -> dict
         before, lambda ln: _comparable(ln) == normalize_fact(carrier))
     existing, fresh_claim_id = _append_new_fact(
         vault, existing, entry, replacement, check_all=True, fresh_id=final_id)
+    source_present, source_sha = _source_snapshot(vault, entry)
     tx = {
         "version": 1, "key": decision_tx.key_for(entry), "choice": "用新", "why": why,
         "kind": "propagation", "note_rel": _rel(vault, note),
@@ -276,6 +243,9 @@ def _apply_propagation(vault: Path, entry: dict, target: Path, why: str) -> dict
         "after_text": existing, "old_claim_id": carrier_claim,
         "fresh_claim_id": fresh_claim_id or final_id,
         "carrier_old": normalize_fact(carrier), "replacement": replacement,
+        "transaction_id": decision_tx.key_for(entry),
+        "entry_snapshot": decision_tx.entry_snapshot(entry),
+        "source_present": source_present, "source_sha": source_sha,
         "stage": "prepared", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     decision_tx.save_decision(vault, tx)
@@ -299,12 +269,16 @@ def _apply_normal(vault: Path, entry: dict, choice: str, why: str, target: Path)
         existing = move_to_superseded(existing, lambda ln: _comparable(ln) == old)
     existing, fresh_claim_id = _append_new_fact(
         vault, existing, entry, new, check_all=retire_old, fresh_id="")
+    source_present, source_sha = _source_snapshot(vault, entry)
     tx = {
         "version": 1, "key": decision_tx.key_for(entry), "choice": choice, "why": why,
         "kind": "replace", "note_rel": _rel(vault, note),
         "before_sha": _sha256(before), "after_sha": _sha256(existing),
         "after_text": existing, "old_claim_id": old_claim_id,
         "fresh_claim_id": fresh_claim_id, "carrier_old": old, "replacement": new,
+        "transaction_id": decision_tx.key_for(entry),
+        "entry_snapshot": decision_tx.entry_snapshot(entry),
+        "source_present": source_present, "source_sha": source_sha,
         "stage": "prepared", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     decision_tx.save_decision(vault, tx)
@@ -357,11 +331,29 @@ def _enqueue_carriers(
         )
 
 
+_execute_tx = partial(
+    decision_tx.execute_tx,
+    hooks=(
+        lambda *args, **kwargs: archive_settled_source(*args, **kwargs),
+        lambda *args, **kwargs: _ledger_after_replace(*args, **kwargs),
+        lambda *args, **kwargs: _enqueue_carriers(*args, **kwargs),
+        lambda *args, **kwargs: _record_decision_audit(*args, **kwargs),
+        lambda *args, **kwargs: _refused(*args, **kwargs),
+        lambda *args, **kwargs: _rel(*args, **kwargs),
+        lambda *args, **kwargs: remove_conflict(*args, **kwargs),
+    ),
+)
+
+
 def _record_only(vault: Path, entry: dict, choice: str, why: str) -> dict:
     """Prepare a ``保留旧`` / ``跳过`` ruling while the vault lock is held."""
+    source_present, source_sha = _source_snapshot(vault, entry)
     tx = {
         "version": 1, "kind": "record-only", "key": decision_tx.key_for(entry),
         "choice": choice, "why": why, "stage": "prepared", "audit_id": uuid4().hex,
+        "transaction_id": decision_tx.key_for(entry),
+        "entry_snapshot": decision_tx.entry_snapshot(entry),
+        "source_present": source_present, "source_sha": source_sha,
         "entry": {field: entry.get(field, "") for field in ("新", "旧", "来源")},
     }
     decision_tx.save_decision(vault, tx)
@@ -373,16 +365,35 @@ def _execute_record_only(vault: Path, tx: dict) -> dict:
     key, entry, choice, why = tx["key"], tx["entry"], tx["choice"], tx["why"]
     stages = decision_tx.RECORD_ONLY_STAGES
     start = tx["stage"]
+    snapshot = str(tx.get("entry_snapshot", "") or "")
+    if snapshot:
+        queued = find_conflict(vault, key)
+        if queued is not None and decision_tx.entry_snapshot(queued) != snapshot:
+            return _refused(choice, "conflict-changed")
     for stage in stages[stages.index(start) + 1:]:
         if stage == "logged":
-            if not decision_tx.adjudication_logged(vault, entry, choice):
-                record_adjudication(vault, entry, choice, why=why, locked=True)
+            transaction_id = str(tx.get("transaction_id", "") or "")
+            if not decision_tx.adjudication_logged(
+                vault, entry, choice, transaction_id=transaction_id,
+            ):
+                record_adjudication(
+                    vault, entry, choice, why=why,
+                    transaction_id=transaction_id, locked=True,
+                )
         elif stage == "dequeued":
             queued = find_conflict(vault, key)
             if queued is not None:
+                if snapshot and decision_tx.entry_snapshot(queued) != snapshot:
+                    return _refused(choice, "conflict-changed")
                 remove_conflict(vault, queued, locked=True)
         elif stage == "archived":
-            archive_settled_source(vault, entry, locked=True)
+            tx["archive_result"] = archive_settled_source(
+                vault,
+                entry,
+                expected_present=tx.get("source_present"),
+                expected_sha=tx.get("source_sha"),
+                locked=True,
+            )
         elif stage == "audited":
             marker = f" [decision:{tx['audit_id']}]"
             detail = why[:200 - len(marker)] + marker
@@ -398,31 +409,7 @@ def _execute_record_only(vault: Path, tx: dict) -> dict:
 
 
 def decide(vault: Path, entry: dict | str, choice: str, why: str = "") -> dict:
-    """Resolve ONE pending conflict by entry or stable queue key.
-
-    The single-decision API behind both the interactive CLI and the panel's
-    buttons, extracted from `adjudicate`'s loop body so the two surfaces cannot
-    drift: a decision means the same thing however it was reached. The canonical
-    write and the dequeue happen under ONE lock, so another process never
-    observes the conflict as half-resolved (recorded but still queued, or
-    dequeued but not applied).
-
-    `why` is the reason, in the decider's own words. It lands in the
-    adjudication log beside the verdict, because a log of bare verdicts cannot
-    be reviewed: six months later `并存` with no reason is indistinguishable
-    from `并存` by accident, and the next reader has to redo the analysis to
-    find out whether it was ever right.
-
-    `用新` retires the losing line into the note's 已取代 section rather than
-    deleting it — see `move_to_superseded`. And a submission whose every fact
-    has now been ruled on is archived out of the inbox by
-    `archive_settled_source`.
-
-    Refuses an unknown choice rather than defaulting to 跳过. The CLI's
-    `input()` treats a typo as "skip", which is recoverable when a person is
-    watching the prompt; a panel button that silently did nothing would just
-    look broken.
-    """
+    """Resolve one pending conflict by entry or stable queue key."""
     try:
         # The CONFLICT state machine owns this validation: "open" accepts
         # exactly the four rulings, anything else is an illegal transition.
@@ -433,7 +420,16 @@ def decide(vault: Path, entry: dict | str, choice: str, why: str = "") -> dict:
 
     with file_lock(vault):
         key = entry.strip() if isinstance(entry, str) else decision_tx.key_for(entry)
-        pending = decision_tx.load_decision(vault, key)
+        try:
+            recovered = source_tx.recover_pending(vault)
+        except Exception:  # noqa: BLE001 — unresolved recovery must keep the queue intact
+            return _refused(choice, "recovery-failed")
+        if any(record.get("action") == "failed" for record in recovered):
+            return _refused(choice, "recovery-failed")
+        try:
+            pending = decision_tx.load_decision(vault, key)
+        except decision_tx.DecisionUnreadableError:
+            return _refused(choice, "transaction-unreadable")
         if pending is not None:
             if pending.get("key") != key:
                 return _refused(choice, "not-found")

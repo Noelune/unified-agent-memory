@@ -62,6 +62,12 @@ class ConfigPrecedenceTest(unittest.TestCase):
         infra_config.CONFIG_PATH = self.root.path / "absent.yaml"
         self.assertEqual(infra_config.resolve_vault(), infra_config.DEFAULT_VAULT)
 
+    def test_default_config_bad_encoding_keeps_old_fallback(self):
+        bad = self.root.path / "bad-default.yaml"
+        bad.write_bytes(b"vault: \xff\n")
+        infra_config.CONFIG_PATH = bad
+        self.assertEqual(infra_config.resolve_vault(), infra_config.DEFAULT_VAULT)
+
     def test_env_config_is_honoured(self):
         infra_config.CONFIG_PATH = self.a
         s.os.environ[infra_config.CONFIG_ENV] = str(self.b)

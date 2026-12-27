@@ -1,15 +1,21 @@
 # -*- coding: utf-8 -*-
 """Tests for the memory database layer (unified_memory.index)."""
 import hashlib
+import mmap
 import multiprocessing
 import os
 import sqlite3
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from unified_memory import memory
+from unified_memory.app import system
+from unified_memory.app.govern import promote
+from unified_memory.app.govern.review import review
+from unified_memory.infra.store import search_index
 from unified_memory.infra.store import (
     active_memories, fts_search, get_conn, index_db_for, lexical_search,
     pending_vector_rows, record_access, update_index,
@@ -247,6 +253,36 @@ class IndexNoteBoundaryTest(unittest.TestCase):
                 self._link(probe / root.name, outside_dir, directory=True)
                 self.assertEqual(indexed_files(probe), [])
 
+    def test_knowledge_root_alias_to_workspace_is_excluded(self):
+        knowledge = self.vault / "20-Knowledge"
+        saved = self.vault / "20-Knowledge-original"
+        if knowledge.is_dir():
+            knowledge.rename(saved)
+        elif knowledge.is_symlink():
+            knowledge.unlink()
+        workspace = self.vault / "40-Reference"
+        workspace.mkdir()
+        note = workspace / "workspace-note.md"
+        note.write_text("- workspace alias must stay excluded\n", encoding="utf-8")
+        self._link(knowledge, workspace, directory=True)
+        self.assertNotIn(note, indexed_files(self.vault))
+        update_index(self.vault)
+        self.assertNotIn("workspace alias must stay excluded", {
+            row["line"] for row in active_memories(self.vault)
+        })
+
+    def test_trailing_target_separator_is_not_indexed(self):
+        target = self.ctx / "valid-target.md"
+        target.write_text("- valid target\n", encoding="utf-8")
+        note = self.ctx / "trailing-target.md"
+        try:
+            os.symlink(str(target) + "/", note)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"Cannot create trailing-target link: {exc}")
+        self.assertNotIn(note, indexed_files(self.vault))
+        update_index(self.vault)
+        self.assertEqual(self._tables_with_note(note), set())
+
     def test_build_excludes_external_note_from_index_tables(self):
         self._link(self.alias, self.outside)
         update_index(self.vault)
@@ -363,6 +399,24 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
             path.write_bytes(f"# note {number}\n\n- stable-{number:03d}\n".encode())
             self.notes.append(path)
 
+        self.platform = SimpleNamespace(name="posix")
+        self.inodes = {path: number for number, path in enumerate(self.notes, 1)}
+        self.ctimes = {}
+        file_versions = search_index._IndexScan._file_versions
+
+        def stable_versions(scan):
+            return {
+                path: (1, self.inodes[path], size, 1_000_000_000, self.ctimes.get(path, 1_000_000_001))
+                for path, (_, _, size, _, _) in file_versions(scan).items()
+            }
+
+        for patcher in (
+            mock.patch.object(search_index, "os", self.platform),
+            mock.patch.object(search_index._IndexScan, "_file_versions", stable_versions),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def tearDown(self):
         destroy_scratch(self.vault)
 
@@ -385,8 +439,6 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
         return result, reads, byte_count
 
     def _assert_refresh_budget(self, reads, byte_count, expected):
-        if os.name != "posix":
-            expected = indexed_files(self.vault)
         self.assertEqual(reads, expected)
         self.assertEqual(byte_count, sum(path.stat().st_size for path in expected))
 
@@ -442,6 +494,7 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
         original = target.stat()
         os.utime(swap, ns=(original.st_atime_ns, original.st_mtime_ns))
         os.replace(swap, target)
+        self.inodes[target] = self.NOTE_COUNT + 1
 
         result, reads, byte_count = self._refresh_with_read_count()
 
@@ -471,24 +524,94 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
                 _, reads, byte_count = self._refresh_with_read_count()
                 self._assert_refresh_budget(reads, byte_count, [])
 
-    def test_unreliable_file_identity_never_skips_content_validation(self):
+    def test_mixed_versions_revalidate_only_unreliable_and_changed_files(self):
+        coarse, missing, edited = self.notes[5], self.notes[9], self.notes[37]
+        self.ctimes[coarse] = 1_000_000_000
+        self.inodes[missing] = 0
+        update_index(self.vault)
+        result, reads, byte_count = self._refresh_with_read_count()
+        self.assertEqual(result["changed_docs"], 0)
+        self._assert_refresh_budget(reads, byte_count, [coarse, missing])
+
+        coarse.write_bytes(b"# note 5\n\n- freshx-005\n")
+        missing.write_bytes(b"# note 9\n\n- freshx-009\n")
+        edited.write_bytes(b"- edited\n")
+        result, reads, byte_count = self._refresh_with_read_count()
+        self.assertEqual(result["changed_docs"], 3)
+        self._assert_refresh_budget(reads, byte_count, [coarse, missing, edited])
+        self._assert_indexed_body(missing, missing.read_bytes())
+
+        edited.unlink()
+        result, reads, byte_count = self._refresh_with_read_count()
+        self.assertEqual(result["changed_docs"], 0)
+        self._assert_refresh_budget(reads, byte_count, [coarse, missing])
+
+    def test_non_posix_rechecks_even_subsecond_versions(self):
+        self.platform.name = "nt"
+        update_index(self.vault)
+        result, reads, byte_count = self._refresh_with_read_count()
+        self.assertEqual(result["changed_docs"], 0)
+        self._assert_refresh_budget(reads, byte_count, self.notes)
+
+    def _assert_indexed_body(self, target, raw):
+        with closing(get_conn(self.vault)) as conn:
+            args = (str(target),)
+            digest = conn.execute("SELECT digest FROM docs WHERE path = ?", args).fetchone()[0]
+            content = conn.execute("SELECT content FROM fts WHERE path = ?", args).fetchone()[0]
+            lines = [row[0] for row in conn.execute("SELECT line FROM memories WHERE doc = ?", args)]
+        self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
+        self.assertEqual(content, raw.decode())
+        self.assertEqual(lines, [raw.decode().splitlines()[-1].removeprefix("- ")])
+
+    def test_same_version_mmap_edit_expires_without_sliding_the_window(self):
         target = self.notes[5]
-        stat = Path.stat
-        info = target.stat()
-        unreliable = mock.Mock(
-            st_ino=0, st_mode=info.st_mode, st_dev=info.st_dev, st_size=info.st_size,
-            st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns,
-        )
-
-        def stat_without_inode(path, *args, **kwargs):
-            return unreliable if path == target else stat(path, *args, **kwargs)
-
-        with mock.patch.object(Path, "stat", stat_without_inode):
-            update_index(self.vault)
-            target.write_bytes(b"# note 5\n\n- freshx-005\n")
-            result, reads, _ = self._refresh_with_read_count()
+        original = target.read_bytes()
+        replacement = original.replace(b"stable", b"freshx")
+        checked = 1_700_000_000
+        with target.open("r+b") as handle, mmap.mmap(handle.fileno(), 0) as mapped:
+            mapped[:] = original
+            mapped.flush()
+            with mock.patch.object(search_index.time, "time", return_value=checked):
+                update_index(self.vault)
+            mapped[:] = replacement
+            mapped.flush()
+        self.assertEqual(target.read_bytes(), replacement)
+        with mock.patch.object(search_index.time, "time", return_value=checked + 86_399):
+            result, reads, byte_count = self._refresh_with_read_count()
+        self.assertEqual(result["changed_docs"], 0)
+        self._assert_refresh_budget(reads, byte_count, [])
+        self._assert_indexed_body(target, original)
+        with mock.patch.object(search_index.time, "time", return_value=checked + 86_400):
+            result, reads, byte_count = self._refresh_with_read_count()
         self.assertEqual(result["changed_docs"], 1)
-        self.assertIn(target, reads)
+        self._assert_refresh_budget(reads, byte_count, self.notes)
+        self._assert_indexed_body(target, replacement)
+
+    def test_immediate_refreshes_verify_same_version_edits(self):
+        target = self.notes[5]
+        update_index(self.vault)
+
+        def sync():
+            with (
+                mock.patch.object(system, "resolve_vault", return_value=self.vault),
+                mock.patch.object(system, "ensure_backfilled", return_value=None),
+                mock.patch.object(system, "emit_json"),
+            ):
+                system.cmd_sync(SimpleNamespace(no_embed=True, json=True))
+
+        refreshes = (
+            ("force", lambda: memory.update_index(self.vault, force=True)),
+            ("review", lambda: review(self.vault, verbose=False)),
+            ("post-write", lambda: promote._refresh_index(self.vault)),
+            ("sync", sync),
+        )
+        for number, (label, refresh) in enumerate(refreshes):
+            with self.subTest(refresh=label):
+                replacement = f"# note 5\n\n- edited-{number:03d}\n".encode()
+                self.assertEqual(len(replacement), target.stat().st_size)
+                target.write_bytes(replacement)
+                refresh()
+                self._assert_indexed_body(target, replacement)
 
     def test_forced_verification_matches_logic_version_rebuild(self):
         def snapshot():
@@ -641,6 +764,46 @@ class IndexScanRaceTest(unittest.TestCase):
             self.committed = self._snapshot()
 
         self._check_race(self.first, publish_new_note)
+
+    def test_older_scan_keeps_note_from_new_knowledge_root(self):
+        added_root = self.vault / "20-Knowledge" / "new-root"
+        added = added_root / "cc03-root-note.md"
+
+        def publish_new_root():
+            added_root.mkdir(parents=True)
+            added.write_bytes(b"- cc03rootadded\n")
+            worker = multiprocessing.get_context("spawn").Process(
+                target=_refresh_in_child, args=(self.vault, self.database),
+            )
+            worker.start()
+            try:
+                worker.join(timeout=15)
+                self.assertEqual(worker.exitcode, 0)
+            finally:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(timeout=5)
+            with closing(sqlite3.connect(self.database)) as conn:
+                self.assertIsNotNone(
+                    conn.execute("SELECT 1 FROM docs WHERE path = ?", (str(added),)).fetchone()
+                )
+            self.committed = self._snapshot()
+
+        self._check_race(self.first, publish_new_root)
+
+    def test_metadata_permission_error_keeps_last_commit(self):
+        target = self.second
+        real_stat = Path.stat
+
+        def deny_target(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError("metadata denied")
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", deny_target):
+            with self.assertRaises(PermissionError):
+                update_index(self.vault)
+        self.assertEqual(self._snapshot(), self.committed)
 
     def test_permission_error_keeps_last_commit(self):
         with self.assertRaises(PermissionError):

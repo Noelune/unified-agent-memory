@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 import io
+import os
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
 
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory import memory as mem_mod
-from unified_memory.infra.vault import canonical_dir, situation_dir
+from unified_memory.infra.vault import canonical_dir, canonical_path, situation_dir
 
 class ShowArbitraryTest(unittest.TestCase):
     def setUp(self):
@@ -57,7 +58,6 @@ class ShowArbitraryTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mem_mod.cmd_show(Namespace(doc="nope.md"))
 
-
 class ShowNoteBoundaryTest(unittest.TestCase):
     def setUp(self):
         self.vault = make_scratch_vault()
@@ -77,6 +77,20 @@ class ShowNoteBoundaryTest(unittest.TestCase):
         self.assertNotIn("outsidesentinel", output.getvalue())
         self.assertNotIn("outsidesentinel", str(raised.exception))
 
+    def test_show_rejects_external_broken_and_directory_fixed_ids(self):
+        canonical = canonical_path(self.vault, "env")
+        directory = self.vault.parent / "outside-dir"
+        directory.mkdir()
+        for target in (self.outside, self.vault.parent / "missing.md", directory):
+            canonical.unlink(missing_ok=True)
+            try:
+                canonical.symlink_to(target, target_is_directory=target == directory)
+            except (NotImplementedError, OSError) as exc:
+                self.skipTest(f"Cannot create fixed-id link: {exc}")
+            with self.subTest(target=target):
+                with self.assertRaises(SystemExit):
+                    mem_mod.cmd_show(Namespace(doc="env"))
+
     def test_show_refuses_external_link(self):
         self._assert_link_refused(self.ctx / "外部笔记.md", self.outside)
 
@@ -91,6 +105,26 @@ class ShowNoteBoundaryTest(unittest.TestCase):
         for note, target in ((broken, self.vault.parent / "missing.md"), (cycle, cycle)):
             with self.subTest(note=note.name):
                 self._assert_link_refused(note, target)
+
+    def test_show_refuses_link_with_trailing_target_separator(self):
+        target = self.ctx / "valid.md"
+        target.write_text("- valid body\n", encoding="utf-8")
+        note = self.ctx / "trailing.md"
+        try:
+            os.symlink(str(target) + "/", note)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"Cannot create trailing-target link: {exc}")
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            mem_mod.cmd_show(Namespace(doc=note.name))
+
+    def test_show_rejects_nested_and_non_markdown_target_links(self):
+        nested = self.ctx / "工程执行规则" / "nested.md"
+        nested.parent.mkdir(exist_ok=True)
+        nested.write_text("- nested body\n", encoding="utf-8")
+        self._assert_link_refused(self.ctx / "nested-alias.md", nested)
+        plain = self.ctx / "plain.txt"
+        plain.write_text("- plain body\n", encoding="utf-8")
+        self._assert_link_refused(self.ctx / "plain-alias.md", plain)
 
     def test_show_keeps_chinese_note_with_or_without_suffix(self):
         note = self.ctx / "中文对照.md"

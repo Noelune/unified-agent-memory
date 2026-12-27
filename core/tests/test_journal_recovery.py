@@ -113,6 +113,36 @@ class JournalRecoveryTests(unittest.TestCase):
         with self.subTest("second file still has external edit"):
             self.assertEqual(second.read_bytes(), b"external edit\n")
 
+    def test_external_edit_during_rollback_stops_before_second_restore(self) -> None:
+        second = self.note.with_name("second.md")
+        second.write_bytes(b"before second\n")
+        changeset = ChangeSet(
+            actor="test", reason="recover",
+            changes=(
+                self._changeset().changes[0],
+                Change(op="rewrite_doc", doc=second,
+                       before_text="before second\n", after_text="after second\n"),
+            ),
+        )
+        self._interrupt_before_commit(changeset)
+        pending = journal.pending_intent(self.vault)
+        original_restore = journal._restore
+
+        def restore_then_edit(*args, **kwargs):
+            original_restore(*args, **kwargs)
+            if args[0] == self.note:
+                second.write_bytes(b"external edit during rollback\n")
+
+        with mock.patch.object(journal, "_restore", side_effect=restore_then_edit):
+            with self.assertRaisesRegex(RuntimeError, "journal recovery conflict"):
+                journal.recover(self.vault)
+
+        self.assertEqual(self.note.read_text(encoding="utf-8"), "- 原有事实一条\n")
+        self.assertEqual(second.read_bytes(), b"external edit during rollback\n")
+        self.assertEqual(journal.pending_intent(self.vault), pending)
+        records = journal._read(journal.journal_path(self.vault))
+        self.assertEqual([record["kind"] for record in records], ["intent"])
+
     def test_apply_blocks_new_intent_when_created_file_was_edited(self) -> None:
         created = self.note.with_name("created.md")
         self._interrupt_before_commit(ChangeSet(

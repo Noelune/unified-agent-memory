@@ -94,19 +94,33 @@ class EveryCanonicalWriterTakesTheLockTest(unittest.TestCase):
         self.assertEqual(recorded, ["lock"])
 
 
-def _reclaim_lock(role, vault, dead_pid, checked, entered, counts, lost_lock):
+def _reclaim_lock(role, vault, dead_pid, checked, a_contended_or_entered, b_entered, counts, lost_lock):
     owner_alive = lock_mod._owner_alive
+    guard_method = "locking" if os.name == "nt" else "flock"
+    acquire_guard = getattr(lock_mod._guard_api, guard_method)
+
+    def observe_guard(*args):
+        try:
+            return acquire_guard(*args)
+        except (BlockingIOError, PermissionError):
+            if role == "A":
+                a_contended_or_entered.set()
+            raise
 
     def pause_after_check(pid):
         alive = owner_alive(pid)
         if role == "B" and pid == dead_pid and not alive:
             checked.wait()
-            entered["A"].wait(2)
+            if not a_contended_or_entered.wait(10):
+                raise AssertionError("A neither contended for the guard nor entered")
         return alive
 
     if role == "A":
         checked.wait()
-    with mock.patch.object(lock_mod, "_owner_alive", pause_after_check):
+    with (
+        mock.patch.object(lock_mod, "_owner_alive", pause_after_check),
+        mock.patch.object(lock_mod._guard_api, guard_method, observe_guard),
+    ):
         with file_lock(vault, timeout_s=10, poll_s=0.02):
             with counts.get_lock():
                 counts[0] += 1
@@ -114,9 +128,12 @@ def _reclaim_lock(role, vault, dead_pid, checked, entered, counts, lost_lock):
             try:
                 lock_path = vault / lock_mod.LOCK_FILE
                 original = lock_path.read_bytes()
-                entered[role].set()
                 if role == "A":
-                    entered["B"].wait(2)
+                    a_contended_or_entered.set()
+                    if not b_entered.wait(10):
+                        raise AssertionError("B did not enter after checking the dead owner")
+                else:
+                    b_entered.set()
                 try:
                     if lock_path.read_bytes() != original:
                         lost_lock.set()
@@ -127,10 +144,11 @@ def _reclaim_lock(role, vault, dead_pid, checked, entered, counts, lost_lock):
                     counts[0] -= 1
 
 
-def _hold_guard_until_terminated(vault, ready):
+def _hold_guard(vault, ready, release):
     with lock_mod._handoff_lock(vault / lock_mod.LOCK_FILE, time.monotonic() + 5, 5, 0.02):
         ready.set()
-        threading.Event().wait(30)
+        if not release.wait(30):
+            raise AssertionError("guard holder was not released")
 
 
 class StaleLockRecoveryTest(unittest.TestCase):
@@ -156,8 +174,8 @@ class StaleLockRecoveryTest(unittest.TestCase):
 
     def test_guard_timeout_and_release_on_process_termination(self):
         context = multiprocessing.get_context("spawn")
-        ready = context.Event()
-        holder = context.Process(target=_hold_guard_until_terminated, args=(self.vault, ready))
+        ready, release = context.Event(), context.Event()
+        holder = context.Process(target=_hold_guard, args=(self.vault, ready, release))
         holder.start()
         try:
             self.assertTrue(ready.wait(10))
@@ -175,6 +193,33 @@ class StaleLockRecoveryTest(unittest.TestCase):
             self.assertTrue((self.vault / lock_mod.LOCK_FILE).exists())
         self.assertEqual([path.name for path in self.vault.iterdir()], [".lock.guard"])
 
+    def test_release_timeout_allows_immediate_reacquisition(self):
+        context = multiprocessing.get_context("spawn")
+        for fails in (False, True):
+            with self.subTest(writer_fails=fails):
+                vault = self.vault / str(fails)
+                vault.mkdir()
+                lock_path = vault / lock_mod.LOCK_FILE
+                ready, release = context.Event(), context.Event()
+                holder = context.Process(target=_hold_guard, args=(vault, ready, release))
+                outcome = self.assertRaisesRegex(RuntimeError, "writer failed") if fails else nullcontext()
+                try:
+                    with outcome:
+                        with file_lock(vault, timeout_s=0.06, poll_s=0.01):
+                            holder.start()
+                            self.assertTrue(ready.wait(10))
+                            if fails:
+                                raise RuntimeError("writer failed")
+                finally:
+                    if holder.pid is not None:
+                        release.set()
+                        holder.join(timeout=5)
+                self.assertEqual(holder.exitcode, 0)
+                self.assertFalse(lock_path.exists())
+                with file_lock(vault, timeout_s=0):
+                    self.assertTrue(lock_path.exists())
+                self.assertFalse(lock_path.exists())
+
     def test_release_timeout_preserves_writer_error(self):
         with mock.patch.object(lock_mod, "_handoff_lock", wraps=lock_mod._handoff_lock) as guard:
             with self.assertRaisesRegex(RuntimeError, "writer failed"):
@@ -182,6 +227,43 @@ class StaleLockRecoveryTest(unittest.TestCase):
                     guard.side_effect = TimeoutError("guard busy")
                     raise RuntimeError("writer failed")
             self.assertEqual(guard.call_count, 2)
+        self.assertFalse((self.vault / lock_mod.LOCK_FILE).exists())
+
+    def test_release_timeout_preserves_replacement_owner(self):
+        lock_path = self.vault / lock_mod.LOCK_FILE
+        with mock.patch.object(lock_mod, "_handoff_lock", wraps=lock_mod._handoff_lock) as guard:
+            with file_lock(self.vault):
+                lock_path.unlink()
+                self.assertTrue(lock_mod._try_acquire(lock_path, "replacement"))
+                replacement = lock_path.read_bytes()
+                guard.side_effect = TimeoutError("guard busy")
+        self.assertEqual(lock_path.read_bytes(), replacement)
+
+    def test_release_retry_rechecks_ownership_after_sharing_violation(self):
+        lock_path = self.vault / lock_mod.LOCK_FILE
+        self.assertTrue(lock_mod._try_acquire(lock_path, "original"))
+        unlink = Path.unlink
+
+        def replace_before_retry(path, **kwargs):
+            unlink(path, **kwargs)
+            self.assertTrue(lock_mod._try_acquire(path, "replacement"))
+            raise PermissionError("sharing violation")
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=replace_before_retry) as remove:
+            lock_mod._remove_lock(lock_path, "original", retries=1, delay=0)
+        self.assertEqual(remove.call_count, 1)
+        self.assertIn("replacement", lock_mod._read_lock_fields(lock_path).values())
+
+    def test_compensation_failure_preserves_writer_error(self):
+        failure = RuntimeError("writer failed")
+        with mock.patch.object(lock_mod, "_handoff_lock", wraps=lock_mod._handoff_lock) as guard:
+            with mock.patch.object(lock_mod, "_remove_lock", side_effect=OSError("cleanup failed")) as remove:
+                with self.assertRaises(RuntimeError) as raised:
+                    with file_lock(self.vault):
+                        guard.side_effect = TimeoutError("guard busy")
+                        raise failure
+                self.assertIs(raised.exception, failure)
+                remove.assert_called_once()
 
     def test_concurrent_reclaimers_preserve_new_owner(self):
         vault = self.vault
@@ -191,14 +273,14 @@ class StaleLockRecoveryTest(unittest.TestCase):
 
         context = multiprocessing.get_context("spawn")
         checked = context.Barrier(2, timeout=10)
-        entered = {role: context.Event() for role in ("A", "B")}
+        a_contended_or_entered, b_entered = context.Event(), context.Event()
         counts = context.Array("i", 2)
         lost_lock = context.Event()
         workers = []
         try:
-            for role in entered:
+            for role in ("A", "B"):
                 worker = context.Process(target=_reclaim_lock, args=(
-                    role, vault, child.pid, checked, entered, counts, lost_lock,
+                    role, vault, child.pid, checked, a_contended_or_entered, b_entered, counts, lost_lock,
                 ))
                 worker.start()
                 workers.append(worker)
