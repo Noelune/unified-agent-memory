@@ -48,7 +48,7 @@ def backfill_job(vault: Path, apply: bool) -> tuple[str, dict]:
 
 
 def queue_digest_job(vault: Path, apply: bool, limit: int = 0) -> tuple[str, dict]:
-    data = {"apply": apply, "pending": hook_queue_pending(),
+    data = {"apply": apply, "pending": hook_queue_pending(vault),
             "enabled": digest_enabled(default_path()), "llm_configured": embed.configured()}
     if not data["enabled"]:
         return "nothing_due", {**data, "reason": "digest disabled in config"}

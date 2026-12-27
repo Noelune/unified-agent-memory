@@ -60,6 +60,13 @@ class Change:
     facts: tuple = ()
     meta: dict = field(default_factory=dict)
 
+    def matches_snapshot(self, current: str | None) -> bool:
+        """Compare the exact snapshot with the plan's newline-normalized input or its output."""
+        if current is None:
+            return self.before_text == ""
+        return (current in (self.before_text, self.after_text)
+                or current.replace("\r\n", "\n").replace("\r", "\n") == self.before_text)
+
 
 @dataclass(frozen=True)
 class ChangeSet:

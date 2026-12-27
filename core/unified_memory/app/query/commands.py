@@ -30,6 +30,7 @@ from ...infra.vault import (
     is_bare_note_name,
     note_named,
     read_maybe,
+    resolve_canonical_doc,
     resolve_canonical_note,
 )
 from ..remote import REMOTE_TOKEN_ENV, remote_config, remote_search
@@ -207,8 +208,8 @@ def cmd_show(args: Namespace) -> None:
     doc = args.doc
     as_json = bool(getattr(args, "json", False))
     if doc in CANONICAL_DOCS:
-        path = canonical_path(vault, doc)
-        reason = None
+        path = resolve_canonical_doc(vault, doc)
+        reason = None if path is not None else "not-found"
     else:
         # Any canonical note directly under 50-Agent-Context (a structured-facts
         # note the user added), plus the one nested note the index also covers.

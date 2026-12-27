@@ -227,7 +227,7 @@ def _refresh_index(vault: Path) -> None:
     A failure here must never undo a write that already succeeded.
     """
     try:
-        update_index(vault)
+        update_index(vault, force=True)
     except Exception:  # noqa: BLE001 — the canonical write is already durable
         pass
 
@@ -364,6 +364,18 @@ def _validated_snapshot_parts(
     return entries, sources, meta, entry_sources
 
 
+def _apply_recovery(recovered: list[dict], outcome: dict) -> tuple[bool, set[str]]:
+    recovery_failed = any(rec.get("action") == "failed" for rec in recovered)
+    fully_recovered: set[str] = set()
+    for rec in recovered:
+        if rec.get("action") == "archived" and not rec.get("new_version"):
+            fully_recovered.add(rec["name"])
+            outcome["archived"].append(rec["name"])
+        elif rec.get("action") == "archived" and rec.get("new_version"):
+            outcome["new_version_held"].append(rec["name"])
+    return recovery_failed, fully_recovered
+
+
 def _apply_snapshot(vault: Path, snap: dict) -> dict:
     """Execute one already-read pending snapshot under the vault lock."""
     outcome = {
@@ -374,13 +386,7 @@ def _apply_snapshot(vault: Path, snap: dict) -> dict:
     }
     recovered = source_tx.recover_pending(vault)
     outcome["recovered"] = recovered
-    fully_recovered: set[str] = set()
-    for rec in recovered:
-        if rec.get("action") == "archived" and not rec.get("new_version"):
-            fully_recovered.add(rec["name"])
-            outcome["archived"].append(rec["name"])
-        elif rec.get("action") == "archived" and rec.get("new_version"):
-            outcome["new_version_held"].append(rec["name"])
+    recovery_failed, fully_recovered = _apply_recovery(recovered, outcome)
     entries, sources, meta = snap["entries"], snap["sources"], snap["meta"]
     if not snap["exists"] or (not entries and not sources and not snap["has_meta"] and not recovered):
         outcome["empty"] = True
@@ -399,7 +405,8 @@ def _apply_snapshot(vault: Path, snap: dict) -> dict:
         outcome["rejected"] = True
         return outcome
     if not all_sources:
-        outcome["ran"] = outcome["zero_changes"] = True
+        outcome["ran"] = outcome["zero_changes"] = not recovery_failed
+        outcome["rejected"] = recovery_failed
         return outcome
     valid_names = set(valid)
     valid_entries = [e for e in entries if str(e.get("来源", "") or "").strip() in valid_names]
@@ -421,7 +428,7 @@ def _apply_snapshot(vault: Path, snap: dict) -> dict:
         or outcome["new_version_held"] or outcome["archive_failed"]
     )
     outcome["rejected"] = not processed
-    outcome["ran"] = processed and not outcome["archive_failed"]
+    outcome["ran"] = processed and not outcome["archive_failed"] and not recovery_failed
     outcome["zero_changes"] = processed and not outcome["promoted"]
     return outcome
 
@@ -519,7 +526,7 @@ def auto_promote_outcome(vault: Path) -> dict:
     """
     with file_lock(vault):
         journal_recovery = journal_mod.recover(vault)
-        recovered = source_tx.recover_pending(vault)
+        recovered = source_tx.recover_claims(vault)
     result = review(vault, verbose=False)
     fingerprints = result.get("source_fingerprints", {})
     with file_lock(vault):
@@ -537,7 +544,8 @@ def auto_promote_outcome(vault: Path) -> dict:
         if state in ("archived", "archived-prev", "held-conflict", "archive-failed")
     }
     rejected = bool(source_files) and not processed
-    ran = not rejected and not run["archive_failed"]
+    recovery_failed = any(rec.get("action") == "failed" for rec in recovered)
+    ran = not rejected and not run["archive_failed"] and not recovery_failed
     if ran:
         mark_schedule_run(vault, "promote")
     return {
