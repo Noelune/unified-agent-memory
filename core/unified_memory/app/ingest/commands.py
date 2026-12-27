@@ -24,6 +24,7 @@ from ...domain.policy import NON_SUBMISSION_FILES, PROCESSED_DIR
 from ...infra import config as config_mod
 from ...infra.config import resolve_vault
 from ...infra.console import emit_json
+from ...infra.lock import file_lock
 from ...infra.store import record_audit, record_used_events
 from ...infra.vault import atomic_create, canonical_dir, ensure_vault, read_maybe
 from ..system import is_agent_file_prefix
@@ -86,19 +87,22 @@ def cmd_submit(args: Namespace) -> None:
     inbox.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     body = "\n".join(f"- {ln.strip()}" if not ln.strip().startswith("-") else ln.strip() for ln in lines if ln.strip())
-    dup = _find_duplicate_submission(inbox, body)
+    with file_lock(vault):
+        dup = _find_duplicate_submission(inbox, body)
+        if dup is None:
+            for seq in range(1, 1000):
+                candidate = inbox / f"{agent}-{stamp}-{seq:02d}.md"
+                if atomic_create(candidate, body + "\n"):
+                    break
+            else:
+                raise SystemExit("could not allocate a submission file name")
     if dup is not None:
         record_audit(vault, agent, "submit-duplicate", dup.name, lines[0][:120])
         print(f"duplicate submission: {dup.name} (already in {dup.parent.name})")
         return
-    for seq in range(1, 1000):
-        candidate = inbox / f"{agent}-{stamp}-{seq:02d}.md"
-        if atomic_create(candidate, body + "\n"):
-            record_audit(vault, agent, "submit", candidate.name, lines[0][:120])
-            print(f"submitted {len(lines)} fact line(s) -> {candidate}")
-            print("the promoter (python -m unified_memory.promoter --review) will classify these")
-            return
-    raise SystemExit("could not allocate a submission file name")
+    record_audit(vault, agent, "submit", candidate.name, lines[0][:120])
+    print(f"submitted {len(lines)} fact line(s) -> {candidate}")
+    print("the promoter (python -m unified_memory.promoter --review) will classify these")
 
 
 def cmd_note_result(vault: str, name: str, as_json: bool = False) -> tuple[bool, str]:

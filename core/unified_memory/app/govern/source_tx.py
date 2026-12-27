@@ -257,6 +257,12 @@ def _entries_all_active(vault: Path, entries: list[dict]) -> str:
 
 def recover_pending(vault: Path) -> list[dict]:
     """Recover claims/records left by an interrupted apply (call under lock)."""
+    journal_mod.recover(vault)
+    return recover_claims(vault)
+
+
+def recover_claims(vault: Path) -> list[dict]:
+    """Process claims only after journal recovery succeeded under the same lock."""
     records_dir = _state_dir(vault) / "records"
     if not records_dir.is_dir():
         return []
@@ -280,7 +286,6 @@ def recover_pending(vault: Path) -> list[dict]:
                 restore_claim(vault, claim)
                 recovered.append({"name": claim["name"], "action": "restored"})
             elif status == "promoting":
-                journal_mod.recover(vault)
                 state = _entries_all_active(vault, claim.get("entries", []))
                 if state == "none":
                     restore_claim(vault, claim)

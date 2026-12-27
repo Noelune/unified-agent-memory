@@ -303,7 +303,7 @@ def archive_digest_batch(vault: Path, budget: int = 2) -> dict:
     return result
 
 
-def _queue_units() -> tuple[list[tuple[str, str, str, str]], dict[str, str]]:
+def _queue_units(vault: Path) -> tuple[list[tuple[str, str, str, str]], dict[str, str]]:
     """Hook-queue entries -> digest work units plus their paths (done-marking).
 
     The queue is written by the hook runtime's session-end (E1) and drained
@@ -313,11 +313,11 @@ def _queue_units() -> tuple[list[tuple[str, str, str, str]], dict[str, str]]:
     through the platform adapter, which redacts every line at its exit. The
     fourth field is the provenance origin (3A): the transcript path, verbatim.
     """
-    queue = hookstate.queue_path()
+    queue = hookstate.queue_path(vault)
     if not queue.is_file():
         return [], {}
     done: set[str] = set()
-    done_file = hookstate.done_path()
+    done_file = hookstate.done_path(vault)
     if done_file.is_file():
         done = {
             ln.strip()
@@ -351,7 +351,7 @@ def _queue_units() -> tuple[list[tuple[str, str, str, str]], dict[str, str]]:
     return units, paths
 
 
-def _mark_queue_done(path: str) -> None:
+def _mark_queue_done(vault: Path, path: str) -> None:
     """Record a processed queue path (read + atomic_write: only infra.vault may
     open files for writing — the B4 writes boundary, same pattern
     queue.record_adjudication uses).
@@ -361,7 +361,7 @@ def _mark_queue_done(path: str) -> None:
     older than that simply becomes eligible for reprocessing, which the
     extraction's own dedup handles.
     """
-    done_file = hookstate.done_path()
+    done_file = hookstate.done_path(vault)
     lines = [ln.strip() for ln in read_maybe(done_file).splitlines() if ln.strip()]
     lines.append(path)
     if len(lines) > DONE_KEEP:
@@ -401,7 +401,7 @@ def _pending_units(vault: Path, source: str, cursor_key: str) -> tuple[list[tupl
     unit label to its transcript path for done-marking.
     """
     if source == "queue":
-        pending, paths = _queue_units()
+        pending, paths = _queue_units(vault)
         return pending, None, paths
     if source == "state":
         try:
@@ -466,7 +466,7 @@ def digest(vault: Path, dry_run: bool = False, limit: int = 0, source: str = "ar
         # a session.
         if not dry_run:
             if source == "queue":
-                _mark_queue_done(queue_paths[label])
+                _mark_queue_done(vault, queue_paths[label])
             else:
                 set_meta(vault, cursor_key, date)
     return report
