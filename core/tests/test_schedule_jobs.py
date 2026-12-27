@@ -7,6 +7,7 @@ They now hand `infra.schedule.register_job` a `JobSpec`. These tests pin what
 each job actually registers, so unifying them cannot silently change a
 schedule, and pin that a missing binary degrades instead of raising.
 """
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -30,7 +31,9 @@ class JobRegistrationTest(unittest.TestCase):
             path.unlink() if path.is_file() else path.rmdir()
         self.home.rmdir()
 
-    def _install(self, register):
+    def _install(self, register, vault=None):
+        if vault is None:
+            vault = self.vault
         calls = []
 
         def capture(args, **kwargs):
@@ -40,8 +43,8 @@ class JobRegistrationTest(unittest.TestCase):
         with patch("platform.system", return_value="Linux"), \
                 patch.object(Path, "home", return_value=self.home), \
                 patch("unified_memory.infra.schedule.subprocess.run", side_effect=capture):
-            register(self.vault)
-            register(self.vault)  # a second run must not duplicate the entry
+            register(vault)
+            register(vault)  # a second run must not duplicate the entry
         return calls, (self.home / ".crontab").read_text(encoding="utf-8")
 
     def test_promoter_job_runs_auto_daily_at_three(self):
@@ -52,6 +55,27 @@ class JobRegistrationTest(unittest.TestCase):
         self.assertIn("PYTHONPATH=", crontab, "source checkouts must be self-sufficient")
         self.assertEqual(crontab.count("unified_memory.promoter"), 1)
         self.assertEqual(calls[-1][0][0], "crontab")
+
+    def test_posix_cron_preserves_quoted_interpreter_and_vault_paths(self):
+        interpreter = self.home / "中文 环境's" / "bin" / "python"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.touch()
+        vault = self.home / "中文 记忆库's"
+        vault.mkdir()
+
+        with patch.object(schedule.sys, "executable", str(interpreter)):
+            calls, crontab = self._install(promoter.register_cron, vault)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ["crontab", str(self.home / ".crontab")])
+        entries = [line for line in crontab.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(len(entries), 1)
+        command = entries[0].split(maxsplit=5)[5]
+        self.assertEqual(shlex.split(command, posix=True), [
+            f"PYTHONPATH={schedule.core_source_dir()}",
+            str(interpreter.resolve()), "-m", "unified_memory.promoter", "--auto",
+            "--vault", str(vault), ">>", str(vault / "promote.log"), "2>&1",
+        ])
 
     def test_forget_job_runs_apply_weekly_on_monday(self):
         calls, crontab = self._install(forgetter.register_cron)

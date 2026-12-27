@@ -8,12 +8,14 @@ cache keys on the query's concept set, so paraphrases share one vector.
 """
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unified_memory.infra.store import get_conn
+from unified_memory.infra.store import fts_search, get_conn, update_index
+from unified_memory.infra.vault import indexed_files
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory.infra.providers import embed
 
@@ -88,6 +90,51 @@ class ConceptCacheKeyTests(unittest.TestCase):
             self.assertEqual({r["model_id"] for r in rows}, {embed.EMBED_MODEL})
         finally:
             destroy_scratch(vault)
+
+
+class SearchRefreshReadBudgetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.vault = make_scratch_vault()
+        for path in indexed_files(self.vault):
+            path.unlink()
+        self.notes_dir = self.vault / "20-Knowledge" / "perf-01"
+        self.notes_dir.mkdir(parents=True)
+        self.notes = []
+        for number in range(100):
+            path = self.notes_dir / f"note-{number:03d}.md"
+            path.write_text(f"# note {number}\n\n- stable-{number:03d}\n", encoding="utf-8")
+            self.notes.append(path)
+        update_index(self.vault)
+
+    def tearDown(self) -> None:
+        destroy_scratch(self.vault)
+
+    def test_no_hit_search_reports_refresh_and_fallback_reads_separately(self) -> None:
+        real_read_bytes = Path.read_bytes
+        real_read_text = Path.read_text
+        refresh_reads = []
+        fallback_reads = []
+        vault = self.vault.resolve()
+
+        def read_bytes(path):
+            raw = real_read_bytes(path)
+            if path.resolve().is_relative_to(vault):
+                refresh_reads.append(len(raw))
+            return raw
+
+        def read_text(path, *args, **kwargs):
+            text = real_read_text(path, *args, **kwargs)
+            if path.resolve().is_relative_to(vault):
+                fallback_reads.append(path.stat().st_size)
+            return text
+
+        with patch.object(Path, "read_bytes", read_bytes), patch.object(Path, "read_text", read_text):
+            result = fts_search(self.vault, "query-not-present", 5)
+
+        self.assertEqual(result["results"], [])
+        expected = [] if os.name == "posix" else [path.stat().st_size for path in self.notes]
+        self.assertEqual(refresh_reads, expected, f"fallback: {len(fallback_reads)} reads, {sum(fallback_reads)} bytes")
+        self.assertTrue(fallback_reads)
 
 
 if __name__ == "__main__":

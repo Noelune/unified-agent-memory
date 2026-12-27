@@ -3,6 +3,7 @@
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory.app.retrieve import pipeline as search
@@ -82,6 +83,15 @@ class HybridSearchTest(unittest.TestCase):
         self.assertEqual(result["ok"], True)
         self.assertEqual(result["streams"]["vector"], 0)
         self.assertTrue(any("indigo" in r["line"] for r in result["results"]))
+
+    def test_sensitive_query_still_returns_local_matches(self):
+        prefs = canonical_path(self.vault, "prefs")
+        prefs.write_text(prefs.read_text(encoding="utf-8") + "\n- prefers indigo terminal prompts\n", encoding="utf-8")
+        with patch.object(search.embed, "get_api_key", return_value="FICTIONAL_TEST_KEY"), \
+                patch("urllib.request.urlopen", side_effect=TimeoutError) as http:
+            result = search.hybrid_search(self.vault, "indigo password=FICTIONAL_SEC03_SENTINEL", limit=5)
+        self.assertTrue(any("indigo" in row["line"] for row in result["results"]))
+        http.assert_not_called()
 
     def test_hybrid_reports_high_confidence_for_a_real_hit(self):
         prefs = canonical_path(self.vault, "prefs")

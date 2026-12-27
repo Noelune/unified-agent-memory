@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_common import destroy_scratch, make_scratch_vault
+from unified_memory.infra import hookstate
 from unified_memory.infra.vault import canonical_dir
 
 HOOK_PATH = Path(__file__).resolve().parents[2] / "integrations" / "hooks" / "memory_hook.py"
@@ -209,11 +210,12 @@ class SessionEndTest(HookEnv):
         }
         text = mh.handle("session-end", payload, json.dumps(payload))
         self.assertEqual(text, "")
-        lines = (self.state / "queue.jsonl").read_text(encoding="utf-8").splitlines()
+        lines = hookstate.queue_path(self.vault).read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1)
         entry = json.loads(lines[0])
         self.assertEqual(entry["source"], "clear")
         self.assertEqual(entry["session_id"], "sess-9")
+        self.assertEqual(entry["vault_id"], hookstate.vault_id(self.vault))
         self.assertEqual(entry["path"], str(transcript))
         self.assertIn("ts", entry)
 
@@ -222,7 +224,7 @@ class SessionEndTest(HookEnv):
         self.assertEqual(text, "")
         text = mh.handle("session-end", {"session_id": "x", "transcript_path": "/no/such/file.jsonl"}, "")
         self.assertEqual(text, "")
-        self.assertFalse((self.state / "queue.jsonl").exists())
+        self.assertFalse(list(self.state.rglob("queue.jsonl")))
 
 class HookMainTest(HookEnv):
     def test_main_reads_stdin_and_prints(self):

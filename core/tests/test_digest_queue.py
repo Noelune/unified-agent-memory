@@ -8,6 +8,7 @@ touched — queue/state live in a temp dir, the vault is a scratch one.
 """
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,9 +17,13 @@ from unittest.mock import patch
 from test_common import destroy_scratch, make_scratch_vault
 
 from unified_memory.infra.transcripts.claude_code import claude_code_transcript
-from unified_memory.infra import hookstate
+from unified_memory.infra import config, hookstate
 from unified_memory.app.ingest import digest as digest_mod
+from unified_memory.app.lifecycle import maintenance, tasks
 from unified_memory.infra.vault import canonical_dir, read_maybe
+
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "integrations" / "hooks"), *sys.path]):
+    import memory_hook
 
 class TranscriptAdapterTest(unittest.TestCase):
     def setUp(self):
@@ -68,6 +73,113 @@ class TranscriptAdapterTest(unittest.TestCase):
         self.assertNotIn("qwertyuiop123", text)
         self.assertIn("api_key=<REDACTED>", text)
 
+class VaultQueueIsolationTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="um-hook-isolation-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / "hooks"
+        self.state.mkdir()
+        self.config_path = self.root / "config.yaml"
+        self.transcript = self.root / "session.jsonl"
+        self.transcript.write_text(
+            '{"type":"user","message":{"content":"决定把缓存目录迁到 D 盘"}}\n'
+            '{"type":"assistant","message":{"content":"已迁移完成"}}\n', encoding="utf-8",
+        )
+        self.vault = make_scratch_vault()
+        self.addCleanup(destroy_scratch, self.vault)
+        environment = patch.dict(os.environ, {
+            "UNIFIED_MEMORY_HOOK_STATE": str(self.state),
+            "UNIFIED_MEMORY_CONFIG": str(self.config_path),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        default = patch.object(config, "DEFAULT_VAULT", self.root / "uninitialized")
+        default.start()
+        self.addCleanup(default.stop)
+        configured = patch("unified_memory.infra.providers.embed.configured", return_value=True)
+        configured.start()
+        self.addCleanup(configured.stop)
+        extraction = patch.object(digest_mod, "chat_extract_facts", return_value=["缓存目录已迁移到 D 盘"])
+        self.extract = extraction.start()
+        self.addCleanup(extraction.stop)
+
+    def _enqueue(self, vault: Path | None) -> None:
+        os.environ.pop(config.VAULT_ENV, None)
+        if vault is not None:
+            self.config_path.write_text(f"vault: {vault}\n", encoding="utf-8")
+            self.assertEqual(config.resolve_vault(), vault)
+        payload = {"session_id": "session-1", "transcript_path": str(self.transcript)}
+        self.assertEqual(memory_hook.handle("session-end", payload, ""), "")
+
+    def _drain(self, vault: Path) -> tuple[int, int]:
+        report = digest_mod.digest(vault, source="queue")
+        return report["pending"], report["written"]
+
+    def test_other_vault_cannot_preview_or_consume_first(self):
+        other = make_scratch_vault()
+        self.addCleanup(destroy_scratch, other)
+        self._enqueue(self.vault)
+        self.assertEqual(tasks.queue_view(self.vault)[1]["hook_queue_pending"], 1)
+        with self.subTest(check="queue view"):
+            self.assertEqual(tasks.queue_view(other)[1]["hook_queue_pending"], 0)
+        with self.subTest(check="maintenance preview"):
+            self.assertEqual(maintenance.queue_digest_job(other, apply=False)[1]["pending"], 0)
+        with self.subTest(check="digest preview"):
+            self.assertEqual(digest_mod.digest(other, source="queue", dry_run=True)["pending"], 0)
+        with self.subTest(check="other drain"):
+            self.assertEqual(self._drain(other), (0, 0))
+        with self.subTest(check="no model disclosure"):
+            self.extract.assert_not_called()
+        self.extract.reset_mock()
+        self.assertEqual(self._drain(self.vault), (1, 1))
+        self.extract.assert_called_once()
+
+    def test_same_transcript_is_consumed_once_per_vault(self):
+        other = make_scratch_vault()
+        self.addCleanup(destroy_scratch, other)
+        for vault in (self.vault, other):
+            self._enqueue(vault)
+            self.assertEqual(self._drain(vault), (1, 1))
+            self.assertEqual(self._drain(vault), (0, 0))
+        self.assertEqual(self.extract.call_count, 2)
+
+    def test_vault_alias_shares_queue_and_done(self):
+        alias = self.root / "alias"
+        try:
+            alias.symlink_to(self.vault, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            alias = self.vault / ".." / self.vault.name
+        self._enqueue(alias)
+        self.assertEqual(self._drain(self.vault), (1, 1))
+        self.assertEqual(self._drain(alias), (0, 0))
+        self.extract.assert_called_once()
+
+    def test_legacy_files_are_ignored_and_byte_preserved(self):
+        legacy = self.root / "legacy.jsonl"
+        legacy.write_bytes(self.transcript.read_bytes())
+        queue = self.state / "queue.jsonl"
+        done = self.state / "queue.done"
+        original_queue = (json.dumps({"path": str(legacy), "session_id": "old"}) + "\r\n").encode()
+        original_done = f"{self.transcript}\r\n".encode()
+        queue.write_bytes(original_queue)
+        done.write_bytes(original_done)
+        with self.subTest(check="no legacy pending"):
+            self.assertEqual(tasks.queue_view(self.vault)[1]["hook_queue_pending"], 0)
+        self._enqueue(self.vault)
+        with self.subTest(check="legacy done does not suppress new work"):
+            self.assertEqual(self._drain(self.vault), (1, 1))
+        with self.subTest(check="legacy queue unchanged"):
+            self.assertEqual(queue.read_bytes(), original_queue)
+        with self.subTest(check="legacy done unchanged"):
+            self.assertEqual(done.read_bytes(), original_done)
+
+    def test_missing_config_does_not_enqueue(self):
+        self._enqueue(None)
+        self.assertEqual(list(self.state.rglob("queue.jsonl")), [])
+        self.assertEqual(list(self.state.rglob("queue.done")), [])
+
+
 class DigestQueueTest(unittest.TestCase):
     def setUp(self):
         self.vault = make_scratch_vault()
@@ -81,8 +193,8 @@ class DigestQueueTest(unittest.TestCase):
         destroy_scratch(self.vault)
 
     def _seed_queue(self, transcript: Path) -> None:
-        hookstate.queue_path().parent.mkdir(parents=True, exist_ok=True)
-        hookstate.queue_path().write_text(
+        hookstate.queue_path(self.vault).parent.mkdir(parents=True, exist_ok=True)
+        hookstate.queue_path(self.vault).write_text(
             json.dumps({"ts": "2026-10-31T12:00:00", "source": "clear",
                         "path": str(transcript), "session_id": "s1"}) + "\n",
             encoding="utf-8",
@@ -110,7 +222,7 @@ class DigestQueueTest(unittest.TestCase):
         self.assertEqual(report["written"], 1)
         inbox = canonical_dir(self.vault) / "Agent提交区"
         self.assertEqual(len(list(inbox.glob("digest-*.md"))), 1)
-        self.assertIn(str(transcript), read_maybe(hookstate.done_path()))
+        self.assertIn(str(transcript), read_maybe(hookstate.done_path(self.vault)))
 
     def test_queue_drain_is_idempotent(self):
         transcript = self._transcript()
@@ -138,12 +250,12 @@ class DigestQueueTest(unittest.TestCase):
         self.assertEqual(report["written"], 0)
         inbox = canonical_dir(self.vault) / "Agent提交区"
         self.assertEqual(list(inbox.glob("digest-*.md")), [])
-        self.assertFalse(hookstate.done_path().exists())
+        self.assertFalse(hookstate.done_path(self.vault).exists())
 
     def test_bad_entries_are_skipped_and_counted(self):
         transcript = self._transcript()
-        hookstate.queue_path().parent.mkdir(parents=True, exist_ok=True)
-        hookstate.queue_path().write_text(
+        hookstate.queue_path(self.vault).parent.mkdir(parents=True, exist_ok=True)
+        hookstate.queue_path(self.vault).write_text(
             "{broken json\n"
             + json.dumps({"ts": "2026-10-31T12:00:00", "path": str(transcript), "source": "clear"}) + "\n"
             + json.dumps({"ts": "2026-10-31T12:01:00", "path": "/no/such/transcript.jsonl"}) + "\n",
@@ -173,7 +285,7 @@ class DigestQueueTest(unittest.TestCase):
         self.assertEqual(len(report["skipped"]), 1)
         self.assertIn(f"claude-code {transcript.name}", report["skipped"][0])
         self.assertIn("chunk extraction failed", report["skipped"][0])
-        self.assertFalse(hookstate.done_path().exists())
+        self.assertFalse(hookstate.done_path(self.vault).exists())
         # A later successful run can still process it.
         with patch("unified_memory.infra.providers.embed.configured", return_value=True), patch(
             "unified_memory.app.ingest.digest.chat_extract_facts",

@@ -12,6 +12,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory.domain.model import Change, ChangeSet
@@ -65,16 +66,77 @@ class JournalRecoveryTests(unittest.TestCase):
     def test_crash_mid_apply_restores_before_text(self) -> None:
         # Intent recorded, the file was already rewritten, then the process
         # died before the commit. Recovery must undo the applied write.
-        journal.write_intent(self.vault, self._changeset())
-        self.note.write_text("- 原有事实一条\n- 新增事实\n", encoding="utf-8")
+        self._interrupt_before_commit(self._changeset())
         report = journal.recover(self.vault)
         self.assertTrue(report["recovered"])
         self.assertEqual(report["restored"], 1)
         self.assertEqual(self.note.read_text(encoding="utf-8"), "- 原有事实一条\n")
 
+    def _interrupt_before_commit(self, changeset: ChangeSet) -> None:
+        journal.write_intent(self.vault, changeset)
+        for change in changeset.changes:
+            vault_mod.atomic_write(change.doc, change.after_text)
+
+    def test_recovery_preserves_external_edit_and_pending_intent(self) -> None:
+        self._interrupt_before_commit(self._changeset())
+        pending = journal.pending_intent(self.vault)
+        external = b"external edit\r\n"
+        self.note.write_bytes(external)
+
+        with vault_mod.file_lock(self.vault), self.subTest("report conflict"):
+            with self.assertRaises(RuntimeError):
+                journal.recover(self.vault)
+        with self.subTest("preserve external bytes"):
+            self.assertEqual(self.note.read_bytes(), external)
+        with self.subTest("leave intent pending"):
+            self.assertEqual(journal.pending_intent(self.vault), pending)
+        with self.subTest("no rollback marker"):
+            records = journal._read(journal.journal_path(self.vault))
+            self.assertEqual([record["kind"] for record in records], ["intent"])
+
+    def test_late_conflict_prevents_partial_rollback(self) -> None:
+        first = self._changeset().changes[0]
+        second = self.note.with_name("second.md")
+        second.write_bytes(b"before\n")
+        self._interrupt_before_commit(ChangeSet(
+            actor="test", reason="recover",
+            changes=(first, Change(op="rewrite_doc", doc=second,
+                                   before_text="before\n", after_text="after\n")),
+        ))
+        second.write_bytes(b"external edit\n")
+
+        with vault_mod.file_lock(self.vault), self.subTest("report conflict"):
+            with self.assertRaises(RuntimeError):
+                journal.recover(self.vault)
+        with self.subTest("first file still matches after"):
+            self.assertEqual(self.note.read_bytes(), first.after_text.encode("utf-8"))
+        with self.subTest("second file still has external edit"):
+            self.assertEqual(second.read_bytes(), b"external edit\n")
+
+    def test_apply_blocks_new_intent_when_created_file_was_edited(self) -> None:
+        created = self.note.with_name("created.md")
+        self._interrupt_before_commit(ChangeSet(
+            actor="test", reason="create",
+            changes=(Change(op="rewrite_doc", doc=created,
+                            before_text="", after_text="created\n"),),
+        ))
+        created.write_bytes(b"external edit\n")
+        original = self.note.read_bytes()
+
+        with self.subTest("refuse unrelated write"):
+            with self.assertRaises(RuntimeError):
+                vault_mod.apply(self.vault, self._changeset())
+        with self.subTest("preserve edited creation"):
+            self.assertTrue(created.exists())
+            self.assertEqual(created.read_bytes(), b"external edit\n")
+        with self.subTest("skip unrelated write"):
+            self.assertEqual(self.note.read_bytes(), original)
+        with self.subTest("no rollback or new transaction"):
+            records = journal._read(journal.journal_path(self.vault))
+            self.assertEqual([record["kind"] for record in records], ["intent"])
+
     def test_replayed_recovery_is_idempotent(self) -> None:
-        journal.write_intent(self.vault, self._changeset())
-        self.note.write_text("- 原有事实一条\n- 新增事实\n", encoding="utf-8")
+        self._interrupt_before_commit(self._changeset())
         journal.recover(self.vault)
         report = journal.recover(self.vault)
         self.assertFalse(report["recovered"])  # rollback record closed the intent
@@ -92,10 +154,61 @@ class JournalRecoveryTests(unittest.TestCase):
             changes=(Change(op="rewrite_doc", doc=self.vault / "50-Agent-Context" / "新建笔记.md",
                             before_text="", after_text="- 凭空事实\n"),),
         )
-        journal.write_intent(self.vault, changeset)
-        created = self.vault / "50-Agent-Context" / "新建笔记.md"
-        created.write_text("- 凭空事实\n", encoding="utf-8")  # crash mid-apply
+        self._interrupt_before_commit(changeset)
         journal.recover(self.vault)
+        self.assertFalse(changeset.changes[0].doc.exists())
+
+    def test_recovery_restores_empty_file_and_exact_newlines(self) -> None:
+        empty = self.note.with_name("empty.md")
+        empty.touch()
+        original = "one\r\ntwo\rthree\u2028four\n".encode("utf-8")
+        self.note.write_bytes(original)
+        changeset = ChangeSet(actor="test", reason="recover", changes=(
+            Change(op="rewrite_doc", doc=empty, before_text="", after_text="new\n"),
+            Change(op="rewrite_doc", doc=self.note, before_text=vault_mod.read_maybe(self.note),
+                   after_text="after\n"),
+        ))
+        with mock.patch.object(vault_mod, "_journal_write_commit", side_effect=OSError("commit lost")):
+            with self.assertRaisesRegex(OSError, "commit lost"):
+                vault_mod.apply(self.vault, changeset)
+        self.note.write_bytes(b"after\r\n")
+        with self.assertRaisesRegex(RuntimeError, "journal recovery conflict.*retry"):
+            journal.recover(self.vault)
+        self.assertEqual(empty.read_bytes(), b"new\n")
+        self.assertEqual(self.note.read_bytes(), b"after\r\n")
+        self.note.write_bytes(b"after\n")
+        self.assertEqual(journal.recover(self.vault)["restored"], 2)
+        self.assertEqual(empty.read_bytes(), b"")
+        self.assertEqual(self.note.read_bytes(), original)
+
+    def test_missing_file_does_not_match_empty_after_text(self) -> None:
+        original = self.note.read_bytes()
+        self._interrupt_before_commit(ChangeSet(
+            actor="forgetter", reason="demote",
+            changes=(Change(op="rewrite_doc", doc=self.note,
+                            before_text=vault_mod.read_maybe(self.note), after_text=""),),
+        ))
+        self.note.unlink()
+        with self.assertRaisesRegex(RuntimeError, "journal recovery conflict"):
+            journal.recover(self.vault)
+        self.assertFalse(self.note.exists())
+        self.note.touch()
+        self.assertEqual(journal.recover(self.vault)["restored"], 1)
+        self.assertEqual(self.note.read_bytes(), original)
+
+    def test_legacy_intent_recovers_rewrite_and_creation(self) -> None:
+        created = self.note.with_name("created.md")
+        journal._append({
+            "_path": journal.journal_path(self.vault), "kind": "intent", "seq": 1,
+            "changes": [
+                {"doc": str(self.note), "before_text": "before\n", "after_text": "after\n"},
+                {"doc": str(created), "before_text": "", "after_text": "new\n"},
+            ],
+        })
+        self.note.write_bytes(b"after\n")
+        created.write_bytes(b"new\n")
+        self.assertEqual(journal.recover(self.vault)["restored"], 2)
+        self.assertEqual(self.note.read_bytes(), b"before\n")
         self.assertFalse(created.exists())
 
 
