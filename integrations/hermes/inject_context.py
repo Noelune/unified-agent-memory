@@ -14,7 +14,7 @@ redacted; if the vault is missing it prints nothing to stdout and exits 0
 (a hook must never crash the turn).
 """
 from __future__ import annotations
-from unified_memory.domain.markdown import redact, strip_suffix
+from unified_memory.domain.markdown import SUPERSEDED_HEADING_RE, doc_lines, parse_stamp, redact
 from unified_memory.domain.policy import CANONICAL_DOCS
 from unified_memory.infra.config import resolve_vault
 from unified_memory.infra.console import ensure_utf8_console
@@ -22,6 +22,7 @@ from unified_memory.infra.vault import canonical_dir, ensure_vault
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "core"))
@@ -39,21 +40,34 @@ def _fact_lines(text: str) -> list[str]:
     (写入/来源/使用/有效至) is provenance, not context, so it is removed here.
     """
     out: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith(("- ", "• ", "* ")):
+    for status, bare, _raw in doc_lines(text):
+        if status != "active":
             continue
-        bare = strip_suffix(line[2:].strip())
         if bare and "示例" not in bare and "example" not in bare.lower():
             out.append(bare)
     return out
 
 def _prose_lines(text: str, max_lines: int) -> list[str]:
-    """Fallback for a note that carries its content as prose/table rows."""
+    """Fallback for prose/table rows, excluding historical content."""
     out: list[str] = []
+    active_fact_lines = {
+        raw.strip()
+        for status, _bare, raw in doc_lines(text)
+        if status == "active"
+    }
+    historical = False
+    today = time.strftime("%Y-%m-%d")
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#") or line.startswith(">"):
+        if line.startswith("#"):
+            historical = bool(SUPERSEDED_HEADING_RE.search(line))
+            continue
+        if historical or not line or line.startswith(">"):
+            continue
+        valid_until = parse_stamp(line)[2]
+        if valid_until is not None and valid_until <= today:
+            continue
+        if line.startswith(("- ", "• ", "* ")) and line not in active_fact_lines:
             continue
         out.append(redact(line))
         if len(out) >= max_lines:

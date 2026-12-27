@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import date
 
 # --------------------------------------------------------------------------
 # Secret redaction (never let credential-shaped text reach canonical notes,
@@ -209,7 +210,12 @@ def parse_stamp(line: str) -> tuple[str | None, str, str | None]:
         source = source[2:-2].strip()
     else:
         source = source.strip("[]").strip()
-    return match.group("date"), source, match.groupdict().get("valid_until")
+    valid_until = match.groupdict().get("valid_until")
+    try:
+        date.fromisoformat(valid_until) if valid_until else None
+    except ValueError:
+        valid_until = None
+    return match.group("date"), source, valid_until
 
 
 def source_agent(source: str) -> str:
@@ -385,13 +391,14 @@ def doc_lines(text: str) -> list[tuple[str, str, str]]:
         bare = bare_fact_line(stripped)
         if not bare:
             continue
-        # Bi-temporal versioning: a line carrying ｜有效至 is a historical
-        # version even when it is not physically under a 已取代 heading. That
-        # is how the Hermes promoter records supersession, so it must not stay
-        # searchable as current truth.
+        # Bi-temporal versioning: a line carrying ｜有效至 becomes historical
+        # when the date arrives (the date itself is included). Future dates
+        # remain current until their review window closes.
+        valid_until = parse_stamp(stripped)[2]
         status = (
             "superseded"
-            if SUPERSEDED_HEADING_RE.search(heading) or is_versioned(stripped)
+            if SUPERSEDED_HEADING_RE.search(heading)
+            or (valid_until is not None and valid_until <= time.strftime("%Y-%m-%d"))
             else "active"
         )
         out.append((status, bare, stripped))
