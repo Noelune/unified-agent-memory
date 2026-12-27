@@ -9,13 +9,16 @@ runs them concurrently against one vault and fails if any of them forgets.
 from __future__ import annotations
 
 import ctypes
+import os
+import sys
 import threading
 import time
 import uuid
-import os
-import sys
 from contextlib import contextmanager
+from importlib import import_module
 from pathlib import Path
+
+_guard_api = import_module("msvcrt" if os.name == "nt" else "fcntl")
 
 LOCK_FILE = ".lock"
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -135,12 +138,56 @@ def _wait_notice(lock_path: Path, timeout_s: float, waiting_reported: bool) -> b
     return True
 
 
-def _raise_if_past_deadline(lock_path: Path, deadline: float, timeout_s: float) -> None:
+def _wait_for_retry(lock_path: Path, deadline: float, timeout_s: float, poll_s: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(poll_s, remaining))
     if time.monotonic() >= deadline:
         raise TimeoutError(
             f"could not acquire {lock_path} within {timeout_s}s — another "
             "promoter/writer holds the lock"
         )
+
+
+@contextmanager
+def _handoff_lock(lock_path: Path, deadline: float, timeout_s: float, poll_s: float):
+    """Never unlink the guard: all contenders must lock the same file."""
+    guard_path = lock_path.with_name(lock_path.name + ".guard")
+    guard_fd = os.open(guard_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    _guard_api.locking(guard_fd, _guard_api.LK_NBLCK, 1)
+                else:
+                    _guard_api.flock(guard_fd, _guard_api.LOCK_EX | _guard_api.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError):
+                _wait_for_retry(lock_path, deadline, timeout_s, poll_s)
+        yield
+    finally:
+        os.close(guard_fd)
+
+
+def _try_acquire(lock_path: Path, owner_token: str) -> bool:
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(lock_path, flags)
+    except FileExistsError:
+        try:
+            pid = int(_read_lock_fields(lock_path).get("pid", ""))
+        except (FileNotFoundError, ValueError, UnicodeDecodeError):
+            if not _recover_stale_or_corrupt(lock_path):
+                return False
+        else:
+            if _owner_alive(pid):
+                return False
+            lock_path.unlink(missing_ok=True)
+        fd = os.open(lock_path, flags)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"pid={os.getpid()} token={owner_token}\n")
+        handle.flush()
+    return True
 
 
 @contextmanager
@@ -164,38 +211,27 @@ def file_lock(vault: Path, timeout_s: float = 30.0, poll_s: float = 0.5):
     try:
         while True:
             try:
-                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(f"pid={os.getpid()} token={owner_token}\n")
-                    handle.flush()
-                break
-            except PermissionError:
-                # Windows: another process may be mid create/delete of the lock file;
-                # treat it as transient contention and retry.
-                _raise_if_past_deadline(lock_path, deadline, timeout_s)
-                time.sleep(poll_s)
-                continue
-            except FileExistsError:
-                try:
-                    pid = int(_read_lock_fields(lock_path).  get("pid", "0"))
-                    if not _owner_alive(pid):
-                        lock_path.unlink(missing_ok=True)
-                        continue
-                except (FileNotFoundError, ValueError, UnicodeDecodeError):
-                    if _recover_stale_or_corrupt(lock_path):
-                        continue
-                except FileNotFoundError:
-                    continue
+                with _handoff_lock(lock_path, deadline, timeout_s, poll_s):
+                    if _try_acquire(lock_path, owner_token):
+                        break
                 waiting_reported = _wait_notice(lock_path, timeout_s, waiting_reported)
-                _raise_if_past_deadline(lock_path, deadline, timeout_s)
-                time.sleep(poll_s)
+            except (PermissionError, FileExistsError):
+                pass
+            _wait_for_retry(lock_path, deadline, timeout_s, poll_s)
+        completed = False
         try:
             yield
+            completed = True
         finally:
             try:
-                if _read_lock_fields(lock_path).get("token") == owner_token:
-                    _remove_lock(lock_path)
+                release_deadline = time.monotonic() + timeout_s
+                with _handoff_lock(lock_path, release_deadline, timeout_s, poll_s):
+                    if _read_lock_fields(lock_path).get("token") == owner_token:
+                        _remove_lock(lock_path)
             except (FileNotFoundError, UnicodeDecodeError, PermissionError):
                 pass
+            except TimeoutError:
+                if completed:
+                    raise
     finally:
         thread_lock.release()

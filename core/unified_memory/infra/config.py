@@ -61,17 +61,24 @@ class ConfigError(RuntimeError):
         self.code = code
 
 
-def parse_config(path: Path) -> dict[str, str]:
+def parse_config(path: Path, *, strict: bool = False) -> dict[str, str]:
     """Parse the tiny `key: value` subset used by ~/.unified-memory.yaml."""
+    if not strict and not path.exists():
+        return {}
+    text = path.read_text(encoding="utf-8-sig")
     result: dict[str, str] = {}
-    if not path.exists():
-        return result
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for number, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
-        if not line or ":" not in line:
+        if not line:
             continue
-        key, _, value = line.partition(":")
+        key, sep, value = line.partition(":")
+        if not sep or not key.strip():
+            if strict:
+                raise ConfigError("config-invalid", f"config line {number} is not 'key: value': {path.name}")
+            continue
         result[key.strip()] = value.strip().strip('"').strip("'")
+    if "vault" in result and not result["vault"].strip():
+        raise ConfigError("config-invalid", f"empty vault: {path.name}")
     return result
 
 
@@ -87,19 +94,11 @@ def load_config_strict(path: Path) -> dict[str, str]:
     if not path.is_file():
         raise ConfigError("config-missing", f"config file not found: {path.name}")
     try:
-        text = path.read_bytes().decode("utf-8-sig")
+        return parse_config(path, strict=True)
     except OSError as exc:
         raise ConfigError("config-unreadable", f"config file unreadable: {path.name} ({type(exc).__name__})") from None
     except UnicodeDecodeError:
         raise ConfigError("config-invalid", f"config file is not UTF-8: {path.name}") from None
-    for number, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        key, sep, _value = line.partition(":")
-        if not sep or not key.strip():
-            raise ConfigError("config-invalid", f"config line {number} is not 'key: value': {path.name}")
-    return parse_config(path)
 
 
 def use_config(path: str | Path) -> Path:

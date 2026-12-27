@@ -3,9 +3,8 @@
 
 Every ``infra.vault.apply`` writes one ``intent`` record BEFORE touching any
 file and one ``commit`` record AFTER all files are written. If a process dies
-in between, the next writer's ``recover()`` finds the uncommitted intent and
-rolls every change BACK to ``before_text`` — rollback, not replay, because an
-intent without a commit means nobody promised the new content.
+in between, the next writer's ``recover()`` rolls back only the writes that
+still match the intent. An external edit blocks the entire rollback.
 
 The journal lives OUTSIDE the vault (``~/.unified-memory/journal/<vault-tag>.jsonl``):
 the vault syncs through OneDrive and a synced journal would race its own
@@ -17,7 +16,7 @@ that is why this module is on the architecture test's WRITES_OK list (the B0
 comment reserved the seat). Lines:
 
   {"seq": n, "kind": "intent", "at": ..., "actor": ..., "reason": ...,
-   "changes": [{"op", "doc", "before_text", "after_text"}, ...]}
+   "changes": [{"op", "doc", "before_exists", "before_text", "after_text"}, ...]}
   {"seq": n, "kind": "commit", "at": ..., "intent_seq": n}
   {"seq": n, "kind": "rollback", "at": ..., "intent_seq": n, "restored": n}
 
@@ -71,7 +70,7 @@ def _read(path: Path) -> list[dict]:
     if not path.exists():
         return []
     records: list[dict] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -86,10 +85,28 @@ def _next_seq(records: list[dict]) -> int:
     return (records[-1]["seq"] + 1) if records else 1
 
 
-def write_intent(vault: Path, changeset) -> int:
+def _read_exact(doc: Path) -> str | None:
+    try:
+        return doc.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def snapshot(changeset) -> dict[Path, str | None]:
+    """Capture the pre-write state without collapsing missing files or newlines."""
+    return {change.doc: _read_exact(change.doc) for change in changeset.changes}
+
+
+def write_intent(vault: Path, changeset, *, before: dict[Path, str | None] | None = None) -> int:
     """Record the planned changes BEFORE any file is touched. Returns its seq."""
     path = journal_path(vault)
     records = _read(path)
+    if records and records[-1].get("kind") == "intent":
+        raise RuntimeError(
+            f"pending journal intent {records[-1]['seq']} in {path}; recover it before retrying"
+        )
+    if before is None:
+        before = snapshot(changeset)
     record = {
         "seq": _next_seq(records),
         "kind": "intent",
@@ -100,10 +117,12 @@ def write_intent(vault: Path, changeset) -> int:
             {
                 "op": change.op,
                 "doc": str(change.doc),
-                "before_text": change.before_text,
+                "before_exists": before[change.doc] is not None,
+                "before_text": before[change.doc] or "",
                 "after_text": change.after_text,
             }
             for change in changeset.changes
+            if change.before_text != change.after_text
         ],
         "_path": path,
     }
@@ -154,28 +173,47 @@ def _restore(doc: Path, text: str) -> None:
 def recover(vault: Path) -> dict:
     """Roll back an uncommitted intent. Call under the vault lock.
 
-    For every change in the pending intent, the file is restored to
-    ``before_text`` unless it already matches. ``current == after_text`` is the
-    crash-mid-apply case — the intent was never committed, so the planned
-    "after" has no authority and is undone like every other divergence. A
-    change whose file is missing and whose ``before_text`` is empty (a planned
-    creation) is rolled back by removing the file.
+    Preflight every path before undoing any write. Legacy intents used an
+    empty before_text for absence and read existing notes with universal
+    newlines. Only an exact after_text match authorizes a rewrite or unlink.
     """
     intent = pending_intent(vault)
     if intent is None:
         return {"recovered": False, "restored": 0}
-    restored = 0
-    for change in intent.get("changes", []):
+    undo: list[tuple[Path, str | None]] = []
+    conflicts: list[str] = []
+    for change in intent["changes"]:
         doc = Path(change["doc"])
-        current = doc.read_text(encoding="utf-8") if doc.exists() else ""
-        if current == change["before_text"]:
-            continue
         before = change["before_text"]
-        if before:
-            _restore(doc, before)
+        if not change.get("before_exists", bool(before)):
+            before = None
+        try:
+            current = _read_exact(doc)
+        except (UnicodeDecodeError, IsADirectoryError):
+            conflicts.append(str(doc))
+            continue
+        if current == before:
+            continue
+        if ("before_exists" not in change and current is not None
+                and current.replace("\r\n", "\n").replace("\r", "\n") == change["before_text"]):
+            continue
+        if current is not None and current == change.get("after_text"):
+            undo.append((doc, before))
         else:
+            conflicts.append(str(doc))
+    if conflicts:
+        raise RuntimeError(
+            f"journal recovery conflict: intent {intent['seq']} in {journal_path(vault)} remains pending; "
+            f"no files changed. Back up external edits to {', '.join(conflicts)}. "
+            "Manually restore each path to its exact recorded before or after state "
+            "(including absence for a new file), retry the command, then merge the saved edits."
+        )
+    for doc, before in undo:
+        if before is None:
             doc.unlink(missing_ok=True)
-        restored += 1
+        else:
+            _restore(doc, before)
+    restored = len(undo)
     path = journal_path(vault)
     records = _read(path)
     _append({

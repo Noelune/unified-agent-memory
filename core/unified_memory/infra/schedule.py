@@ -135,7 +135,7 @@ def _register_posix(spec: JobSpec, vault: Path) -> None:
     prefix = f"PYTHONPATH={shlex_quote(core)} " if core else ""
     flags = " ".join(spec.flags)
     line = (
-        f"{spec.cron_expr} {prefix}{Path(sys.executable).resolve()} -m {spec.module} {flags} "
+        f"{spec.cron_expr} {prefix}{shlex_quote(Path(sys.executable).resolve())} -m {spec.module} {flags} "
         f"--vault {shlex_quote(vault)} >> {shlex_quote(vault / spec.log_name)} 2>&1"
     )
     crontab_path = Path.home() / ".crontab"

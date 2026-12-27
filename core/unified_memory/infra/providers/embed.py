@@ -40,7 +40,7 @@ from ..store import (
     update_index,
     vector_search_rows,
 )
-from ...domain.markdown import cjk_tokens
+from ...domain.markdown import cjk_tokens, looks_like_credential, redact
 
 EMBED_URL = "https://api.siliconflow.cn/v1/embeddings"
 EMBED_MODEL = "Qwen/Qwen3-Embedding-4B"
@@ -143,6 +143,14 @@ def configured() -> bool:
     return bool(get_api_key())
 
 
+def _can_embed(text: str) -> bool:
+    return (
+        len((text or "").strip()) >= MIN_TEXT_LEN
+        and not looks_like_credential(text)
+        and redact(text) == text
+    )
+
+
 def _request_body(texts: list[str]) -> bytes:
     payload = {
         "model": EMBED_MODEL,
@@ -154,15 +162,14 @@ def _request_body(texts: list[str]) -> bytes:
 
 
 def embed_texts(texts: list[str], timeout_s: float = TIMEOUT_S) -> list[list[float]] | None:
-    """Embed ``texts`` (≤32) in one call. Returns a list of float vectors, or
-    None on any failure (missing key, open circuit, network error, HTTP error,
-    bad JSON).
+    """Embed eligible texts (≤32) in input order, skipping short or sensitive
+    inputs. Return None if none qualify or the provider is unavailable.
 
     ``timeout_s`` defaults to the batch budget; the recall hot path passes the
     much shorter ``QUERY_TIMEOUT_S`` so a slow provider degrades the result set
     instead of stalling the turn.
     """
-    texts = [t for t in texts if t and len(t.strip()) >= MIN_TEXT_LEN]
+    texts = [text for text in texts if _can_embed(text)]
     if not texts:
         return None
     if circuit_open():
@@ -254,18 +261,20 @@ def embed_missing(vault: Path, limit: int = 400, update: bool = True) -> dict:
         return {"ok": False, "embedded": 0, "total": 0, "reason": "no SiliconFlow API key (set SILICONFLOW_API_KEY or ~/.unified-memory/secrets.yaml)"}
     if update:
         update_index(vault)  # self-healing: memories must exist before we embed
-    rows = pending_vector_rows(vault, limit)
+    pending = pending_vector_rows(vault, limit)
+    rows = [row for row in pending if _can_embed(row["line"])]
     if not rows:
-        return {"ok": True, "embedded": 0, "total": 0, "reason": "all memory lines already embedded"}
+        reason = "no eligible memory lines" if pending else "all memory lines already embedded"
+        return {"ok": True, "embedded": 0, "total": len(pending), "reason": reason}
     vectors: list[list[float]] = []
     for start in range(0, len(rows), BATCH_SIZE):
         batch = rows[start : start + BATCH_SIZE]
         result = embed_texts([r["line"] for r in batch])
-        if result is None:
-            return {"ok": False, "embedded": start, "total": len(rows), "reason": "embedding provider failed mid-batch"}
+        if result is None or len(result) != len(batch):
+            return {"ok": False, "embedded": start, "total": len(pending), "reason": "embedding provider failed mid-batch"}
         vectors.extend(result)
     save_vectors(vault, [(row["id"], vector_to_blob(vec)) for row, vec in zip(rows, vectors)])
-    return {"ok": True, "embedded": len(rows), "total": len(rows), "reason": ""}
+    return {"ok": True, "embedded": len(rows), "total": len(pending), "reason": ""}
 
 
 QUERY_CACHE_TTL_DAYS = 7
@@ -302,6 +311,8 @@ def embed_query_cached(vault: Path, text: str) -> list[float] | None:
     failure simply falls through to the provider. Only a successful provider
     response is stored, so an outage never poisons the cache.
     """
+    if not _can_embed(text):
+        return None
     key = _cache_key(text)
     try:
         cached = query_cache_get(vault, key)
