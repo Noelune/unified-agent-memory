@@ -135,7 +135,7 @@ class ClaudeHookWiringTest(unittest.TestCase):
             queue = hookstate.queue_path(self.vault)
         self.assertTrue(queue.exists())
         entry_line = json.loads(queue.read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(entry_line["path"], str(transcript))
+        self.assertEqual(entry_line["path"], str(transcript.resolve()))
 
     def test_session_end_missing_transcript_stays_silent(self):
         payload = {"session_id": "cc-1", "transcript_path": "/no/such/file.jsonl", "source": "clear"}

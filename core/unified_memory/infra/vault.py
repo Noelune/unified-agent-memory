@@ -428,7 +428,7 @@ def unindexed_notes(vault: Path) -> dict:
             continue
         if top == AGENT_CONTEXT and len(parts) > 1 and parts[1] in NON_INDEXED_AREAS:
             continue
-        unindexed.append(str(p.relative_to(vault)))
+        unindexed.append(p.relative_to(vault).as_posix())
     return {"count": len(unindexed), "files": unindexed[:20]}
 
 

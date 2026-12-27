@@ -134,7 +134,7 @@ def _refused(choice: str, reason: str) -> dict:
 
 
 def _rel(vault: Path, path: Path) -> str:
-    return str(path.relative_to(vault)) if path.is_relative_to(vault) else str(path)
+    return path.relative_to(vault).as_posix() if path.is_relative_to(vault) else str(path)
 
 
 def _queue_entry_gone(vault: Path, entry: dict) -> bool:

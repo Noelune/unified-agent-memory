@@ -216,8 +216,32 @@ class SessionEndTest(HookEnv):
         self.assertEqual(entry["source"], "clear")
         self.assertEqual(entry["session_id"], "sess-9")
         self.assertEqual(entry["vault_id"], hookstate.vault_id(self.vault))
-        self.assertEqual(entry["path"], str(transcript))
+        self.assertEqual(entry["path"], str(transcript.resolve()))
         self.assertIn("ts", entry)
+
+    def test_queue_append_resolves_symlinked_transcript_parent(self):
+        real_transcript = self.state / "t.jsonl"
+        real_transcript.write_text('{"type":"user"}\n', encoding="utf-8")
+        alias_dir = self.state.parent / f"{self.state.name}-alias"
+        try:
+            alias_dir.symlink_to(self.state, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            self.skipTest("directory symlinks are unavailable")
+        try:
+            transcript = alias_dir / real_transcript.name
+            payload = {
+                "session_id": "sess-symlink",
+                "transcript_path": str(transcript),
+                "source": "clear",
+                "hook_event_name": "SessionEnd",
+            }
+            self.assertEqual(mh.handle("session-end", payload, json.dumps(payload)), "")
+            lines = hookstate.queue_path(self.vault).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            entry = json.loads(lines[0])
+            self.assertEqual(entry["path"], str(transcript.resolve()))
+        finally:
+            alias_dir.unlink(missing_ok=True)
 
     def test_missing_transcript_is_silent(self):
         text = mh.handle("session-end", {"session_id": "x", "transcript_path": ""}, "")

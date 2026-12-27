@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import threading
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory import memory as mem_mod, promoter
@@ -10,6 +10,29 @@ from unified_memory.app.govern.queue import append_conflict, read_conflicts, rem
 from unified_memory.domain.conflict import similarity
 from unified_memory.infra.lock import file_lock
 from unified_memory.infra.vault import canonical_dir, canonical_path, read_maybe, situation_dir
+
+class GovernancePathTest(unittest.TestCase):
+    def test_review_entry_uses_posix_relative_target(self):
+        from unified_memory.app.govern.review import _entry
+
+        vault = PureWindowsPath("C:/vault")
+        target = vault / "notes" / "nested" / "ui.md"
+        entry = _entry(vault, "fact", "ui", target, "source.md")
+        self.assertEqual(entry["target"], "notes/nested/ui.md")
+        self.assertNotIn("\\", entry["target"])
+        outside = PureWindowsPath("C:/other/ui.md")
+        self.assertEqual(_entry(vault, "fact", "ui", outside, "source.md")["target"], str(outside))
+
+    def test_decide_rel_uses_posix_relative_path(self):
+        from unified_memory.app.govern.decide import _rel
+
+        vault = PureWindowsPath("C:/vault")
+        note_rel = _rel(vault, vault / "notes" / "nested" / "ui.md")
+        self.assertEqual(note_rel, "notes/nested/ui.md")
+        self.assertNotIn("\\", note_rel)
+        outside = PureWindowsPath("C:/other/ui.md")
+        self.assertEqual(_rel(vault, outside), str(outside))
+
 
 class PromoterTest(unittest.TestCase):
     def setUp(self):
