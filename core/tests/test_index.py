@@ -819,7 +819,7 @@ class DocFallbackTest(unittest.TestCase):
         # so the answer is "no result", not "here is the note".
         self._write("env", "\n## 已取代\n- zqxwv-portal retired on 2026-07-01\n")
         update_index(self.vault)
-        result = fts_search(self.vault, "zqxwv", 5)
+        result = fts_search(self.vault, "zqxwv", 5, include_inactive=False)
         self.assertEqual(result["results"], [], "a retired value was returned as a hit")
 
     def test_snippet_comes_from_the_active_line(self):

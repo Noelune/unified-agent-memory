@@ -370,7 +370,13 @@ def update_index(vault: Path, verbose: bool = False, *, force: bool = False) -> 
 # --------------------------------------------------------------------------
 
 
-def _doc_match(path: Path, query: str, *, paths: NotePaths | None = None) -> tuple[str, str] | None:
+def _doc_match(
+    path: Path,
+    query: str,
+    *,
+    paths: NotePaths | None = None,
+    include_inactive: bool = False,
+) -> tuple[str, str] | None:
     """Best active evidence for a whole-document hit: (snippet, kind) or None.
 
     The doc-level FTS table (and the substring scan below) index the *whole*
@@ -394,7 +400,10 @@ def _doc_match(path: Path, query: str, *, paths: NotePaths | None = None) -> tup
     except OSError:
         return None
     keywords = [kw for kw in re.split(r"[\s,，]+", query.lower()) if kw]
-    facts = [raw for status, _bare, raw in doc_lines(text) if status == "active"]
+    facts = [
+        raw for status, _bare, raw in doc_lines(text)
+        if include_inactive or status == "active"
+    ]
     # All terms on one line is the strongest evidence — quote that line.
     for raw in facts:
         if all(kw in raw.lower() for kw in keywords):
@@ -412,17 +421,24 @@ def _doc_match(path: Path, query: str, *, paths: NotePaths | None = None) -> tup
     return None
 
 
-def _fts_fallback(vault: Path, query: str, limit: int) -> list[dict]:
-    """Doc-level FTS hits resolved back to active lines; keyword scan last.
+def _fts_fallback(
+    vault: Path,
+    query: str,
+    limit: int,
+    *,
+    include_inactive: bool = False,
+) -> list[dict]:
+    """Doc-level FTS hits resolved back to eligible lines; keyword scan last.
 
     Line-level streams supply both the document and the matched line; doc-level
-    FTS remains the fallback when no line matches — resolved to an active line
-    by ``_doc_match`` so history never leaks into results.
+    FTS remains the fallback when no line matches — resolved by ``_doc_match``
+    so callers can choose whether history is eligible.
     """
     paths = NotePaths(vault)
     conn = get_conn(vault)
     results: list[dict] = []
     try:
+        fts_candidates: list[tuple[Path, str]] = []
         if _fts_supported(conn):
             try:
                 rows = conn.execute(
@@ -432,32 +448,17 @@ def _fts_fallback(vault: Path, query: str, limit: int) -> list[dict]:
                 ).fetchall()
             except sqlite3.Error:
                 rows = []
-            for row in rows:
-                hit = _doc_match(Path(row["path"]), query, paths=paths)
-                if hit is None:
-                    continue
-                snippet, kind = hit
-                results.append(
-                    {
-                        "doc": redact(Path(row["path"]).name),
-                        "title": redact(row["title"]),
-                        "snippet": redact(snippet),
-                        "query": query,
-                        "match": kind,
-                    }
-                )
-                if len(results) >= limit:
-                    break
-        if not results:
-            for path in indexed_files(vault):
-                hit = _doc_match(path, query, paths=paths)
+            fts_candidates = [(Path(row["path"]), row["title"]) for row in rows]
+        for candidates in (fts_candidates, [(path, path.stem) for path in indexed_files(vault)]):
+            for path, title in candidates:
+                hit = _doc_match(path, query, paths=paths, include_inactive=include_inactive)
                 if hit is None:
                     continue
                 snippet, kind = hit
                 results.append(
                     {
                         "doc": redact(path.name),
-                        "title": redact(path.stem),
+                        "title": redact(title),
                         "snippet": redact(snippet),
                         "query": query,
                         "match": kind,
@@ -465,20 +466,29 @@ def _fts_fallback(vault: Path, query: str, limit: int) -> list[dict]:
                 )
                 if len(results) >= limit:
                     break
+            if results:
+                break
         return results
     finally:
         conn.close()
 
 
-def fts_search(vault: Path, query: str, limit: int) -> dict:
+def fts_search(
+    vault: Path,
+    query: str,
+    limit: int,
+    *,
+    include_inactive: bool = True,
+) -> dict:
     """Document search with the best matching fact line as the snippet.
 
     The old path returned doc-level FTS hits whose ``snippet(fts, content)``
     was empty whenever the match landed on the title (and returned nothing at
     all for Chinese), so callers saw a bare list of file names. Line-level
     streams now supply both the document and the matched line; doc-level FTS
-    remains the fallback when no line matches — resolved back to an active
-    line by ``_doc_match`` so history never leaks into results.
+    remains the fallback when no line matches — resolved by ``_doc_match``.
+    Manual search includes retained historical lines; automatic recall uses
+    ``lexical_search`` directly and keeps its active-only default.
     """
     update_index(vault)  # self-healing: ensure the derived db is fresh
     results: list[dict] = []
@@ -503,7 +513,9 @@ def fts_search(vault: Path, query: str, limit: int) -> dict:
                 return
 
     try:
-        add(lexical_search(vault, query, limit=limit * 2))
+        add(lexical_search(
+            vault, query, limit=limit * 2, include_inactive=include_inactive,
+        ))
     except sqlite3.Error:
         pass
     if results:
@@ -515,7 +527,9 @@ def fts_search(vault: Path, query: str, limit: int) -> dict:
             "index": str(index_db_for(vault)),
         }
 
-    results = _fts_fallback(vault, query, limit)
+    results = _fts_fallback(
+        vault, query, limit, include_inactive=include_inactive,
+    )
     return {"ok": True, "query": query, "count": len(results), "results": results, "index": str(index_db_for(vault))}
 
 
@@ -532,8 +546,14 @@ def _fts_or_query(text: str) -> str:
     return " OR ".join(f'"{t}"' for t in cjk_tokens(text))
 
 
-def lexical_search(vault: Path, query: str, limit: int = 20) -> list[dict]:
-    """Rank active memory lines lexically (BM25 over fts_lex).
+def lexical_search(
+    vault: Path,
+    query: str,
+    limit: int = 20,
+    *,
+    include_inactive: bool = False,
+) -> list[dict]:
+    """Rank eligible memory lines lexically (BM25 over fts_lex).
 
     Every query token is quoted before MATCH, so punctuation in the query
     cannot turn into FTS5 syntax; the whole expression is bound as a
@@ -550,8 +570,9 @@ def lexical_search(vault: Path, query: str, limit: int = 20) -> list[dict]:
                 rows = conn.execute(
                     "SELECT m.id, m.doc, m.line, m.type, m.importance, m.source_agent, "
                     "rank AS rnk FROM fts_lex f JOIN memories m ON m.id = f.memory_id "
-                    "WHERE fts_lex MATCH ? AND m.status = 'active' ORDER BY rank LIMIT ?",
-                    (match, limit),
+                    "WHERE fts_lex MATCH ? AND (? OR m.status = 'active') "
+                    "ORDER BY rank LIMIT ?",
+                    (match, include_inactive, limit),
                 ).fetchall()
                 if rows:
                     return [dict(r) for r in rows]
@@ -563,7 +584,9 @@ def lexical_search(vault: Path, query: str, limit: int = 20) -> list[dict]:
             return []
         results = []
         for row in conn.execute(
-            "SELECT id, doc, line, type, importance, source_agent FROM memories WHERE status = 'active'"
+            "SELECT id, doc, line, type, importance, source_agent FROM memories "
+            "WHERE ? OR status = 'active'",
+            (include_inactive,),
         ).fetchall():
             if all(kw.lower() in row["line"].lower() for kw in keywords):
                 results.append(dict(row))

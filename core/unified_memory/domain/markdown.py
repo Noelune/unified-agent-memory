@@ -385,13 +385,14 @@ def doc_lines(text: str) -> list[tuple[str, str, str]]:
         bare = bare_fact_line(stripped)
         if not bare:
             continue
-        # Bi-temporal versioning: a line carrying ｜有效至 is a historical
-        # version even when it is not physically under a 已取代 heading. That
-        # is how the Hermes promoter records supersession, so it must not stay
-        # searchable as current truth.
+        # Bi-temporal versioning: a line carrying ｜有效至 becomes historical
+        # when the date arrives (the date itself is included). Future dates
+        # remain current until their review window closes.
+        valid_until = parse_stamp(stripped)[2]
         status = (
             "superseded"
-            if SUPERSEDED_HEADING_RE.search(heading) or is_versioned(stripped)
+            if SUPERSEDED_HEADING_RE.search(heading)
+            or (valid_until is not None and valid_until <= time.strftime("%Y-%m-%d"))
             else "active"
         )
         out.append((status, bare, stripped))

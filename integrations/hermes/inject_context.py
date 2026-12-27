@@ -14,7 +14,7 @@ redacted; if the vault is missing it prints nothing to stdout and exits 0
 (a hook must never crash the turn).
 """
 from __future__ import annotations
-from unified_memory.domain.markdown import redact, strip_suffix
+from unified_memory.domain.markdown import doc_lines, redact
 from unified_memory.domain.policy import CANONICAL_DOCS
 from unified_memory.infra.config import resolve_vault
 from unified_memory.infra.console import ensure_utf8_console
@@ -39,11 +39,9 @@ def _fact_lines(text: str) -> list[str]:
     (写入/来源/使用/有效至) is provenance, not context, so it is removed here.
     """
     out: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith(("- ", "• ", "* ")):
+    for status, bare, _raw in doc_lines(text):
+        if status != "active":
             continue
-        bare = strip_suffix(line[2:].strip())
         if bare and "示例" not in bare and "example" not in bare.lower():
             out.append(bare)
     return out
