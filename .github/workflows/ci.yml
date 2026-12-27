@@ -26,7 +26,7 @@ jobs:
         run: python -m unittest discover -s setup/tests -v
 
   js:
-    name: JS checks (typecheck / drift / sync / vitest / build / contracts / audit)
+    name: JS checks (typecheck / drift / sync / vitest / build / contracts / Python template drift / audit)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +34,9 @@ jobs:
         with:
           node-version: "26.15.0"
           cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"           
       - name: Install
         run: npm ci
       - name: Typecheck
@@ -55,6 +58,8 @@ jobs:
       # executed by nothing at all, and seven of them were silently red.
       - name: Built-artifact contract tests
         run: npm run test:node
+      - name: Python template drift check
+        run: npm run drift:python
       - name: Package audit
         run: npm run audit:package
 
