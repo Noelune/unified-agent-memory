@@ -125,10 +125,11 @@ class ShadowDryRunTest(unittest.TestCase):
         entries["core_promoter_review"] = {"exit": review.returncode, "writes": review_writes}
 
         core_base, core_run, core_writes = self.core_module("core_run", "unified_memory.catchup", "--json")
-        promoted = re.search(r"auto-promoted (\d+) fact", core_run.stdout)
+        self.assertEqual(core_run.returncode, 0, core_run.stderr)
+        promotion = json.loads(core_run.stdout)["jobs"]["promote"]
         entries["core_catchup_run"] = {
-            "exit": core_run.returncode, "promoted": int(promoted.group(1)) if promoted else 0,
-            "conflict_warning": bool(re.search(r"conflict\(s\) queued", core_run.stdout)),
+            "exit": core_run.returncode, "promoted": promotion["promoted"],
+            "conflict_warning": bool(promotion["conflicts"]),
             "writes": [w for w in core_writes if w.startswith("vault/")],
         }
 
@@ -239,7 +240,7 @@ class ShadowDryRunTest(unittest.TestCase):
             {"item": "launcher --run 与 core catchup.run", "class": "阻止切换",
              "evidence": f"屏蔽回填随机块 id 后仍不同的文件 {launcher_vs_catchup}；"
                          f"launcher non_goals={entries['launcher_run']['non_goals']}",
-             "note": "catchup.run 另跑回填/队列摘要/漂移校验，且不论 auto_promote 结果都重新盖章；"
+             "note": "catchup.run 另跑回填/队列摘要/漂移校验；"
                      "P2 launcher 不跑也不验证这些。DSH 降级为只读后它们无人调度，切换前需决定去向"},
             {"item": "Hermes cron 附带职责", "class": "需要 P3",
              "evidence": "cron wrapper 另含 TDAI 网关保活、OpenClaw pull/ack/publish、--repair-existing、"

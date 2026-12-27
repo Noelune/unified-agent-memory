@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -197,7 +198,7 @@ def handoff_unclassified(
     target = canonical_dir(vault) / UNCLASSIFIED_FACT_REL
     today = time.strftime("%Y-%m-%d")
 
-    def _run_locked() -> dict:
+    with nullcontext() if dry_run else file_lock(vault):
         # Text left behind by a write whose journal commit never landed is
         # not a fact: recover it before dedup, or (dry-run) read past it.
         if dry_run:
@@ -281,9 +282,6 @@ def handoff_unclassified(
             "changed": changed,
             "dry_run": bool(dry_run),
         }
-
-    with file_lock(vault):
-        return _run_locked()
 
 
 def partition_for_archive(

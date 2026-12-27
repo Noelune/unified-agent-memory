@@ -8,6 +8,7 @@ and infra.vault (indexed_files).
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
 import time
@@ -22,7 +23,8 @@ from ...domain.markdown import (
     redact,
 )
 from ...domain.policy import classify_type, salience_for
-from ..vault import indexed_files
+from ..config import resolve_vault
+from ..vault import NotePaths, indexed_files
 from .schema import get_conn, index_db_for
 
 
@@ -179,6 +181,13 @@ def _insert_doc_rows(conn: sqlite3.Connection, records: list[tuple]) -> None:
         )
 
 
+_VERIFY_INTERVAL_S = 24 * 60 * 60
+
+
+class _ScanChanged(RuntimeError):
+    retryable = True
+
+
 def update_memories(conn: sqlite3.Connection, vault: Path, sweep_orphans: bool = False) -> int:
     """Re-parse canonical notes into memories/embeddings records.
 
@@ -189,37 +198,85 @@ def update_memories(conn: sqlite3.Connection, vault: Path, sweep_orphans: bool =
     forgettable again). Embeddings for unchanged lines are kept too, so an
     edit no longer forces a paid re-embed of the whole note.
     """
-    current_paths: set[str] = set()
-    changed = 0
-    now = time.strftime("%Y-%m-%dT%H:%M:%S")
-    for path in indexed_files(vault):
-        rel = str(path)
-        current_paths.add(rel)
-        raw = path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        row = conn.execute("SELECT digest FROM docs WHERE path = ?", (rel,)).fetchone()
-        if row and row[0] == digest:
-            continue
-        text = redact(raw.decode("utf-8", errors="replace"))
-        title = redact(path.stem)
-        conn.execute(
-            "INSERT OR REPLACE INTO docs (path, digest, title) VALUES (?, ?, ?)",
-            (rel, digest, title),
-        )
-        conn.execute("DELETE FROM fts WHERE path = ?", (rel,))
-        conn.execute("INSERT INTO fts (path, title, content) VALUES (?, ?, ?)", (rel, title, text))
-
-        _rebuild_doc_rows(conn, rel, text, now)
-        changed += 1
-    _remove_stale_docs(conn, current_paths)
-    if sweep_orphans:
-        _sweep_orphan_rows(conn, current_paths)
+    changed, _ = _IndexScan(vault).refresh(conn, sweep_orphans, backfill=False)
     return changed
 
 
+class _IndexScan:
+    def __init__(self, vault: Path):
+        self.vault = vault
+        self.paths = NotePaths(vault)
+
+    def _file_versions(self) -> dict[Path, tuple[int, ...]]:
+        files = {}
+        for path in indexed_files(self.vault):
+            target = self.paths.resolve(path, indexed=True)
+            if target is None:
+                continue
+            info = target.stat()
+            files[path] = (
+                getattr(info, "st_dev", 0) or 0, getattr(info, "st_ino", 0) or 0, info.st_size,
+                getattr(info, "st_mtime_ns", 0) or 0, getattr(info, "st_ctime_ns", 0) or 0,
+            )
+        return files
+
+    def refresh(
+        self, conn: sqlite3.Connection, sweep_orphans: bool, *, backfill: bool, force: bool = False,
+    ) -> tuple[int, int]:
+        """Trust only a stable identity with a subsecond POSIX change time, not a creation time."""
+        versions = self._file_versions()
+        current_paths = {str(path) for path in versions}
+        changed = 0
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        checked_at = int(time.time())
+        for path, version in versions.items():
+            rel = str(path)
+            device, inode, size, mtime_ns, ctime_ns = version
+            reliable = (
+                os.name == "posix" and device > 0 and inode > 0 and size >= 0
+                and mtime_ns > 0 and ctime_ns > 0 and ctime_ns % 1_000_000_000 != 0
+            )
+            row = conn.execute(
+                "SELECT d.digest, v.version FROM docs d LEFT JOIN doc_versions v "
+                "ON v.path = d.path AND v.digest = d.digest AND v.verified_at > ? AND v.verified_at <= ? "
+                "WHERE d.path = ?", (checked_at - _VERIFY_INTERVAL_S, checked_at, rel),
+            ).fetchone()
+            if not force and reliable and row and row["version"] == str(version):
+                continue
+            target = self.paths.resolve(path, indexed=True)
+            if target is None:
+                raise _ScanChanged("note no longer eligible during index scan; retry")
+            raw = target.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if reliable:
+                conn.execute(
+                    "INSERT OR REPLACE INTO doc_versions (path, digest, version, verified_at) VALUES (?, ?, ?, ?)",
+                    (rel, digest, str(version), checked_at),
+                )
+            if row and row["digest"] == digest:
+                continue
+            text = redact(raw.decode("utf-8", errors="replace"))
+            title = redact(path.stem)
+            conn.execute(
+                "INSERT OR REPLACE INTO docs (path, digest, title) VALUES (?, ?, ?)",
+                (rel, digest, title),
+            )
+            conn.execute("DELETE FROM fts WHERE path = ?", (rel,))
+            conn.execute("INSERT INTO fts (path, title, content) VALUES (?, ?, ?)", (rel, title, text))
+
+            _rebuild_doc_rows(conn, rel, text, now)
+            changed += 1
+        _remove_stale_docs(conn, current_paths)
+        if sweep_orphans:
+            _sweep_orphan_rows(conn, current_paths)
+        backed = _backfill_fts_lex(conn) if backfill else 0
+        if versions != self._file_versions():
+            raise _ScanChanged("vault changed during index scan; retry")
+        return changed, backed
+
+
 def _remove_stale_docs(conn: sqlite3.Connection, current_paths: set[str]) -> None:
-    """Delete rows for notes deleted from the vault."""
-    # Remove stale docs (deleted from the vault).
+    """Remove notes no longer eligible for indexing or successfully read."""
     stale = [
         row["path"]
         for row in conn.execute("SELECT path FROM docs").fetchall()
@@ -231,6 +288,7 @@ def _remove_stale_docs(conn: sqlite3.Connection, current_paths: set[str]) -> Non
             _fts_lex_delete(conn, mid)
             conn.execute("DELETE FROM embeddings WHERE memory_id = ?", (mid,))
         conn.execute("DELETE FROM docs WHERE path = ?", (old,))
+        conn.execute("DELETE FROM doc_versions WHERE path = ?", (old,))
         conn.execute("DELETE FROM fts WHERE path = ?", (old,))
         conn.execute("DELETE FROM memories WHERE doc = ?", (old,))
 
@@ -267,6 +325,8 @@ def _ensure_logic_version(conn: sqlite3.Connection) -> bool:
     # Clearing docs forces update_memories to re-parse every note. Memory ids
     # are content-derived, so access counts and vectors survive the rebuild.
     conn.execute("DELETE FROM docs")
+    conn.execute("DELETE FROM doc_versions")
+    conn.execute("DELETE FROM fts")
     conn.execute(
         "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('logic_version', ?)",
         (INDEX_LOGIC_VERSION,),
@@ -274,20 +334,25 @@ def _ensure_logic_version(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def update_index(vault: Path, verbose: bool = False) -> dict:
+def update_index(vault: Path, verbose: bool = False, *, force: bool = False) -> dict:
     """Incrementally rebuild the memory database from the vault.
 
+    Set force=True to verify every digest regardless of cached file versions.
     Returns {"changed_docs": int, "fts": bool, "lexical_backfilled": int}.
     Embeddings are enriched separately by `embed_missing`.
     """
     conn = get_conn(vault)
     try:
         fts_ok = _fts_supported(conn)
-        logic_reset = _ensure_logic_version(conn)
-        changed = update_memories(conn, vault, sweep_orphans=logic_reset)
-        # Existing databases skip every unchanged note above, so fill the
-        # lexical table from memories (no-op afterwards).
-        backed = _backfill_fts_lex(conn)
+        for _ in range(3):
+            try:
+                logic_reset = _ensure_logic_version(conn)
+                changed, backed = _IndexScan(vault).refresh(conn, logic_reset, backfill=True, force=force)
+                break
+            except (_ScanChanged, FileNotFoundError, NotADirectoryError, IsADirectoryError):
+                conn.rollback()
+        else:
+            raise _ScanChanged("vault kept changing during index scan; retry")
         conn.commit()
         if verbose:
             print(f"index: {index_db_for(vault)} (docs changed {changed}, fts5={'yes' if fts_ok else 'no'})")
@@ -305,7 +370,7 @@ def update_index(vault: Path, verbose: bool = False) -> dict:
 # --------------------------------------------------------------------------
 
 
-def _doc_match(path: Path, query: str) -> tuple[str, str] | None:
+def _doc_match(path: Path, query: str, *, paths: NotePaths | None = None) -> tuple[str, str] | None:
     """Best active evidence for a whole-document hit: (snippet, kind) or None.
 
     The doc-level FTS table (and the substring scan below) index the *whole*
@@ -319,8 +384,13 @@ def _doc_match(path: Path, query: str) -> tuple[str, str] | None:
                      quote its first active fact as context
       None           history-only match             — not an answer
     """
+    if paths is None:
+        paths = NotePaths(resolve_vault())
+    target = paths.resolve(path, indexed=True)
+    if target is None:
+        return None
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = target.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     keywords = [kw for kw in re.split(r"[\s,，]+", query.lower()) if kw]
@@ -349,6 +419,7 @@ def _fts_fallback(vault: Path, query: str, limit: int) -> list[dict]:
     FTS remains the fallback when no line matches — resolved to an active line
     by ``_doc_match`` so history never leaks into results.
     """
+    paths = NotePaths(vault)
     conn = get_conn(vault)
     results: list[dict] = []
     try:
@@ -362,7 +433,7 @@ def _fts_fallback(vault: Path, query: str, limit: int) -> list[dict]:
             except sqlite3.Error:
                 rows = []
             for row in rows:
-                hit = _doc_match(Path(row["path"]), query)
+                hit = _doc_match(Path(row["path"]), query, paths=paths)
                 if hit is None:
                     continue
                 snippet, kind = hit
@@ -378,9 +449,8 @@ def _fts_fallback(vault: Path, query: str, limit: int) -> list[dict]:
                 if len(results) >= limit:
                     break
         if not results:
-            keywords = [kw for kw in re.split(r"[\s,，]+", query) if kw]
             for path in indexed_files(vault):
-                hit = _doc_match(path, query)
+                hit = _doc_match(path, query, paths=paths)
                 if hit is None:
                     continue
                 snippet, kind = hit

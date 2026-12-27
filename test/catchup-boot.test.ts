@@ -1,9 +1,9 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { _resetCatchupForTesting, catchupSummary, startMemoryCatchup } from '../src/catchup-boot.ts'
+import { _resetCatchupForTesting, catchupState, catchupSummary, startMemoryCatchup } from '../src/catchup-boot.ts'
 import { isTestProcess } from '../src/test-env.ts'
 import { runCore } from '../src/utils.ts'
 import type { PluginConfig } from '../src/types.ts'
@@ -43,6 +43,46 @@ describe('startMemoryCatchup', () => {
     await nextTick()
     expect(runner).toHaveBeenCalledTimes(1)
     expect(catchupSummary()).toBe('{"promote": true}')
+  })
+
+  it('parses real --json when a held conflict counts as a completed daily run', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'um-catchup-'))
+    try {
+      const vaultPath = join(home, 'vault')
+      const context = join(vaultPath, '50-Agent-Context')
+      const inbox = join(context, 'Agent提交区')
+      const source = 'tester-20261028-01.md'
+      writeFileSync(join(home, 'config.yaml'), 'digest.enabled: false\n')
+      mkdirSync(inbox, { recursive: true })
+      writeFileSync(join(context, '常用路径与环境.md'), '- 同步端口为 8443（写入 2026-01-01｜来源：Agent提交区/old.md）\n')
+      writeFileSync(join(inbox, source), '- 同步端口为 9443\n')
+      const config = cfg({
+        vaultPath,
+        corePath: join(SRC, '..', 'core'),
+        pythonPath: process.platform === 'win32' ? 'python' : 'python3',
+      })
+      const core = await vi.importActual<typeof import('../src/utils.ts')>('../src/utils.ts')
+      const result = await core.runCore(config, ['--json'], {
+        module: 'unified_memory.catchup',
+        env: {
+          HOME: home, USERPROFILE: home, PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1',
+          UNIFIED_MEMORY_CONFIG: join(home, 'config.yaml'), UNIFIED_MEMORY_CATCHUP_MODE: 'write',
+          UNIFIED_MEMORY_INDEX_DB: join(home, 'index.db'), UNIFIED_MEMORY_JOURNAL_DIR: join(home, 'journal'),
+          UNIFIED_MEMORY_STATE_DIR: join(home, 'state'), UNIFIED_MEMORY_HOOK_STATE: join(home, 'hooks'),
+        },
+      })
+      expect(result.ok, result.error).toBe(true)
+      startMemoryCatchup(config, async () => result)
+      await nextTick()
+      expect(catchupState().failed).toBe(false)
+      expect(catchupSummary()).toContain('promote partial · forget ran')
+      expect(JSON.parse(result.output).jobs.promote).toMatchObject({
+        status: 'partial', stamped: true, promoted: 0, conflicts: 1, held_conflict: [source],
+      })
+      expect(result.output).not.toContain('同步端口')
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('never fires without a configured vault', async () => {

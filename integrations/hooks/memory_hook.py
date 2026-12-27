@@ -278,14 +278,10 @@ def _prompt_submit(vault: Path, payload: dict, raw_text: str) -> str:
     return "\n".join(parts)
 
 
-def hookstate_queue_path() -> Path:
+def _session_end(vault: Path, payload: dict) -> str:
+    """Queue the finished session's transcript for E3's digest --queue drain."""
     from unified_memory.infra import hookstate
 
-    return hookstate.queue_path()
-
-
-def _session_end(payload: dict) -> str:
-    """Queue the finished session's transcript for E3's digest --queue drain."""
     transcript = str(payload.get("transcript_path", "") or "").strip()
     if not transcript or not Path(transcript).is_file():
         return ""
@@ -293,9 +289,10 @@ def _session_end(payload: dict) -> str:
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "source": str(payload.get("source", "") or ""),
         "path": transcript,
+        "vault_id": hookstate.vault_id(vault),
         "session_id": str(payload.get("session_id", "") or ""),
     }
-    queue = hookstate_queue_path()
+    queue = hookstate.queue_path(vault)
     try:
         queue.parent.mkdir(parents=True, exist_ok=True)
         with queue.open("a", encoding="utf-8") as handle:
@@ -311,12 +308,10 @@ def handle(event: str, payload: dict, raw_text: str = "") -> str:
     Split from main() so tests can call it directly; main() only adds stdin
     reading and the print.
     """
-    if event == "session-end":
-        return _session_end(payload)
     vault = _resolve_vault_or_none()
     if vault is None:
         return ""
-    if event not in ("session-start", "prompt-submit"):
+    if event not in EVENTS:
         return ""
     try:
         from unified_memory.infra.vault import ensure_vault
@@ -324,6 +319,8 @@ def handle(event: str, payload: dict, raw_text: str = "") -> str:
         ensure_vault(vault)
     except Exception:  # noqa: BLE001 — vault not initialized: silent no-op
         return ""
+    if event == "session-end":
+        return _session_end(vault, payload)
     if event == "session-start":
         return _session_start(vault)
     return _prompt_submit(vault, payload, raw_text)
