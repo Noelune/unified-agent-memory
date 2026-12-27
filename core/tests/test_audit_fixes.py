@@ -4,7 +4,7 @@ import contextlib
 import io
 import os
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 from test_common import destroy_scratch, make_scratch_vault
@@ -166,7 +166,19 @@ class IndexBlindSpotTest(unittest.TestCase):
         stray.write_text("- 事实\n", encoding="utf-8")
         report = unindexed_notes(self.vault)
         self.assertGreaterEqual(report["count"], 1)
-        self.assertTrue(any("散落笔记" in f for f in report["files"]))
+        self.assertIn("杂项/散落笔记.md", report["files"])
+
+    def test_unindexed_files_use_posix_relative_paths(self):
+        stray = mock.Mock(spec=Path)
+        stray.name = "note.md"
+        stray.is_file.return_value = True
+        stray.relative_to.return_value = PureWindowsPath("misc/nested/note.md")
+        with mock.patch.object(Path, "rglob", return_value=[stray]), mock.patch(
+            "unified_memory.infra.vault.indexed_files", return_value=[]
+        ):
+            report = unindexed_notes(self.vault)
+        self.assertEqual(report["files"], ["misc/nested/note.md"])
+        self.assertNotIn("\\", report["files"][0])
 
     def test_unindexed_excludes_design_areas(self):
         forget = self.vault / "50-Agent-Context" / "记忆遗忘区" / "2026-11"
