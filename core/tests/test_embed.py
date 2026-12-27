@@ -17,7 +17,7 @@ from unified_memory.infra.providers import embed
 
 
 class EmbedPrivacyTest(unittest.TestCase):
-    SENSITIVE = "indigo password=FICTIONAL_SEC03_SENTINEL"
+    SENSITIVE = "password=indigo-<test-only-placeholder>"
 
     def setUp(self):
         self.vault = make_scratch_vault()
