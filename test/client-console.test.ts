@@ -50,6 +50,7 @@ import {
   healthSummary,
   highlightParts,
   openFailureText,
+  panelSummary,
   searchFailureText,
   splitHealth,
   statKpis,
@@ -58,7 +59,7 @@ import {
   updateLine,
   updateNotice,
 } from '../src/client/view.ts'
-import type { PreviewData } from '../src/client/types.ts'
+import type { ConflictItem, DoctorPayload, ReadState, StatsData, StatusPayload } from '../src/client/types.ts'
 
 const CONSOLE = readFileSync(new URL('../src/client/Console.tsx', import.meta.url), 'utf8')
 const STYLES = readFileSync(new URL('../src/client/styles.ts', import.meta.url), 'utf8')
@@ -484,7 +485,7 @@ describe('the pane asks one question', () => {
 
     const body = inboxBody()
     expect(body).toMatch(/CONFLICT_CHOICES/)
-    expect(body).toMatch(/rule\(it\.key, c\.value\)/)
+    expect(body).toMatch(/askRule\(it\.key, c\.value\)/)
   })
 
   it('names the question a scan source queued, not the machine', () => {
@@ -2088,3 +2089,52 @@ describe('contrast: light theme is covered, not just dark', () => {
   })
 })
 
+
+describe('panelSummary', () => {
+  function state<T>(phase: ReadState<T>['phase'], data: T | null): ReadState<T> {
+    return { phase, data, error: null, requestedAt: null, receivedAt: null }
+  }
+
+  const status: StatusPayload = {
+    index: { ok: true },
+    stats: { memories: 42, vectors: 39, pending: 3 },
+    recall: { mode: 'auto' },
+  }
+  const stats: StatsData = {
+    daily: [], access: [], types: [], importance: [], top: [],
+    span: { start: null, end: null },
+    totals: { memories: 42, vectors: 39, accesses: 128, inbox: 3 },
+  }
+  const conflict: ConflictItem = {
+    key: 'k', new: 'new', old: 'old', source: 'agent', doc: 'note.md',
+  }
+  const doctor: DoctorPayload = {
+    status: 'ok',
+    issues: [{ severity: 'warn', code: 'duplicate', message: 'duplicate', hint: 'fix' }],
+    counts: null,
+  }
+
+  it('prioritizes real conflict, library, health, and stats readings', () => {
+    const items = panelSummary({
+      status: state('success', status),
+      conflicts: state('success', [conflict]),
+      stats: state('success', stats),
+      doctor: state('success', doctor),
+    })
+    expect(items.map((item) => item.key)).toEqual(['attention', 'library', 'health', 'activity'])
+    expect(items[0].value).toBe('1 条')
+    expect(items[1].value).toBe('42')
+    expect(items[2].value).toBe('需处理')
+    expect(items[3].value).toBe('128')
+  })
+
+  it('keeps unread routes visibly unknown instead of inventing zeroes', () => {
+    const items = panelSummary({
+      status: state('loading', null),
+      conflicts: state('loading', null),
+      stats: state('idle', null),
+      doctor: state('idle', null),
+    })
+    expect(items.map((item) => item.value)).toEqual(['读取中', '读取中', '读取中', '读取中'])
+  })
+})
