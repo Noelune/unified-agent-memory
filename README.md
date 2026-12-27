@@ -153,6 +153,8 @@ Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的
 
 **核心 CLI**：`memory validate`、`memory promote [--dry-run|--apply]`、`memory forget [--dry-run|--apply]`、`memory queue`、`memory retry`、`memory maintain archive-handoff|backfill|queue-digest|drift`、`memory adapters`，统一支持 `--config PATH` / `UNIFIED_MEMORY_CONFIG`、`--json` 和固定退出码（0 ok / 1 failed / 2 usage / 3 untrusted / 4 partial / 5 locked / 6 unavailable）。校验与预览默认只读；canonical 写入必须显式 `--apply`；`memory retry` 只写重试队列（以及 adapter 自身）；`memory doctor` 会刷新派生索引/ledger，不是严格只读。用法、运行时布局与 adapter 契约见 [docs/CORE-RUNTIME.md](docs/CORE-RUNTIME.md)。
 
+**Vault 选择**：配置文件按 CLI 的 `--config PATH`、`UNIFIED_MEMORY_CONFIG`、`~/.unified-memory.yaml` 的顺序选择，只读一份。显式指定的文件缺失或格式非法时报错；重复键取最后一个值，空 `vault:` 报错。插件显式 `vaultPath` 优先；Core 的 `--config` 中的 `vault:` 优先于 `UNIFIED_MEMORY_VAULT`，后者优先于环境配置文件或默认文件中的值。没有指定 Vault 时，独立 Core 默认使用 `~/AgentMemory`，插件仍视为未配置，不据此授权写入。
+
 ---
 
 ## 📂 仓库目录结构 (Repository Layout)
@@ -192,6 +194,11 @@ Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的
 
 * 存储隔离：Vault 内部存储的所有内容均被视为纯文本数据（Data），绝不可直接作为推理指令执行。
 * 凭据保护：敏感凭据在进入 Vault 存储前必须经过脱敏过滤，默认索引数据库仅在本地宿主机进行持久化。
+* 本地存储不等于离线运行。`remoteEnabled` 不是全局断网开关。配置 SiliconFlow API 密钥后，以下路径可能外发文本：
+  * **检索查询**：疑似含凭据的查询跳过向量缓存和远端向量化，仍可在本地检索。普通查询未命中有效缓存时，可能向嵌入服务发送查询原文，不发送匹配到的记忆。
+  * **批量记忆向量化**：`memory embed` 或同步补齐向量时，向嵌入服务分批发送缺少向量的记忆行原文，跳过过短或疑似含凭据的行。
+  * **Digest**：启用并运行会话提炼且有待处理内容时，向聊天模型分段发送经规则脱敏的会话文本（归档、会话数据库或队列指向的转录），不只是提炼后的事实。`memory digest --dry-run` 也可能发送；`memory digest --off` 不会关闭向量化。
+* 凭据识别和脱敏依赖规则，不能保证识别所有敏感信息。
 * 审核机制：知识晋升过程默认采用人工确认模式，结合原子文件锁与原子写入确保并发控制安全。
 
 ---

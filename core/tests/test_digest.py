@@ -6,6 +6,7 @@ parsing/redaction, archive discovery (date files only), cursor idempotency and
 the enable/disable switch.
 """
 import contextlib
+import errno
 import io
 import os
 import unittest
@@ -78,6 +79,19 @@ class DigestTest(unittest.TestCase):
         with patch("unified_memory.infra.providers.embed.configured", return_value=True):
             report2 = digest.digest(self.vault)
         self.assertEqual(report2["pending"], 0)
+
+    def test_digest_link_io_error_is_not_a_collision_or_success(self):
+        inbox = canonical_dir(self.vault) / "Agent提交区"
+        before = set(inbox.iterdir())
+        failure = OSError(errno.EIO, "inbox publication failed")
+        with patch("unified_memory.infra.vault.os.link", side_effect=failure):
+            try:
+                written = digest._write_digest_facts(self.vault, ["用户喜欢深色主题"])
+            except OSError as error:
+                self.assertEqual(error.errno, errno.EIO)
+            else:
+                self.fail(f"expected EIO, but Digest reported {written} fact(s) written")
+        self.assertEqual(set(inbox.iterdir()), before)
 
     def test_cursor_is_not_advanced_when_the_inbox_write_fails(self):
         self._write_session("2026-08-16.md", "body\n")

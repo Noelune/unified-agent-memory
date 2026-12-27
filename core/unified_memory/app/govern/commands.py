@@ -139,15 +139,12 @@ def cmd_decide(vault: str, key: str, choice: str, as_json: bool = False, why: st
     in `事实冲突已裁决.md` is unreadable a month later.
     """
 
-    entry = queue_mod.find_conflict(Path(vault), key)
-    if entry is None:
-        result = {"ok": False, "reason": "not-found", "key": key, "choice": choice,
-                  "applied": False, "target": None}
-    elif choice not in decide_mod.DECISIONS:
-        result = {"ok": False, "reason": "unknown-choice", "key": key, "choice": choice,
+    if choice not in decide_mod.DECISIONS:
+        reason = "unknown-choice" if queue_mod.find_conflict(Path(vault), key) else "not-found"
+        result = {"ok": False, "reason": reason, "key": key, "choice": choice,
                   "applied": False, "target": None}
     else:
-        result = decide_mod.decide(Path(vault), entry, choice, why=why)
+        result = decide_mod.decide(Path(vault), key, choice, why=why)
         result["key"] = key
 
     if as_json:

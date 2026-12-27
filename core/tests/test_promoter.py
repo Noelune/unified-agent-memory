@@ -43,6 +43,37 @@ class PromoterTest(unittest.TestCase):
         pending_file = situation_dir(self.vault) / "待晋升.md"
         self.assertIn("prefers dark theme", read_maybe(pending_file))
 
+    def test_metadata_permission_error_aborts_auto_promotion_without_stamp(self):
+        from unittest.mock import patch
+
+        from unified_memory.infra.schedule import read_schedule_state
+
+        canonical = canonical_path(self.vault, "env")
+        old = "同步端口为 8443"
+        new = "同步端口为 9443"
+        canonical.write_text(
+            read_maybe(canonical)
+            + f"\n- {old}（写入 2026-01-01｜来源：Agent提交区/old.md）\n",
+            encoding="utf-8",
+        )
+        source = self.write_inbox("tester-20260101-01.md", [new])
+        promoter.review(self.vault, verbose=False)
+        before = canonical.read_bytes()
+        real_stat = Path.stat
+
+        def deny_canonical(path, *args, **kwargs):
+            if path == canonical:
+                raise PermissionError("metadata denied")
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", deny_canonical):
+            with self.assertRaises(PermissionError):
+                promoter.auto_promote_outcome(self.vault)
+
+        self.assertEqual(canonical.read_bytes(), before)
+        self.assertTrue(source.exists())
+        self.assertNotIn("last_promote", read_schedule_state(self.vault))
+
     def test_pending_facts_keep_field_markers_and_fullwidth_separators(self):
         fact = "release label contains 来源:local｜目标:safe｜取代:old 溯源:test｜"
         self.write_inbox("dsh-20260814-120000-01.md", [fact])
