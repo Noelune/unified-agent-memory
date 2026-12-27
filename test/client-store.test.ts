@@ -440,6 +440,15 @@ describe('loadConflicts', () => {
 })
 
 describe('decideConflict', () => {
+  it('blocks a second decision for the same key until the first write settles', async () => {
+    stubFetch({ status: 200, body: { ok: true, applied: true } })
+    const first = decideConflict('in-flight', '用新')
+    const second = decideConflict('in-flight', '保留旧')
+    await expect(second).resolves.toMatchObject({ ok: false, reason: 'busy' })
+    await expect(first).resolves.toMatchObject({ ok: true })
+    expect(calls).toHaveLength(1)
+  })
+
   it('posts the key and the choice, and reports what was written', async () => {
     stubFetch({
       status: 200,
@@ -600,10 +609,12 @@ describe('useSearch delegates its guard to the shared path', () => {
     expect(body).not.toMatch(/nextSeq\s*\(/)
   })
 
-  it('holds the sequence token in a useRef cell, not a per-call allocation', () => {
+  it('keeps one search sequence across hook remounts and passes it to the runner', () => {
     const body = hookBody()
-    // The seq must outlive a single `run()` call, or the guard is dead again.
-    expect(body).toMatch(/useRef<\s*SearchSeq\s*>\s*\(\s*\{\s*current:\s*0\s*\}\s*\)/)
+    const beforeHook = SRC.slice(0, SRC.indexOf('export function useSearch('))
+    expect(beforeHook).toMatch(/^const searchSequence: SearchSeq = \{ current: 0 \}/m)
+    expect(body).toMatch(/const seq = useRef<SearchSeq>\(searchSequence\)/)
+    expect(body).toMatch(/useSearchRun\([\s\S]*?seq\.current,/)
   })
 })
 
@@ -645,26 +656,13 @@ describe('usePreview effect decision (pure, no renderer)', () => {
     expect(body).toMatch(/\[\s*view\s*,\s*nonce\s*\]/)
   })
 
-  it('makes the hook actually CALL the guard: gate, three checks, one cleanup', () => {
-    // The gap this closes: the pure functions above were tested on their own,
-    // but nothing forced `usePreview` to call them. Deleting the gate from the
-    // hook — restoring the exact "setState after unmount" accident this task
-    // exists to prevent — left the whole suite green.
-    //
-    // The effect cannot be executed here (no renderer, no jsdom, by
-    // constraint), so this pins the call sites at source level. It answers
-    // "does the hook consult the guard?" — NOT "does React's scheduling deliver
-    // the response at the wrong time?". See the report for that ceiling.
+  it('guards both preview outcomes and disposes the gate on cleanup', () => {
     const start = SRC.indexOf('export function usePreview(')
-    const body = SRC.slice(start, SRC.indexOf('// ── Conflicts: the questions that actually need a person'))
-
-    // One gate per effect run.
-    expect(body).toMatch(/newPreviewGate\s*\(\)/)
-    // Every settling branch — then, catch, finally — must consult it. Three
-    // separate checks, or a late response leaks through the ungated branch.
-    const checks = body.match(/canApplyPreview\s*\(\s*gate\s*\)/g) ?? []
-    expect(checks.length).toBe(3)
-    // The cleanup must dispose the gate, or it stays alive past unmount.
+    const body = SRC.slice(start, SRC.indexOf('\n}', SRC.indexOf('const gate = newPreviewGate()', start)))
+    expect(body).toMatch(/const gate = newPreviewGate\(\)/)
+    expect(body).toMatch(/\.then\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, d\)/)
+    expect(body).toMatch(/\.catch\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, null\)/)
+    expect(body).not.toContain('.finally(')
     expect(body).toMatch(/return\s+gate\.dispose/)
   })
 })
