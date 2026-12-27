@@ -350,7 +350,8 @@ def remove_conflict(vault: Path, entry: dict, *, locked: bool = False) -> None:
 
 
 def record_adjudication(
-    vault: Path, entry: dict, decision: str, why: str = "", *, locked: bool = False
+    vault: Path, entry: dict, decision: str, why: str = "", *,
+    transaction_id: str = "", locked: bool = False,
 ) -> None:
     """Append one settlement to the history log, with its reason when given.
 
@@ -363,7 +364,10 @@ def record_adjudication(
     """
     if not locked:
         with file_lock(vault):
-            record_adjudication(vault, entry, decision, why, locked=True)
+            record_adjudication(
+                vault, entry, decision, why,
+                transaction_id=transaction_id, locked=True,
+            )
         return
     path = situation_dir(vault) / ADJUDICATED_FILE
     if not path.exists():
@@ -374,6 +378,8 @@ def record_adjudication(
         )
     stamp = time.strftime("%Y-%m-%d %H:%M")
     written = f"- {stamp}｜裁决：{decision}｜新：{entry.get('新', '')}｜旧：{entry.get('旧', '')}\n"
+    if transaction_id:
+        written += f"  <!-- decision-tx:{transaction_id} -->\n"
     note = collapse_whitespace(why)
     if note:
         written += f"  理由：{note}\n"

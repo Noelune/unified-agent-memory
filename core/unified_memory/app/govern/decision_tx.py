@@ -11,17 +11,25 @@ retries are idempotent and complete the remaining work.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
+import stat
 from pathlib import Path
 
 from ...domain.conflict import entry_key
 from ...domain.policy import ADJUDICATED_FILE
-from ...infra.store import get_conn
+from ...infra.store import audit_rows, get_conn
 from ...infra.store.ledger import claim_row, superseding_claims
 from ...infra.vault import atomic_write, read_maybe, situation_dir
 from .oldfact import locate_active_fact
+from .queue import read_conflicts, record_adjudication, remove_conflict
 
 STAGES = ("prepared", "written", "logged", "ledger", "audited", "carriers", "dequeued", "archived")
+RECORD_ONLY_STAGES = ("prepared", "logged", "dequeued", "archived", "audited")
+
+
+class DecisionUnreadableError(RuntimeError):
+    """A decision record exists but cannot be safely resumed."""
 
 
 def key_for(entry: dict) -> str:
@@ -33,36 +41,82 @@ def record_path(vault: Path, key: str) -> Path:
     return situation_dir(vault) / ".govern-state" / "decisions" / f"{safe}.json"
 
 
+def entry_snapshot(entry: dict) -> str:
+    """Stable fingerprint of the queue content a transaction is allowed to remove."""
+    ignored = {"format", "heading", "at", "建议", "解释"}
+    payload = {
+        str(key): value
+        for key, value in entry.items()
+        if key not in ignored
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def load_decision(vault: Path, key: str) -> dict | None:
     path = record_path(vault, key)
-    if not path.is_file():
-        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        info = path.stat()
+    except FileNotFoundError:
         return None
-    return data if isinstance(data, dict) else None
+    except OSError as exc:
+        raise DecisionUnreadableError("decision record cannot be read") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise DecisionUnreadableError("decision record is not a regular file")
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+        raise DecisionUnreadableError("decision record is malformed or unreadable") from exc
+    if not isinstance(data, dict):
+        raise DecisionUnreadableError("decision record has an invalid shape")
+    if data.get("key") != key or not all(data.get(field) for field in ("choice", "kind", "stage")):
+        raise DecisionUnreadableError("decision record is incomplete")
+    if data["kind"] == "record-only" and not isinstance(data.get("entry"), dict):
+        raise DecisionUnreadableError("decision record is incomplete")
+    return data
 
 
 def save_decision(vault: Path, tx: dict) -> None:
     atomic_write(record_path(vault, tx["key"]), json.dumps(tx, ensure_ascii=False, indent=2) + "\n")
 
 
-def remove_decision(vault: Path, key: str) -> None:
+def remove_decision(vault: Path, key: str, *, strict: bool = False) -> None:
     try:
         record_path(vault, key).unlink(missing_ok=True)
     except OSError:
-        pass
+        if strict:
+            raise
 
 
-def adjudication_logged(vault: Path, entry: dict, choice: str) -> bool:
-    """True when the adjudication log already carries this exact ruling."""
+def adjudication_logged(
+    vault: Path, entry: dict, choice: str, *, transaction_id: str = ""
+) -> bool:
+    """True when the adjudication log already carries this transaction's ruling."""
     path = situation_dir(vault) / ADJUDICATED_FILE
-    needle = f"｜裁决：{choice}｜新：{entry.get('新', '')}｜旧：{entry.get('旧', '')}"
-    return any(
-        line.strip().startswith("-") and needle in line
-        for line in read_maybe(path).splitlines()
-    )
+    expected = f"{choice}｜新：{entry.get('新', '')}｜旧：{entry.get('旧', '')}"
+    lines = read_maybe(path).splitlines()
+    for index, line in enumerate(lines):
+        if not line.lstrip().startswith("-"):
+            continue
+        verdict = line.partition("｜裁决：")[2]
+        if transaction_id:
+            marker = f"<!-- decision-tx:{transaction_id} -->"
+            if verdict == expected and index + 1 < len(lines) and marker in lines[index + 1]:
+                return True
+        elif verdict == expected:
+            return True
+    return False
+
+
+def audit_logged(vault: Path, choice: str, detail: str) -> bool:
+    """Check the transaction-tagged row, including retries after intervening audits."""
+    def matches(row: dict) -> bool:
+        return (row["agent"] == "adjudicator" and row["action"] == "decide:" + choice
+                and row["detail"] == detail)
+
+    latest = audit_rows(vault, limit=1)
+    return bool(latest) and (matches(latest[0]) or any(matches(row) for row in audit_rows(vault)))
 
 
 def resolve_final_successor(vault: Path, entry: dict) -> tuple[str, str, str]:
@@ -103,3 +157,127 @@ def resolve_final_successor(vault: Path, entry: dict) -> tuple[str, str, str]:
         return "", "", "replacement-cycle"
     finally:
         conn.close()
+
+
+def _transaction_id(tx: dict) -> str:
+    return str(tx.get("transaction_id", "") or "")
+
+
+def _stage_index(tx: dict) -> int:
+    stage = tx.get("stage", "prepared")
+    return STAGES.index(stage) if stage in STAGES else 0
+
+
+def _write_stage(vault: Path, note: Path, choice: str, tx: dict, refused) -> dict | None:
+    current = read_maybe(note)
+    digest = hashlib.sha256(current.encode("utf-8")).hexdigest()
+    if digest == tx["after_sha"]:
+        pass
+    elif digest == tx["before_sha"]:
+        atomic_write(note, tx["after_text"])
+    else:
+        remove_decision(vault, tx["key"])
+        return refused(choice, "note-changed")
+    tx["stage"] = "written"
+    save_decision(vault, tx)
+    return None
+
+
+def _dequeue_stage(
+    vault: Path, entry: dict, choice: str, key: str, tx: dict, refused, remove_conflict_fn,
+) -> dict | None:
+    queued = next(
+        (pending for pending in read_conflicts(vault) if key_for(pending) == key),
+        None,
+    )
+    if queued is not None:
+        snapshot = str(tx.get("entry_snapshot", "") or "")
+        if snapshot and entry_snapshot(queued) != snapshot:
+            return refused(choice, "conflict-changed")
+        remove_conflict_fn(vault, queued, locked=True)
+    tx["stage"] = "dequeued"
+    save_decision(vault, tx)
+    return None
+
+
+def _advance_projection_stages(
+    vault: Path,
+    entry: dict,
+    choice: str,
+    why: str,
+    note: Path,
+    tx: dict,
+    idx: int,
+    stages: tuple[str, ...],
+    hooks: tuple,
+) -> int:
+    _, ledger_after_replace, enqueue_carriers, record_decision_audit, _, _, _ = hooks
+    if idx < stages.index("logged"):
+        transaction_id = _transaction_id(tx)
+        if not adjudication_logged(vault, entry, choice, transaction_id=transaction_id):
+            record_adjudication(
+                vault, entry, choice, why=why,
+                transaction_id=transaction_id, locked=True,
+            )
+        tx["stage"] = "logged"
+        save_decision(vault, tx)
+        idx = stages.index("logged")
+    if idx < stages.index("ledger"):
+        ledger_after_replace(
+            vault, note, str(tx.get("old_claim_id", "")), str(tx.get("fresh_claim_id", "")),
+        )
+        tx["stage"] = "ledger"
+        save_decision(vault, tx)
+        idx = stages.index("ledger")
+    if idx < stages.index("audited"):
+        record_decision_audit(vault, entry, choice, why)
+        tx["stage"] = "audited"
+        save_decision(vault, tx)
+        idx = stages.index("audited")
+    if idx < stages.index("carriers"):
+        enqueue_carriers(
+            vault,
+            str(tx.get("carrier_old", "")),
+            str(tx.get("replacement", "")),
+            str(tx.get("old_claim_id", "")),
+            str(tx.get("fresh_claim_id", "")),
+            note,
+            choice,
+        )
+        tx["stage"] = "carriers"
+        save_decision(vault, tx)
+        idx = stages.index("carriers")
+    return idx
+
+
+def execute_tx(
+    vault: Path, entry: dict, choice: str, why: str, tx: dict, hooks: tuple,
+) -> dict:
+    """Run/resume the durable ruling stages in order; every stage is repeatable."""
+    key, note = tx["key"], Path(vault) / tx["note_rel"]
+    idx, stages = _stage_index(tx), STAGES
+    archive_settled_source, _, _, _, refused, relative_path, remove_conflict_fn = hooks
+    if idx < stages.index("written"):
+        result = _write_stage(vault, note, choice, tx, refused)
+        if result is not None:
+            return result
+        idx = stages.index("written")
+    idx = _advance_projection_stages(vault, entry, choice, why, note, tx, idx, stages, hooks)
+    if idx < stages.index("dequeued"):
+        result = _dequeue_stage(vault, entry, choice, key, tx, refused, remove_conflict_fn)
+        if result is not None:
+            return result
+        idx = stages.index("dequeued")
+    if idx < stages.index("archived"):
+        tx["archive_result"] = archive_settled_source(
+            vault,
+            entry,
+            expected_present=tx.get("source_present"),
+            expected_sha=tx.get("source_sha"),
+            locked=True,
+        )
+        tx["stage"] = "archived"
+        save_decision(vault, tx)
+    remove_decision(vault, key)
+    return {"ok": True, "reason": None, "choice": choice, "applied": True,
+            "target": relative_path(vault, note)}

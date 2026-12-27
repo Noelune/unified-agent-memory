@@ -114,8 +114,8 @@ def _public(item: dict) -> dict:
     return out
 
 
-def hook_queue_pending() -> int:
-    queue, done_file = hookstate.queue_path(), hookstate.done_path()
+def hook_queue_pending(vault: Path) -> int:
+    queue, done_file = hookstate.queue_path(vault), hookstate.done_path(vault)
     if not queue.is_file():
         return 0
     done = {ln.strip() for ln in read_maybe(done_file).splitlines() if ln.strip()}
@@ -125,7 +125,10 @@ def hook_queue_pending() -> int:
             entry = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        if isinstance(entry, dict) and str(entry.get("path", "")).strip() not in done | {""}:
+        if not isinstance(entry, dict) or not hookstate.entry_matches_vault(vault, entry):
+            continue
+        path = str(entry.get("path", "")).strip()
+        if path and Path(path).is_absolute() and path not in done:
             pending += 1
     return pending
 
@@ -142,7 +145,7 @@ def queue_view(vault: Path) -> tuple[str, dict]:
     data = {
         "retry_queue": {"counts": counts, "items": sorted(items, key=lambda i: i.get("first_at", ""))},
         "conflicts_waiting_human": {"count": len(conflicts), "items": conflicts},
-        "hook_queue_pending": hook_queue_pending(),
+        "hook_queue_pending": hook_queue_pending(vault),
         "interrupted_claims": len(list(records.glob("*.json"))) if records.is_dir() else 0,
     }
     open_items = sum(n for status, n in counts.items() if status != DONE)

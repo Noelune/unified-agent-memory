@@ -18,9 +18,8 @@ The fused ranking is then:
   - diversified (at most ``max_per_doc`` results from one canonical note), and
   - formatted under a token/character budget (full / compact / narrative).
 
-Every code path degrades gracefully: with no embedding key the vector stream is
-empty and the result is a pure lexical ranking; without a graph it is a
-lexical + vector ranking. Nothing here ever raises for provider unavailability.
+Without a query vector, retrieval still uses local lexical and graph results.
+Without a graph, it ranks the remaining streams.
 """
 from __future__ import annotations
 
@@ -87,16 +86,10 @@ def rrf_fuse(
 def _streams(vault: Path, query: str, pool: int) -> tuple[list[dict], list[dict], list[dict]]:
     """Collect the lexical, vector and graph streams.
 
-    Retrieval never calls the embedding provider. It refreshes the keyword index
-    (a local, incremental scan) and ranks with whatever vectors already exist;
-    ``memory sync`` is what fills the gaps. The trade-off is deliberate: a
-    search issued right after a write ranks the new line lexically until the
-    next sync, in exchange for recall latency that does not depend on a remote
-    API. Vector top-up used to live in hybrid_search: on a changed vault it
-    fired up to 64 provider calls inside a single search (measured 117 / 256 /
-    526 ms across three runs), so it moved to ``memory sync``; a search that
-    finds stale vectors still returns results — it just ranks without the
-    newest lines until the next sync.
+    Sensitive queries bypass both the vector cache and the provider. Eligible
+    queries may call the configured provider on a cache miss, with a short
+    timeout. Search only compares against existing memory vectors; filling
+    missing memory vectors is a separate batch operation.
     """
     lexical = lexical_search(vault, query, limit=pool)
     vec: list[dict] = []

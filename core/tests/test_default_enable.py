@@ -82,7 +82,12 @@ class CatchupDrainsQueueTest(unittest.TestCase):
     def setUp(self):
         self.vault = make_scratch_vault()
         self.state = Path(tempfile.mkdtemp(prefix="um-default-enable-"))
-        self._env = patch.dict(os.environ, {"UNIFIED_MEMORY_HOOK_STATE": str(self.state)})
+        config_path = self.state / "default.yaml"
+        config_path.write_text("", encoding="utf-8")
+        self._env = patch.dict(os.environ, {
+            "UNIFIED_MEMORY_HOOK_STATE": str(self.state),
+            "UNIFIED_MEMORY_CONFIG": str(config_path),
+        })
         self._env.start()
 
     def tearDown(self):
@@ -95,10 +100,11 @@ class CatchupDrainsQueueTest(unittest.TestCase):
             '{"type":"user","message":{"content":[{"type":"text","text":"决定把缓存目录迁到 D 盘"}]}}\n',
             encoding="utf-8",
         )
-        hookstate.queue_path().parent.mkdir(parents=True, exist_ok=True)
-        hookstate.queue_path().write_text(
+        hookstate.queue_path(self.vault).parent.mkdir(parents=True, exist_ok=True)
+        hookstate.queue_path(self.vault).write_text(
             json.dumps({"ts": "2026-10-31T12:00:00", "source": "clear",
-                        "path": str(transcript), "session_id": "s1"}) + "\n",
+                        "path": str(transcript), "vault_id": hookstate.vault_id(self.vault),
+                        "session_id": "s1"}) + "\n",
             encoding="utf-8",
         )
         from unified_memory import catchup
@@ -106,8 +112,9 @@ class CatchupDrainsQueueTest(unittest.TestCase):
         with patch("unified_memory.infra.providers.embed.configured", return_value=True), patch(
             "unified_memory.app.ingest.digest.chat_extract_facts",
             return_value=["缓存目录已迁移到 D 盘"],
-        ):
+        ), patch.object(digest_mod, "digest", wraps=digest_mod.digest) as consume:
             report = catchup.run(self.vault)
+        consume.assert_called_once_with(self.vault, source="queue")
         self.assertEqual(report["backfill"]["status"], "ran")
         self.assertEqual(report["queue"]["written"], 1)
         inbox = self.vault / "50-Agent-Context" / "Agent提交区"

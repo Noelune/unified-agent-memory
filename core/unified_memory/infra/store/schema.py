@@ -61,6 +61,10 @@ def _ensure_core(conn: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS docs (path TEXT PRIMARY KEY, digest TEXT NOT NULL, title TEXT NOT NULL)"
     )
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS doc_versions (path TEXT PRIMARY KEY, digest TEXT NOT NULL, "
+        "version TEXT NOT NULL, verified_at INTEGER NOT NULL)"
+    )
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )
     conn.execute(

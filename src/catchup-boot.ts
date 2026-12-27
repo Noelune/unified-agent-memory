@@ -89,6 +89,7 @@ const defaultRunner: CatchupRunner = async (cfg) => {
     module: 'unified_memory.catchup',
     timeoutMs: CATCHUP_TIMEOUT_MS,
     env,
+    keepOutputOnFailure: true,
   })
 }
 
@@ -105,7 +106,9 @@ async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
     }
     lastState = {
       ran: true,
-      detail: (result.error ?? 'catch-up failed').split('\n')[0],
+      detail: result.output.trim()
+        ? summarize(result.output, true)
+        : (result.error ?? 'catch-up failed').split('\n')[0],
       at,
       failed: true,
     }
@@ -121,12 +124,12 @@ async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
  * becomes `promote ran · forget skipped`; anything unparseable keeps its first
  * line, because a report we cannot read is still better than silence.
  */
-function summarize(stdout: string): string {
+function summarize(stdout: string, includeRetry = false): string {
   const text = String(stdout ?? '').trim()
   if (text === '') return 'no report'
   try {
     const report = JSON.parse(text) as {
-      jobs?: Record<string, { status?: string }>
+      jobs?: Record<string, { status?: string; stamped?: boolean }>
       promote?: boolean
       forget?: boolean
       drift?: { status?: string }
@@ -136,10 +139,15 @@ function summarize(stdout: string): string {
         .filter(Boolean).join(' · ') || 'nothing due')
     }
     const parts: string[] = []
-    for (const [job, outcome] of Object.entries(report.jobs ?? {})) {
+    const jobs = Object.entries(report.jobs ?? {})
+    for (const [job, outcome] of jobs) {
       parts.push(`${job} ${outcome?.status ?? 'unknown'}`)
     }
     if (report.drift?.status) parts.push(`drift ${report.drift.status}`)
+    if (includeRetry && jobs.length > 0) {
+      const retry = jobs.some(([, outcome]) => outcome.status === 'failed' || outcome.stamped === false)
+      parts.push(`retry ${retry ? 'yes' : 'no'}`)
+    }
     return parts.length > 0 ? parts.join(' · ') : 'nothing due'
   } catch {
     return text.split('\n').pop() ?? text

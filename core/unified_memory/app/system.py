@@ -243,9 +243,9 @@ def cmd_use(args: Namespace) -> None:
 # --------------------------------------------------------------------------
 
 
-def update_index(vault: Path, verbose: bool = False) -> tuple[int, bool]:
-    """Incrementally rebuild the memory database; returns (changed_docs, fts5_ok)."""
-    result = store_update_index(vault, verbose=verbose)
+def update_index(vault: Path, verbose: bool = False, *, force: bool = False) -> tuple[int, bool]:
+    """Return (changed_docs, fts5_ok); use force=True to verify current contents."""
+    result = store_update_index(vault, verbose=verbose, force=force)
     return result["changed_docs"], result["fts"]
 
 
@@ -322,7 +322,7 @@ def cmd_sync(args: Namespace) -> None:
     # Batch D7: the Claim Ledger backfill is default-enabled — one append-only
     # pass per vault, on the maintenance path, never inside a search.
     backfill_report = ensure_backfilled(vault)
-    result = store_update_index(vault, verbose=False)
+    result = store_update_index(vault, verbose=False, force=True)
     changed = int(result.get("changed_docs", 0) or 0)
     limit = getattr(args, "limit", 400)
     if getattr(args, "no_embed", False):

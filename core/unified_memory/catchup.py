@@ -28,13 +28,16 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import io
 import json
 import os
 import sys
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 
 from . import forgetter, promoter
 from .app.ingest import digest as digest_mod
+from .app.lifecycle.commands import promote_summary
 from .app.maintain.backfill import ensure_backfilled
 from .app.maintain.drift_verify import verify_drift
 from .infra.config import ConfigError, read_active_config, resolve_vault, use_config
@@ -47,14 +50,15 @@ CATCHUP_MODE_KEY = "catchup.mode"
 CATCHUP_MODES = ("write", "check")
 
 
-def catchup_mode() -> str:
+def catchup_mode(config: dict[str, str] | None = None) -> str:
     """Either valid source can impose check mode; neither can override it.
 
     ``check`` is a production cutover guard: even a caller that invokes the
     legacy write-mode command gets a read-only due report and cannot stamp or
     promote. Unknown values fail closed at the CLI boundary.
     """
-    configured = read_active_config().get(CATCHUP_MODE_KEY, "write").strip()
+    snapshot = read_active_config() if config is None else config
+    configured = snapshot.get(CATCHUP_MODE_KEY, "write").strip()
     env = os.environ.get(CATCHUP_MODE_ENV, configured).strip()
     if configured not in CATCHUP_MODES or env not in CATCHUP_MODES:
         return "invalid"
@@ -108,7 +112,19 @@ def due(vault: Path, now: dt.datetime | None = None) -> dict:
     }
 
 
-def run(vault: Path, now: dt.datetime | None = None) -> dict:
+def _run_promote_job(vault: Path, now: dt.datetime | None) -> dict:
+    outcome = promoter.auto_promote_outcome(vault)
+    status, data = promote_summary(outcome)
+    if outcome["ran"] and now is not None:
+        mark_schedule_run(vault, "promote", day=now.date().isoformat())
+    return {
+        "status": "partial" if status == "partial" else "ran",
+        "rejected": outcome["rejected"],
+        **data,
+    }
+
+
+def run(vault: Path, now: dt.datetime | None = None, config: dict[str, str] | None = None) -> dict:
     """Run the overdue jobs, each isolated so one failure costs only itself.
 
     The jobs are exactly what the missed cron would have executed:
@@ -122,22 +138,20 @@ def run(vault: Path, now: dt.datetime | None = None) -> dict:
     participation layer works without any manual opt-in.
     """
     ensure_vault(vault)
+    config_snapshot = read_active_config() if config is None else config
     report = due(vault, now=now)
     report["jobs"] = {}
-    for job, fire in (
-        ("promote", lambda: promoter.auto_promote(vault)),
-        ("forget", lambda: forgetter.demote(vault, dry_run=False)),
-    ):
+    for job in ("promote", "forget"):
         if not report[job]:
             report["jobs"][job] = {"status": "skipped", "detail": "not due"}
             continue
         try:
-            fire()
-            # auto_promote/demote already stamped on success; stamp again with
-            # the injected `now` so tests (and clock-skewed callers) stay
-            # consistent with the due() computation that drove the run.
-            mark_schedule_run(vault, job, day=(now or dt.datetime.now()).strftime("%Y-%m-%d"))
-            report["jobs"][job] = {"status": "ran"}
+            if job == "promote":
+                report["jobs"][job] = _run_promote_job(vault, now)
+            else:
+                forgetter.demote(vault, dry_run=False)
+                mark_schedule_run(vault, job, day=(now or dt.datetime.now()).strftime("%Y-%m-%d"))
+                report["jobs"][job] = {"status": "ran"}
         except Exception as exc:  # noqa: BLE001 — the other job must still run
             report["jobs"][job] = {"status": "failed", "detail": str(exc)}
     # One-time block-id backfill (marker-guarded; a no-op after the first run).
@@ -151,7 +165,10 @@ def run(vault: Path, now: dt.datetime | None = None) -> dict:
         report["backfill"] = {"status": "failed", "detail": str(exc)}
     # Hook-queue drain: session transcripts → transcript adapter → digest.
     try:
-        report["queue"] = digest_mod.digest(vault, source="queue")
+        if digest_mod.digest_enabled_from_config(config_snapshot):
+            report["queue"] = digest_mod.digest(vault, source="queue")
+        else:
+            report["queue"] = {"status": "skipped", "detail": "digest disabled in config"}
     except Exception as exc:  # noqa: BLE001 — must never fail the catchup
         report["queue"] = {"status": "failed", "detail": str(exc)}
     # Daily drift verification (3B): stamp-gated, LLM cost bounded — see
@@ -194,6 +211,16 @@ def _print_report(report: dict, as_json: bool) -> None:
     for job in ("promote", "forget"):
         outcome = report["jobs"][job] if "jobs" in report else {"status": "due" if report[job] else "not due"}
         detail = f" — {outcome['detail']}" if outcome.get("detail") else ""
+        if "promoted" in outcome:
+            detail = (f" — {outcome['promoted']} promoted, {outcome['duplicates']} duplicates, "
+                      f"{outcome['conflicts']} conflicts")
+            if outcome["rejected"]:
+                detail += "; all sources rejected"
+            for key in ("changed", "held_conflict", "new_version_held", "archive_failed"):
+                if outcome[key]:
+                    detail += f"; {key}: {', '.join(outcome[key])}"
+            if not outcome["stamped"]:
+                detail += "; will retry"
         print(f"{job}: {outcome['status']}{detail}")
 
 
@@ -207,8 +234,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.config:
             use_config(args.config)
-        vault = Path(args.vault) if args.vault else resolve_vault()
-        mode = catchup_mode()
+        config_snapshot = read_active_config()
+        vault = Path(args.vault) if args.vault else resolve_vault(config_snapshot)
+        mode = catchup_mode(config_snapshot)
         if mode not in CATCHUP_MODES:
             detail = f"{CATCHUP_MODE_KEY} must be one of {CATCHUP_MODES}"
             print(json.dumps({"error": "catchup-mode-invalid", "detail": detail}, ensure_ascii=False)
@@ -225,10 +253,12 @@ def main(argv: list[str] | None = None) -> int:
     elif args.check:
         report = due(vault)
     else:
-        report = run(vault)
+        with redirect_stdout(io.StringIO()) if args.json else nullcontext():
+            report = run(vault, config=config_snapshot)
     _print_report(report, args.json)
-    failed = [j for j in report.get("jobs", {}).values() if j.get("status") == "failed"]
-    return 1 if failed else 0
+    retry = any(job["status"] == "failed" or job.get("stamped") is False
+                for job in report.get("jobs", {}).values())
+    return 1 if retry else 0
 
 
 if __name__ == "__main__":

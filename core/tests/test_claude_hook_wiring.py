@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_common import destroy_scratch, make_scratch_vault
+from unified_memory.infra import hookstate
 from unified_memory.infra.vault import canonical_dir
 
 REPO = Path(__file__).resolve().parents[2]
@@ -130,7 +131,8 @@ class ClaudeHookWiringTest(unittest.TestCase):
         proc = self._run_event("SessionEnd", payload)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
-        queue = self.state / "queue.jsonl"
+        with patch.dict(os.environ, {hookstate.STATE_ENV: str(self.state)}):
+            queue = hookstate.queue_path(self.vault)
         self.assertTrue(queue.exists())
         entry_line = json.loads(queue.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(entry_line["path"], str(transcript))
@@ -140,7 +142,7 @@ class ClaudeHookWiringTest(unittest.TestCase):
         proc = self._run_event("SessionEnd", payload)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
-        self.assertFalse((self.state / "queue.jsonl").exists())
+        self.assertFalse(list(self.state.rglob("queue.jsonl")))
 
 class ClaudeHookConfigShapeTest(unittest.TestCase):
     """The shipped snippet must be a shape Claude Code actually recognises."""

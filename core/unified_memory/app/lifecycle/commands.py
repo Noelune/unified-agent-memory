@@ -87,7 +87,10 @@ def promote_preview(vault: Path) -> tuple[str, dict]:
 
 
 def promote_apply(vault: Path) -> tuple[str, dict]:
-    outcome = auto_promote_outcome(vault)
+    return promote_summary(auto_promote_outcome(vault))
+
+
+def promote_summary(outcome: dict) -> tuple[str, dict]:
     recovered = [{"name": r.get("name"), "action": r.get("action")} for r in outcome["recovered"]]
     data = {
         "dry_run": False,

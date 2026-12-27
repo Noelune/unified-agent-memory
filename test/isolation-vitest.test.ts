@@ -40,7 +40,7 @@ describe('vitest test isolation', () => {
       realConfig = join(userInfo().homedir, '.unified-memory.yaml')
     } catch (error) {
       const inherited = isolation!.info.protected.find((file) => basename(file) === '.unified-memory.yaml')
-      if (!inherited) throw error
+      if (!inherited || (error as { info?: { code?: string } }).info?.code !== 'ENOENT') throw error
       realConfig = inherited
     }
     expect(() => readFileSync(realConfig)).toThrow(/production path blocked/)

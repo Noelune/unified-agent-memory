@@ -112,46 +112,45 @@ function toRecallMode(value: unknown, fallback: RecallMode): RecallMode {
 
 // ── Configuration ───────────────────────────────────────────────────
 
-/**
- * Path of the core's own config file, mirroring `CONFIG_PATH` in the core's
- * `infra/config.py` (`Path.home() / ".unified-memory.yaml"`).
- *
- * The plugin needs this because the core resolves the vault from THREE places,
- * in this order: `UNIFIED_MEMORY_VAULT`, then the `vault:` key in this file,
- * then a built-in default. The plugin used to consult only its own cordis
- * config, so an install that relied on the file — which is exactly what
- * `setup.py init` writes — reported `configured: false` and made every tool
- * answer "not configured" while the HTTP routes happily served live data from
- * the same vault. The console and the agent disagreed about the same machine.
- */
+/** Default Core config; an explicit UNIFIED_MEMORY_CONFIG is validated strictly. */
 export const CORE_CONFIG_PATH = join(homedir(), '.unified-memory.yaml')
 
-/**
- * Read the `vault:` key from the core's config file, or '' when absent.
- *
- * Deliberately a tiny `key: value` parse rather than a YAML library: this is
- * the same subset the core's `parse_config()` accepts, the plugin has no YAML
- * dependency, and a malformed file must degrade to "no vault here" instead of
- * throwing during plugin load.
- */
-export function readCoreConfigVault(path: string = CORE_CONFIG_PATH): string {
+type ResolvedConfig = PluginConfig & {
+  coreConfigPath?: string
+}
+
+export function readCoreConfigVault(path: string = CORE_CONFIG_PATH, strict = false): string {
+  let bytes: Buffer
   try {
-    const text = readFileSync(path, 'utf-8')
-    for (const raw of text.split('\n')) {
-      const line = raw.split('#', 1)[0].trim()
-      if (!line || !line.includes(':')) continue
-      const idx = line.indexOf(':')
-      if (line.slice(0, idx).trim() !== 'vault') continue
-      return line
-        .slice(idx + 1)
-        .trim()
-        .replace(/^["']|["']$/g, '')
+    bytes = readFileSync(path)
+  } catch (error) {
+    if (!strict) return ''
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') {
+      throw new Error('config-missing: config file not found')
     }
-  } catch {
-    // Missing or unreadable file is not an error: it just means this source
-    // has nothing to contribute, and the next one in the chain decides.
+    throw new Error('config-unreadable: cannot read config file')
   }
-  return ''
+  let text: string
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    if (!strict) return ''
+    throw new Error('config-invalid: config file is not UTF-8')
+  }
+  let vault: string | undefined
+  for (const [index, raw] of text.split(/\r\n?|\n/).entries()) {
+    const line = raw.split('#', 1)[0].trim()
+    if (!line) continue
+    const colon = line.indexOf(':')
+    const key = colon < 0 ? '' : line.slice(0, colon).trim()
+    if (!key && strict) throw new Error(`config-invalid: invalid config line ${index + 1}`)
+    if (key === 'vault') {
+      vault = line.slice(colon + 1).trim().replace(/^"+|"+$/g, '').replace(/^'+|'+$/g, '')
+    }
+  }
+  if (vault !== undefined && !vault.trim()) throw new Error('config-invalid: empty vault')
+  return vault ?? ''
 }
 
 /**
@@ -211,11 +210,16 @@ export function resolveCatchupMode(value: unknown): CatchupMode {
 export function resolveConfig(
   config: Record<string, unknown> = {},
   opts: ResolveOptions = {},
-): PluginConfig {
+): ResolvedConfig {
   const env = opts.env ?? process.env
-  const vaultPath = String(
-    config.vaultPath || env.UNIFIED_MEMORY_VAULT || readCoreConfigVault() || '',
-  )
+  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
+  const custom = env.UNIFIED_MEMORY_CONFIG?.trim()
+  const configPath = custom
+    ? custom.replace(/^~(?=[/\\]|$)/, () => home)
+    : join(home, '.unified-memory.yaml')
+  const fileVault = readCoreConfigVault(configPath, Boolean(custom))
+  const override = config.vaultPath || env.UNIFIED_MEMORY_VAULT
+  const vaultPath = String(override || fileVault)
   // The agent name is the submission file prefix, i.e. the attribution of every
   // fact this runtime writes. Several DSH runtimes can share one vault (desktop,
   // web, tui, headless…), so the name follows the host's profile instead of
@@ -239,6 +243,7 @@ export function resolveConfig(
   )
   return {
     vaultPath,
+    ...(custom ? { coreConfigPath: configPath } : {}),
     agentName,
     agentNameSource,
     pythonPath: String(
@@ -514,13 +519,16 @@ export interface RunCoreOptions {
  * forced the recall path to inherit the tool path's ceiling.
  */
 export function runCore(
-  cfg: PluginConfig,
+  cfg: ResolvedConfig,
   args: string[],
   opts: RunCoreOptions = {},
 ): Promise<CoreResult> {
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS
   return new Promise((resolvePromise) => {
     const env: Record<string, string> = { ...process.env, ...(opts.env ?? {}) } as Record<string, string>
+    if (cfg.coreConfigPath && opts.env?.UNIFIED_MEMORY_CONFIG === undefined) {
+      env.UNIFIED_MEMORY_CONFIG = cfg.coreConfigPath
+    }
     if (cfg.vaultPath) env.UNIFIED_MEMORY_VAULT = cfg.vaultPath
     if (cfg.corePath) {
       const sep = process.platform === 'win32' ? ';' : ':'

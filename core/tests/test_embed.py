@@ -5,13 +5,86 @@ The live provider is never called here — tests cover the helpers, the
 graceful no-key degradation, and the vector storage round-trip. The real
 secrets file is never touched: SECRETS_PATH is redirected to a missing file.
 """
+import json
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from unified_memory.infra.store import get_conn
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory.infra.providers import embed
+
+
+class EmbedPrivacyTest(unittest.TestCase):
+    SENSITIVE = "password=indigo-<test-only-placeholder>"
+
+    def setUp(self):
+        self.vault = make_scratch_vault()
+        self.addCleanup(destroy_scratch, self.vault)
+        key = patch.object(embed, "get_api_key", return_value="FICTIONAL_TEST_KEY")
+        self.key = key.start()
+        self.addCleanup(key.stop)
+        http = patch("urllib.request.urlopen")
+        self.http = http.start()
+        self.addCleanup(http.stop)
+        self.respond_with(1.0)
+
+    def respond_with(self, *values):
+        items = [
+            {"index": index, "embedding": [value] * embed.EMBED_DIMS}
+            for index, value in enumerate(values)
+        ]
+        response = self.http.return_value.__enter__.return_value
+        response.read.return_value = json.dumps({"data": items[::-1]}).encode()
+
+    def test_sensitive_query_skips_cache_and_http(self):
+        with patch.object(embed, "query_cache_get", return_value=None) as read, \
+                patch.object(embed, "query_cache_put") as write:
+            vector = embed.embed_query_cached(self.vault, self.SENSITIVE)
+        self.http.assert_not_called()
+        read.assert_not_called()
+        write.assert_not_called()
+        self.assertIsNone(vector)
+
+    def test_sensitive_batch_input_skips_http(self):
+        vector = embed.embed_texts([self.SENSITIVE])
+        self.http.assert_not_called()
+        self.assertIsNone(vector)
+
+    def test_mixed_batch_keeps_vectors_with_their_rows(self):
+        rows = [
+            {"id": "first", "line": "indigo terminal"},
+            {"id": "private", "line": self.SENSITIVE},
+            {"id": "short", "line": "x"},
+            {"id": "last", "line": "orange terminal"},
+        ]
+        self.respond_with(1.0, 2.0)
+        with patch.object(embed, "pending_vector_rows", return_value=rows), \
+                patch.object(embed, "save_vectors") as save:
+            result = embed.embed_missing(self.vault, update=False)
+        self.http.assert_called_once()
+        body = json.loads(self.http.call_args.args[0].data)
+        self.assertEqual(body["input"], ["indigo terminal", "orange terminal"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["embedded"], 2)
+        save.assert_called_once_with(self.vault, [
+            ("first", embed.vector_to_blob([1.0] * embed.EMBED_DIMS)),
+            ("last", embed.vector_to_blob([2.0] * embed.EMBED_DIMS)),
+        ])
+
+    def test_normal_cache_hit_skips_http(self):
+        first = embed.embed_query_cached(self.vault, "indigo terminal")
+        self.assertIsNotNone(first)
+        self.http.assert_called_once()
+        self.http.reset_mock()
+        self.assertEqual(embed.embed_query_cached(self.vault, "indigo terminal"), first)
+        self.http.assert_not_called()
+
+    def test_unconfigured_query_skips_http(self):
+        self.key.return_value = ""
+        self.assertIsNone(embed.embed_query_cached(self.vault, "indigo terminal"))
+        self.http.assert_not_called()
 
 
 class EmbedTest(unittest.TestCase):

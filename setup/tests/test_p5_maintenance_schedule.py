@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = REPO / "setup" / "lifecycle_runner.py"
@@ -95,10 +96,17 @@ class MaintenanceScheduleTest(unittest.TestCase):
                             for rec in state["attempts"].values()))
 
         # No LLM key: queue-digest/drift report unavailable and consume nothing.
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "core"), *sys.path]):
+            from unified_memory.infra import hookstate
+
         hooks = self.home / ".unified-memory" / "hooks"
-        hooks.mkdir(parents=True, exist_ok=True)
-        queue = hooks / "queue.jsonl"
-        queue.write_text(json.dumps({"path": str(self.root / "missing.jsonl")}) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {hookstate.STATE_ENV: str(hooks)}):
+            queue = hookstate.queue_path(self.vault)
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text(json.dumps({
+            "path": str(self.root / "missing.jsonl"),
+            "vault_id": hookstate.vault_id(self.vault),
+        }) + "\n", encoding="utf-8")
         env_note = self.vault / "50-Agent-Context" / "常用路径与环境.md"
         env_note.write_text(env_note.read_text(encoding="utf-8")
                             + "- 默认端口为 7000（溯源：会话归档/2026-12-22.md）\n", encoding="utf-8", newline="\n")

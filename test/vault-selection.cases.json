@@ -1,0 +1,12 @@
+[
+  { "name": "custom file replaces default", "base": "vault: A\n", "custom": "vault: B\n", "expected": "B" },
+  { "name": "explicit vault wins", "base": "vault: A\n", "custom": "vault: B\n", "explicit": "C", "expected": "C" },
+  { "name": "last key wins", "base": "vault: A\n# vault: ignored\nvault: 'B folder' # last\n", "expected": "B folder" },
+  { "name": "quoted custom path", "custom": "\ufeffvault: \"B folder\"\n", "expected": "B folder" },
+  { "name": "empty vault", "base": "vault: A\n", "custom": "vault: # empty\n", "expected": null },
+  { "name": "empty last key", "base": "vault: A\nvault: ''\n", "expected": null },
+  { "name": "missing custom file", "base": "vault: A\n", "custom": null, "expected": null },
+  { "name": "invalid line after vault", "base": "vault: A\n", "custom": "vault: B\nPRIVATE_CONFIG_TEXT\n", "expected": null },
+  { "name": "custom file without vault", "base": "vault: A\n", "custom": "other: value\n", "expected": "" },
+  { "name": "no configuration", "expected": "" }
+]
