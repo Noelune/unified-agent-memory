@@ -29,10 +29,11 @@
  * @module src/client/Console
  */
 
-import { h, useState } from '../deps.ts'
+import { h, useEffect, useRef, useState } from '../deps.ts'
+import type { HTMLAttributes } from '../deps.ts'
 import type { SearchHit, StatsPayload } from './types.ts'
 import {
-  decideConflict, loadDoc,
+  decideConflict, loadDoc, setActiveTab, setSearchDraft, setSearchHybrid, usePanelState,
   useConflicts, useDoctor, usePreview, useRepair, useSearch, useStats,
 } from './store.ts'
 import type { RepairApi, RepairEntry } from './store.ts'
@@ -309,7 +310,9 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
   const conflicts = props.conflicts
   const [refusal, setRefusal] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [ruling, setRuling] = useState<string | null>(null)
+  const decisions = usePanelState().conflicts.decisions
+  const ruling = Object.keys(decisions).find(function (key) { return decisions[key].phase === 'submitting' })
+  const [confirming, setConfirming] = useState<{ key: string; choice: string } | null>(null)
 
   const rows = conflicts.items ?? []
 
@@ -320,19 +323,22 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
   }
 
   function rule(key: string, choice: string): void {
-    setRuling(key)
+    if (ruling) return
     setRefusal(null)
     setNotice(null)
     decideConflict(key, choice).then(function (r) {
-      setRuling(null)
       if (!r.ok) {
         setRefusal(decideReasonText(r.reason))
-        conflicts.reload()
+        if (r.reason === 'not-found') conflicts.reload()
         return
       }
       done(decideOutcomeText({ applied: r.applied, target: r.target, choice }))
       conflicts.reload()
     })
+  }
+
+  function askRule(key: string, choice: string): void {
+    setConfirming({ key, choice })
   }
 
   // Three states drawn from the same `null`, kept apart on purpose: still
@@ -397,16 +403,75 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
                       key: c.value,
                       type: 'button',
                       className: suggested ? 'dsh-memory-action dsh-memory-action-suggested' : 'dsh-memory-action',
-                      disabled: busy,
+                  disabled: Boolean(ruling),
                       title: c.hint,
-                      onClick: function () { rule(it.key, c.value) },
+                        onClick: function () { askRule(it.key, c.value) },
                     }, busy ? '处理中…' : (suggested ? c.label + '（Agent 建议）' : c.label))
                   }),
                 ),
+                confirming?.key === it.key
+                  ? h(ConflictConfirm, {
+                      choice: confirming.choice,
+                      doc: sides.doc,
+                      onCancel: function () { setConfirming(null) },
+                      onConfirm: function () {
+                        const choice = confirming.choice
+                        setConfirming(null)
+                        rule(it.key, choice)
+                      },
+                    })
+                  : null,
                 h('div', { className: 'dsh-memory-rulenote' }, CONFLICT_RULES_NOTE),
               )
             })),
         ),
+  )
+}
+
+function ConflictConfirm(props: {
+  choice: string
+  doc: string
+  onCancel: () => void
+  onConfirm: () => void
+}): Child {
+  const cancelRef = useRef<HTMLButtonElement | null>(null)
+  const choice = CONFLICT_CHOICES.find(function (item) { return item.value === props.choice })
+  useEffect(function () {
+    cancelRef.current?.focus()
+  }, [])
+  const dialogProps: HTMLAttributes<HTMLDivElement> = {
+    className: 'dsh-memory-confirm',
+    role: 'dialog',
+    'aria-label': '确认裁决',
+    onKeyDown: function (event) {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      props.onCancel()
+    },
+  }
+  return h('div', dialogProps,
+    h('p', { className: 'dsh-memory-confirm-target' }, '确认对「' + props.doc + '」执行“' + (choice?.label ?? props.choice) + '”？'),
+    h('p', { className: 'dsh-memory-confirm-note' },
+      props.choice === '用新'
+        ? '这会移除当前记忆并写入来提交，不能在面板内撤回。'
+        : props.choice === '保留旧'
+          ? '当前记忆会保留，来提交会被标记为不采用。'
+          : '当前记忆和来提交都会保留，之后可能同时参与召回。',
+    ),
+    h('div', { className: 'dsh-memory-confirm-row' },
+      h('button', {
+        ref: cancelRef,
+        type: 'button',
+        className: 'dsh-memory-act',
+        onClick: props.onCancel,
+      }, '取消'),
+      h('button', {
+        type: 'button',
+        className: 'dsh-memory-act dsh-memory-act-primary',
+        onClick: props.onConfirm,
+      }, '确认' + (choice?.label ?? '裁决')),
+    ),
   )
 }
 
@@ -426,8 +491,8 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
  * not re-hit the core.
  */
 function SearchTab(): Child {
-  const [query, setQuery] = useState('')
-  const [hybrid, setHybrid] = useState(false)
+  const { draftQuery: query, hybrid, submittedQuery } = usePanelState().search
+  const docRequest = useRef(0)
   const [openName, setOpenName] = useState<string | null>(null)
   const [docs, setDocs] = useState<Record<string, { body: string | null; path: string | null }>>({})
   const [docError, setDocError] = useState<string | null>(null)
@@ -436,23 +501,28 @@ function SearchTab(): Child {
 
   function submit(): void {
     const q = query.trim()
-    if (q) search.run(q, hybrid)
+    if (!q) return
+    docRequest.current += 1
+    setOpenName(null)
+    setDocBusy(false)
+    setDocError(null)
+    search.run(q, hybrid)
   }
 
   function toggle(name: string): void {
+    const request = ++docRequest.current
+    setDocBusy(false)
     if (openName === name) { setOpenName(null); return }
     setOpenName(name)
     setDocError(null)
-    if (docs[name] !== undefined) return
+    if (Object.hasOwn(docs, name)) return
     setDocBusy(true)
     loadDoc(name).then(function (r) {
+      if (request !== docRequest.current) return
       setDocBusy(false)
       if (!r.ok) { setDocError(openFailureText(r.reason)); return }
       setDocs(function (prev) {
-        const next: Record<string, { body: string | null; path: string | null }> = {}
-        for (const k of Object.keys(prev)) next[k] = prev[k]
-        next[name] = { body: r.body, path: r.path }
-        return next
+        return { ...prev, [name]: { body: r.body, path: r.path } }
       })
     })
   }
@@ -466,7 +536,7 @@ function SearchTab(): Child {
         placeholder: '搜索记忆库…',
         'aria-label': '搜索记忆库',
         onInput: function (e: { target?: { value?: string } }) {
-          setQuery(String(e.target?.value ?? ''))
+          setSearchDraft(String(e.target?.value ?? ''))
         },
         onKeyDown: function (e: { key?: string }) { if (e.key === 'Enter') submit() },
       }),
@@ -475,7 +545,7 @@ function SearchTab(): Child {
         className: 'dsh-memory-toggle',
         'data-on': hybrid ? 'true' : 'false',
         'aria-pressed': hybrid ? 'true' : 'false',
-        onClick: function () { setHybrid(!hybrid) },
+        onClick: function () { setSearchHybrid(!hybrid) },
       }, 'hybrid'),
     ),
     h('div', { className: 'dsh-memory-card dsh-memory-card-lead' },
@@ -484,7 +554,9 @@ function SearchTab(): Child {
         h('b', null, hybrid ? 'hybrid' : 'local'),
         h('span', { className: 'dsh-memory-cardcount' },
           String(search.results.length) + ' hits')),
-      search.busy
+      !submittedQuery
+        ? h(Empty, { title: '输入关键词，按回车搜索' })
+        : search.busy
         ? h(Skeleton, null)
         : search.error
           ? h(Failure, {
@@ -496,11 +568,11 @@ function SearchTab(): Child {
             : h('div', { className: 'dsh-memory-rows' },
                 ...search.results.map(function (r: SearchHit) {
                   const open = openName === r.doc
-                  const doc = docs[r.doc]
+                const doc = Object.hasOwn(docs, r.doc) ? docs[r.doc] : undefined
                   return h(Hit, {
                     key: r.doc,
                     hit: r,
-                    query: query.trim(),
+                  query: submittedQuery,
                     open,
                     loading: open && docBusy && doc === undefined,
                     body: doc?.body ?? null,
@@ -875,7 +947,8 @@ function StatsTab(props: { stats: StatsFeed }): Child {
 
 /** The four-pane console. Every pane reads the payload the caller already holds. */
 export function Console(props: { status?: ConsoleStatus | null }): Child {
-  const [active, setActive] = useState<TabId>(CONSOLE_TABS[0])
+  const panel = usePanelState()
+  const active = panel.shell.activeTab
   const status = props.status ?? null
   const stats = useStats()
   const conflicts = useConflicts()
@@ -883,7 +956,7 @@ export function Console(props: { status?: ConsoleStatus | null }): Child {
   const Pane = TAB_PANE[active]
 
   return h('div', { className: 'dsh-memory-console' },
-    h(TabBar, { active, onPick: setActive, waiting }),
+    h(TabBar, { active, onPick: setActiveTab, waiting }),
     h(Pane, { status, stats, conflicts }),
   )
 }
