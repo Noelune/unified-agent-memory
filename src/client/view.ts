@@ -97,7 +97,7 @@ function summaryValue(state: ReadState<unknown>): string {
 
 export function panelSummary(input: PanelSummaryInput): PanelSummaryItem[] {
   const conflictCount = input.conflicts.data?.length
-  const status = input.status.data
+  const status = input.status.phase === 'error' ? null : input.status.data
   const statusStats = status?.stats ?? null
   const stats = input.stats.data
   const doctor = input.doctor.data

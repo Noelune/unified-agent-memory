@@ -1105,19 +1105,19 @@ describe('runUpdate', () => {
     expect(second.phase).toBe('running')
     expect(calls).toHaveLength(1)
 
-    settle({ status: 'installed', version: '0.8.5' })
+    settle({ ok: true, status: 'installed', version: '0.8.5' })
     expect((await first).phase).toBe('installed')
   })
 })
 
 describe('readUpdateOutcome', () => {
   it('maps installed to a finished install', () => {
-    expect(readUpdateOutcome(200, { status: 'installed', version: '0.8.5' }))
+    expect(readUpdateOutcome(200, { ok: true, status: 'installed', version: '0.8.5' }))
       .toEqual({ phase: 'installed', version: '0.8.5', reason: null })
   })
 
   it('maps up-to-date to "nothing to do", not to a failure', () => {
-    expect(readUpdateOutcome(200, { status: 'up-to-date', version: '0.8.4' }).phase).toBe('current')
+    expect(readUpdateOutcome(200, { ok: true, status: 'up-to-date', version: '0.8.4' }).phase).toBe('current')
   })
 
   it('keeps unsupported and unknown-version as failures with their own reason', () => {
@@ -1137,6 +1137,12 @@ describe('readUpdateOutcome', () => {
 
   it('never treats a non-2xx install response as success', () => {
     expect(readUpdateOutcome(500, { status: 'installed', version: '0.8.5' })).toEqual({
+      phase: 'failed', version: null, reason: 'installed',
+    })
+  })
+
+  it('never treats a 2xx ok:false response as success', () => {
+    expect(readUpdateOutcome(200, { ok: false, status: 'installed', version: '0.8.5' })).toEqual({
       phase: 'failed', version: null, reason: 'installed',
     })
   })

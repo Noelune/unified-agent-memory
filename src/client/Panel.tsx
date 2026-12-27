@@ -11,7 +11,7 @@
 
 import { h, useEffect, useRef, useState } from '../deps.ts'
 import { Console } from './Console.tsx'
-import { loadSettings, saveSettings } from './settings.ts'
+import { loadSettings, sameSettingValue, saveSettings } from './settings.ts'
 import type { SettingsField, SettingsKey, SettingsValue } from '../route-settings.ts'
 import { adoptStyles } from './styles.ts'
 import { runUpdate, setActiveTab, setOpen, useMemoryOpen, useMemoryState, usePanelState, useUpdateProgress } from './store.ts'
@@ -229,7 +229,7 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
 
   function dirty(): boolean {
     return fields.some(function (field) {
-      return Boolean(reset[field.key]) || draft[field.key] !== field.value
+      return Boolean(reset[field.key]) || !sameSettingValue(field, draft[field.key])
     })
   }
 
@@ -245,7 +245,7 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
     const resetKeys: SettingsKey[] = []
     fields.forEach(function (field) {
       if (reset[field.key]) resetKeys.push(field.key)
-      else if (draft[field.key] !== field.value) values[field.key] = draft[field.key]
+      else if (!sameSettingValue(field, draft[field.key])) values[field.key] = draft[field.key]
     })
     savingRef.current = true
     setSaving(true)

@@ -74,6 +74,12 @@ describe('client panel rebuild', () => {
       /pointer-events:\s*auto/,
     )
   })
+
+  it('does not document the retired remoteEnabled field in current docs', () => {
+    for (const path of ['docs/DESKTOP.md', 'docs/JSON-CONTRACT.md']) {
+      expect(read(path)).not.toContain('remoteEnabled')
+    }
+  })
 })
 
 // ── The badge: "可更新", and the click that opens the panel ─────────

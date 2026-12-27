@@ -41,10 +41,10 @@ import {
   BreakdownDonut, CalendarHeatmap, GrowthChart, TopBars,
 } from './Figures.tsx'
 import {
-  BADGE_TAB, COMMAND_NOTE, CONFLICT_ADVICE_LABEL, CONFLICT_CHOICES, CONFLICT_EMPTY,
+  COMMAND_NOTE, CONFLICT_ADVICE_LABEL, CONFLICT_CHOICES, CONFLICT_EMPTY,
   CONFLICT_INCOMING_LABEL, CONFLICT_LEAD, CONFLICT_NOW_LABEL, CONFLICT_RULES_NOTE,
   conflictSourceHint,
-  CONSOLE_TABS, SEVERITY_LABEL, TAB_LABEL,
+  CONSOLE_TABS, panelTabs, SEVERITY_LABEL, TAB_LABEL,
   conflictSides, decideOutcomeText, decideReasonText,
   healthFindings, healthRows, healthSummary, highlightParts,
   issueTitle, openFailureText, rowFindings, searchFailureText, splitHealth, statKpis,
@@ -138,10 +138,11 @@ type Child = ReturnType<typeof h> | string | number | boolean | null | undefined
 
 // ── Primitives ──────────────────────────────────────────────────────
 
-/** Tab strip. The open-question count rides on `BADGE_TAB` only — see view.ts. */
+/** Tab strip. The open-question count is supplied by `panelTabs` — see view.ts. */
 function TabBar(props: { active: TabId; onPick: (t: TabId) => void; waiting: number }): Child {
   return h('div', { className: 'dsh-memory-tabs' },
-    ...CONSOLE_TABS.map(function (t: TabId) {
+    ...panelTabs(props.waiting).map(function (tab) {
+      const t = tab.id
       return h('button', {
         key: t,
         type: 'button',
@@ -157,7 +158,7 @@ function TabBar(props: { active: TabId; onPick: (t: TabId) => void; waiting: num
         // queue — so the digit and the list it counts are one thing. `title`
         // still spells the subject out for a reader who arrives at the badge
         // cold, because 「需要你裁决」 says who decides but not what.
-        t === BADGE_TAB && props.waiting > 0
+        tab.badge !== null && tab.badge > 0
           ? h('span', { className: 'dsh-memory-pill', title: String(props.waiting) + ' 条需要你裁决' },
               String(props.waiting))
           : null,
@@ -308,11 +309,17 @@ function factLine(side: ConflictSide): Child {
 
 function InboxTab(props: { conflicts: ConflictsFeed }): Child {
   const conflicts = props.conflicts
+  const aliveRef = useRef(true)
   const [refusal, setRefusal] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const decisions = usePanelState().conflicts.decisions
   const ruling = Object.keys(decisions).find(function (key) { return decisions[key].phase === 'submitting' })
   const [confirming, setConfirming] = useState<{ key: string; choice: string } | null>(null)
+
+  useEffect(function () {
+    aliveRef.current = true
+    return function () { aliveRef.current = false }
+  }, [])
 
   const rows = conflicts.items ?? []
 
@@ -327,6 +334,7 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
     setRefusal(null)
     setNotice(null)
     decideConflict(key, choice).then(function (r) {
+      if (!aliveRef.current) return
       if (!r.ok) {
         setRefusal(decideReasonText(r.reason))
         if (r.reason === 'not-found') conflicts.reload()
@@ -492,12 +500,21 @@ function ConflictConfirm(props: {
  */
 function SearchTab(): Child {
   const { draftQuery: query, hybrid, submittedQuery } = usePanelState().search
+  const aliveRef = useRef(true)
   const docRequest = useRef(0)
   const [openName, setOpenName] = useState<string | null>(null)
   const [docs, setDocs] = useState<Record<string, { body: string | null; path: string | null }>>({})
   const [docError, setDocError] = useState<string | null>(null)
   const [docBusy, setDocBusy] = useState(false)
   const search = useSearch()
+
+  useEffect(function () {
+    aliveRef.current = true
+    return function () {
+      aliveRef.current = false
+      docRequest.current += 1
+    }
+  }, [])
 
   function submit(): void {
     const q = query.trim()
@@ -518,7 +535,7 @@ function SearchTab(): Child {
     if (Object.hasOwn(docs, name)) return
     setDocBusy(true)
     loadDoc(name).then(function (r) {
-      if (request !== docRequest.current) return
+      if (!aliveRef.current || request !== docRequest.current) return
       setDocBusy(false)
       if (!r.ok) { setDocError(openFailureText(r.reason)); return }
       setDocs(function (prev) {
@@ -820,7 +837,12 @@ function FindingCard(props: { finding: HealthFinding; repair: RepairApi }): Chil
  * rather than to a button that silently does nothing.
  */
 function CopyBrief(props: { text: string }): Child {
+  const aliveRef = useRef(true)
   const [state, setState] = useState<'idle' | 'done' | 'manual'>('idle')
+  useEffect(function () {
+    aliveRef.current = true
+    return function () { aliveRef.current = false }
+  }, [])
   if (state === 'manual') return h('pre', { className: 'dsh-memory-brief' }, props.text)
 
   // Built through a local on purpose. `Child` is a union that includes
@@ -835,8 +857,8 @@ function CopyBrief(props: { text: string }): Child {
       const clip = typeof navigator === 'undefined' ? undefined : navigator.clipboard
       if (!clip || typeof clip.writeText !== 'function') { setState('manual'); return }
       clip.writeText(props.text).then(
-        function () { setState('done') },
-        function () { setState('manual') },
+        function () { if (aliveRef.current) setState('done') },
+        function () { if (aliveRef.current) setState('manual') },
       )
     },
   }, state === 'done' ? '已复制' : '复制任务包')
@@ -922,12 +944,12 @@ function StatsTab(props: { stats: StatsFeed }): Child {
 
   if (!data) {
     return h('div', { className: 'dsh-memory-pane' },
-      h(Failure, {
-        text: props.stats.status === 'loading'
-          ? '正在读取统计数据…'
-          : '统计数据读取失败，记忆核心暂不可用',
-        onRetry: props.stats.status === 'error' ? props.stats.reload : undefined,
-      }),
+      props.stats.status === 'loading'
+        ? h(Skeleton, null)
+        : h(Failure, {
+            text: '统计数据读取失败，记忆核心暂不可用',
+            onRetry: props.stats.status === 'error' ? props.stats.reload : undefined,
+          }),
     )
   }
 

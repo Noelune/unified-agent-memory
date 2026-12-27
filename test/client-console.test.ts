@@ -50,6 +50,7 @@ import {
   healthSummary,
   highlightParts,
   openFailureText,
+  panelTabs,
   panelSummary,
   searchFailureText,
   splitHealth,
@@ -331,6 +332,19 @@ describe('wiring: the search pane opens what it found', () => {
   })
 })
 
+describe('local async callbacks respect component lifetime', () => {
+  it('guards inbox, document, and clipboard callbacks after unmount', () => {
+    for (const name of ['InboxTab', 'SearchTab', 'CopyBrief']) {
+      const start = CONSOLE_CODE.indexOf(`function ${name}`)
+      const end = CONSOLE_CODE.indexOf('\nfunction ', start + 1)
+      const body = CONSOLE_CODE.slice(start, end < 0 ? CONSOLE_CODE.length : end)
+      expect(body, `${name} must be present`).toContain('const aliveRef = useRef(true)')
+      expect(body, `${name} must close its liveness guard`).toContain('aliveRef.current = false')
+      expect(body, `${name} must check liveness before applying async state`).toMatch(/if \(!?aliveRef\.current/)
+    }
+  })
+})
+
 describe('wiring: the stats pane answers before it draws', () => {
   function statsBody(): string {
     const at = CONSOLE_CODE.indexOf('function StatsTab(')
@@ -355,7 +369,8 @@ describe('wiring: the stats pane answers before it draws', () => {
   it('offers a retry when the feed failed, and says so while loading', () => {
     const body = statsBody()
     expect(body).toMatch(/props\.stats\.reload/)
-    expect(body).toMatch(/正在读取统计数据/)
+    expect(body).toMatch(/props\.stats\.status === 'loading'[\s\S]*h\(Skeleton, null\)/)
+    expect(body).not.toContain('正在读取统计数据')
   })
 })
 
@@ -402,7 +417,8 @@ describe('wiring: the pending count rides the queue it counts', () => {
     // travels as a view.ts constant: a second tab-id literal in the component is
     // banned by the test above ("the tab ids should be declared once, in view.ts").
     expect(CONSOLE_TABS).toContain(BADGE_TAB)
-    expect(CONSOLE_CODE).toMatch(/t\s*===\s*BADGE_TAB[\s\S]{0,160}dsh-memory-pill/)
+    expect(panelTabs(3).find((tab) => tab.id === BADGE_TAB)?.badge).toBe(3)
+    expect(CONSOLE_CODE).toMatch(/tab\.badge !== null && tab\.badge > 0[\s\S]{0,120}dsh-memory-pill/)
   })
 
   it('spells out the subject for a reader who arrives at the badge cold', () => {
@@ -1515,11 +1531,11 @@ describe('wiring: MemorySheet renders the Console', () => {
 
 describe('wiring: the four tabs come from CONSOLE_TABS', () => {
   it('derives the tab strip from the constant instead of four literals', () => {
-    // The mutation to catch: replacing `CONSOLE_TABS.map(...)` with four
+    // The mutation to catch: replacing `panelTabs(...)` with four
     // hand-written buttons. That would still render four tabs and still pass
     // the value test on CONSOLE_TABS itself — the array would simply stop
     // driving anything.
-    expect(CONSOLE_CODE).toMatch(/CONSOLE_TABS\.map\(/)
+    expect(CONSOLE_CODE).toMatch(/panelTabs\(props\.waiting\)\.map\(/)
   })
 
   it('does not hardcode the tab list a second time', () => {
@@ -2152,5 +2168,17 @@ describe('panelSummary', () => {
       doctor: state('idle', null),
     })
     expect(items.map((item) => item.value)).toEqual(['读取中', '读取中', '读取中', '读取中'])
+  })
+
+  it('does not show a stale status snapshot after the status read fails', () => {
+    const items = panelSummary({
+      status: state('error', status),
+      conflicts: state('idle', null),
+      stats: state('idle', null),
+      doctor: state('idle', null),
+    })
+    expect(items[1].value).toBe('不可用')
+    expect(items[1].value).not.toBe('42')
+    expect(items[2].value).toBe('不可用')
   })
 })

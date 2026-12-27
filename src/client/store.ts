@@ -130,10 +130,11 @@ function startPolling(): () => void {
           if (err.name === 'AbortError') return
           if (mine !== statusRequest) return
           setStatus({
-            ...panel.status,
             phase: 'error',
+            data: null,
             error: panelError('status-unavailable', err.message || '状态暂不可用'),
             requestedAt,
+            receivedAt: null,
           })
         })
         .finally(function () {
@@ -463,13 +464,16 @@ export function _resetUpdateForTesting(): void {
  */
 export function readUpdateOutcome(
   http: number,
-  body: { status?: unknown; version?: unknown; reason?: unknown } | null,
+  body: { ok?: unknown; status?: unknown; version?: unknown; reason?: unknown } | null,
 ): UpdateProgress {
   const status = typeof body?.status === 'string' ? body.status : ''
   const version = typeof body?.version === 'string' ? body.version : null
   const reason = typeof body?.reason === 'string' ? body.reason : null
   if (http < 200 || http >= 300) {
     return { phase: 'failed', version: null, reason: reason ?? (status || 'HTTP ' + http) }
+  }
+  if (body?.ok !== true) {
+    return { phase: 'failed', version: null, reason: reason ?? (status || '响应不是有效的更新结果') }
   }
   if (status === 'installed') return { phase: 'installed', version, reason: null }
   if (status === 'up-to-date') return { phase: 'current', version, reason: null }
@@ -500,7 +504,7 @@ export async function runUpdate(): Promise<UpdateProgress> {
       body: '{}',
     })
     const body = (await r.json().catch(function () { return null })) as
-      { status?: unknown; version?: unknown; reason?: unknown } | null
+      { ok?: unknown; status?: unknown; version?: unknown; reason?: unknown } | null
     setProgress(readUpdateOutcome(r.status, body))
   } catch (error) {
     setProgress({
@@ -719,11 +723,12 @@ export async function loadPreview(
     if (!r.ok) return null
     const body = (await r.json()) as Partial<PreviewData> & { ok?: boolean }
     if (body.ok !== true) return null
+    if (!Array.isArray(body.items)) return null
     return {
       view: String(body.view ?? view),
       status: String(body.status ?? 'ok'),
       count: Number(body.count ?? 0),
-      items: Array.isArray(body.items) ? body.items : [],
+      items: body.items,
     }
   } catch {
     return null

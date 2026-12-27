@@ -13,6 +13,19 @@ export interface SettingsFailure {
   field?: string
 }
 
+export function sameSettingValue(
+  field: SettingsField,
+  value: SettingsValue | string | undefined,
+): boolean {
+  if (field.kind !== 'number') return value === field.value
+  const number = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() !== ''
+      ? Number(value)
+      : NaN
+  return Number.isFinite(number) && number === field.value
+}
+
 export async function loadSettings(signal?: AbortSignal): Promise<SettingsSnapshot | SettingsFailure> {
   try {
     const response = await fetch(SETTINGS_URL, {
