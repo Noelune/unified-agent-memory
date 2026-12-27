@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -23,6 +23,7 @@ import {
   buildPreviewArgv,
   buildSubmitArgv,
   readCoreConfigVault,
+  runCore,
   DEPLOY_TASKBOOK,
 } from '../src/utils.ts'
 
@@ -154,6 +155,59 @@ describe('resolveConfig', () => {
     process.env.UNIFIED_MEMORY_AGENT = 'team-lead'
     process.env.DSH_PROFILE = 'desktop'
     expect(resolveConfig({ agentName: 'auditor' }).agentName).toBe('auditor')
+  })
+
+  const vaultCases: Array<{
+    name: string
+    base?: string
+    custom?: string | null
+    explicit?: string
+    expected: string | null
+  }> = JSON.parse(readFileSync(new URL('./vault-selection.cases.json', import.meta.url), 'utf8'))
+
+  it.each(vaultCases)('vault selection: $name', async (sample) => {
+    const home = mkdtempSync(join(tmpdir(), 'uam-vault-'))
+    try {
+      const custom = join(home, 'custom.yaml')
+      if (sample.base !== undefined) writeFileSync(join(home, '.unified-memory.yaml'), sample.base)
+      if (sample.custom != null) writeFileSync(custom, sample.custom)
+      const env = {
+        HOME: home,
+        USERPROFILE: home,
+        UNIFIED_MEMORY_CONFIG: sample.custom === undefined ? '' : custom,
+        UNIFIED_MEMORY_VAULT: '',
+      }
+      const configure = () => resolveConfig({
+        vaultPath: sample.explicit,
+        pythonPath: process.platform === 'win32' ? 'python' : 'python3',
+        corePath: join(process.cwd(), 'core'),
+      }, { env })
+      if (sample.expected === null) {
+        expect(configure).toThrow(/config-(invalid|missing)/)
+        expect(configure).not.toThrow(/PRIVATE_CONFIG_TEXT/)
+        return
+      }
+      const cfg = configure()
+      expect(cfg.vaultPath).toBe(sample.expected)
+      if (!sample.expected) return
+      writeFileSync(join(home, 'vault_probe.py'), [
+        'import os',
+        'from pathlib import Path',
+        'from unified_memory.infra.config import resolve_vault',
+        'target = str(resolve_vault()) + "|" + os.getenv("UNIFIED_MEMORY_VAULT", "")',
+        'Path(__file__).with_name("target.txt").write_text(target, encoding="utf-8")',
+      ].join('\n'))
+      const result = await runCore(cfg, [], {
+        module: 'vault_probe',
+        env: { ...env, PYTHONPATH: home },
+      })
+      expect(result.ok, JSON.stringify(result)).toBe(true)
+      expect(readFileSync(join(home, 'target.txt'), 'utf8')).toBe(
+        sample.expected + '|' + (sample.explicit ?? ''),
+      )
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('treats an absent core config file as "no vault from that source"', () => {

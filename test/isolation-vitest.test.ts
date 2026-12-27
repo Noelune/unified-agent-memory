@@ -6,7 +6,7 @@
 
 import { readFileSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { resolveConfig } from '../src/utils.ts'
 
@@ -35,7 +35,14 @@ describe('vitest test isolation', () => {
   })
 
   it('refuses the real core config and records the attempt', () => {
-    const realConfig = join(userInfo().homedir, '.unified-memory.yaml')
+    let realConfig: string
+    try {
+      realConfig = join(userInfo().homedir, '.unified-memory.yaml')
+    } catch (error) {
+      const config = isolation!.info.protected.find(path => basename(path) === '.unified-memory.yaml')
+      if (!config || (error as { info?: { code?: string } }).info?.code !== 'ENOENT') throw error
+      realConfig = config
+    }
     expect(() => readFileSync(realConfig)).toThrow(/production path blocked/)
     // Consumed here so the per-test hook does not fail this (deliberate) case.
     expect(isolation!.violations.splice(0)).toHaveLength(1)
