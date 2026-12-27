@@ -17,11 +17,19 @@ import { buildRepairPrompt } from '../repair-prompt.ts'
 import type { RepairEnv } from '../repair-prompt.ts'
 import { runningOf, sendBrief, sessionsOf } from './agent-bridge.ts'
 import { IDLE_UPDATE } from './view.ts'
-import type { HealthFinding, UpdateProgress } from './view.ts'
+import type { HealthFinding } from './view.ts'
+import { createMutationState, createPanelState, createReadState } from './types.ts'
 import type {
-  DoctorCounts, DoctorIssue, DoctorPayload,
-  PreviewData, PreviewView, SearchHit, StatsData, StatsPayload, StatusPayload,
+  ConflictDetail, ConflictItem, ConflictSideDetail, PanelError,
+  DoctorCounts, DoctorIssue, DoctorPayload, PanelState, PanelTab,
+  PreviewData, PreviewView, ReadState, SearchHit, StatsData, StatsPayload, StatusPayload,
+  UpdateProgress,
 } from './types.ts'
+
+export type {
+  ConflictDetail, ConflictItem, ConflictSideDetail, RepairEntry, RepairPhase,
+} from './types.ts'
+import type { RepairEntry } from './types.ts'
 
 export const STATUS_URL = '/api/dsh-unified-agent-memory/status'
 export const POLL_INTERVAL_MS = 10000
@@ -63,20 +71,28 @@ export interface MemoryState {
   fetchError: boolean
 }
 
-let state: MemoryState = { data: null, fetchError: false }
-let open = false
+let panel: PanelState = createPanelState()
 let pollers = 0
 let timer: number | null = null
 let abort: AbortController | null = null
+let statusRequest = 0
 const listeners = new Set<() => void>()
 
 function emit(): void {
   listeners.forEach(function (fn) { fn() })
 }
 
-function setState(next: MemoryState): void {
-  state = next
+function setPanel(next: PanelState): void {
+  panel = next
   emit()
+}
+
+function panelError(code: string, message: string, retryable = true): PanelError {
+  return { code, message, retryable }
+}
+
+function setStatus(next: ReadState<StatusPayload>): void {
+  setPanel({ ...panel, status: next })
 }
 
 /** Begin polling; returns the disposer that stops it once the last reader leaves. */
@@ -85,24 +101,50 @@ function startPolling(): () => void {
   if (pollers === 1) {
     abort = new AbortController()
     const tick = function (): void {
+      const mine = ++statusRequest
+      const requestedAt = Date.now()
+      setStatus({
+        ...panel.status,
+        phase: 'loading',
+        error: null,
+        requestedAt,
+      })
       window
         .fetch(STATUS_URL, { signal: abort!.signal, cache: 'no-store' })
         .then(function (r: Response) {
           if (!r.ok) throw new Error('HTTP ' + r.status)
           return r.json() as Promise<StatusPayload>
         })
-        .then(function (d) { setState({ data: d, fetchError: false }) })
+        .then(function (d) {
+          if (mine !== statusRequest) return
+          setStatus({
+            phase: 'success',
+            data: d,
+            error: null,
+            requestedAt,
+            receivedAt: Date.now(),
+          })
+        })
         .catch(function (err: Error) {
           if (err.name === 'AbortError') return
-          setState({ data: state.data, fetchError: true })
+          if (mine !== statusRequest) return
+          setStatus({
+            ...panel.status,
+            phase: 'error',
+            error: panelError('status-unavailable', err.message || '状态暂不可用'),
+            requestedAt,
+          })
         })
-      timer = window.setTimeout(tick, POLL_INTERVAL_MS)
+        .finally(function () {
+          if (mine === statusRequest) timer = window.setTimeout(tick, POLL_INTERVAL_MS)
+        })
     }
     tick()
   }
   return function () {
     pollers -= 1
     if (pollers > 0) return
+    statusRequest += 1
     if (timer !== null) { window.clearTimeout(timer); timer = null }
     if (abort) { abort.abort(); abort = null }
   }
@@ -114,15 +156,23 @@ export function subscribe(fn: () => void): () => void {
   return function () { listeners.delete(fn) }
 }
 
-export function isOpen(): boolean { return open }
+export function isOpen(): boolean { return panel.shell.open }
 
 export function setOpen(next: boolean): void {
-  if (open === next) return
-  open = next
-  emit()
+  if (panel.shell.open === next) return
+  setPanel({ ...panel, shell: { ...panel.shell, open: next } })
 }
 
-export function current(): MemoryState { return state }
+export function current(): MemoryState {
+  return { data: panel.status.data, fetchError: panel.status.phase === 'error' }
+}
+
+export function currentPanelState(): PanelState { return panel }
+
+export function setActiveTab(tab: PanelTab): void {
+  if (panel.shell.activeTab === tab) return
+  setPanel({ ...panel, shell: { ...panel.shell, activeTab: tab } })
+}
 
 /**
  * Read the shared state from a Slot occupant.
@@ -153,6 +203,232 @@ export function useMemoryOpen(): boolean {
   return snap
 }
 
+export function usePanelState(): PanelState {
+  const [snap, setSnap] = useState<PanelState>(currentPanelState)
+  useEffect(function () {
+    const unsub = subscribe(function () { setSnap(currentPanelState()) })
+    setSnap(currentPanelState())
+    return unsub
+  }, [])
+  return snap
+}
+
+export function setSearchDraft(query: string): void {
+  if (panel.search.draftQuery === query) return
+  setPanel({ ...panel, search: { ...panel.search, draftQuery: query } })
+}
+
+export function setSearchHybrid(hybrid: boolean): void {
+  if (panel.search.hybrid === hybrid) return
+  setPanel({ ...panel, search: { ...panel.search, hybrid } })
+}
+
+function setSearchLoading(query?: string, hybrid?: boolean): void {
+  const now = Date.now()
+  setPanel({
+    ...panel,
+    search: {
+      ...panel.search,
+      ...(query === undefined ? {} : { draftQuery: query, submittedQuery: query }),
+      ...(hybrid === undefined ? {} : { hybrid }),
+      results: {
+        ...panel.search.results,
+        phase: 'loading',
+        data: null,
+        error: null,
+        requestedAt: now,
+        receivedAt: null,
+      },
+    },
+  })
+}
+
+function setSearchResults(results: SearchHit[]): void {
+  setPanel({
+    ...panel,
+    search: {
+      ...panel.search,
+      results: {
+        ...panel.search.results,
+        phase: results.length === 0 ? 'empty' : 'success',
+        data: results,
+        error: null,
+        receivedAt: Date.now(),
+      },
+    },
+  })
+}
+
+function setSearchError(message: string): void {
+  setPanel({
+    ...panel,
+    search: {
+      ...panel.search,
+      results: {
+        ...panel.search.results,
+        phase: 'error',
+        data: null,
+        error: panelError('search-unavailable', message),
+        receivedAt: Date.now(),
+      },
+    },
+  })
+}
+
+function setPreviewLoading(view: PreviewView): void {
+  const previous = panel.previews[view] ?? createReadState<PreviewData>()
+  setPanel({
+    ...panel,
+    previews: {
+      ...panel.previews,
+      [view]: {
+        ...previous,
+        phase: 'loading',
+        data: null,
+        error: null,
+        requestedAt: Date.now(),
+        receivedAt: null,
+      },
+    },
+  })
+}
+
+function setPreviewData(view: PreviewView, data: PreviewData | null): void {
+  const previous = panel.previews[view] ?? createReadState<PreviewData>()
+  setPanel({
+    ...panel,
+    previews: {
+      ...panel.previews,
+      [view]: data
+        ? { ...previous, phase: 'success', data, error: null, receivedAt: Date.now() }
+        : {
+            ...previous,
+            phase: 'error',
+            data: null,
+            error: panelError('preview-unavailable', '队列暂不可用'),
+            receivedAt: Date.now(),
+          },
+    },
+  })
+}
+
+function setConflictsLoading(): void {
+  setPanel({
+    ...panel,
+    conflicts: {
+      ...panel.conflicts,
+      list: {
+        ...panel.conflicts.list,
+        phase: 'loading',
+        data: null,
+        error: null,
+        requestedAt: Date.now(),
+        receivedAt: null,
+      },
+    },
+  })
+}
+
+function setConflictsData(items: ConflictItem[] | null): void {
+  setPanel({
+    ...panel,
+    conflicts: {
+      ...panel.conflicts,
+      decisions: Object.fromEntries(Object.entries(panel.conflicts.decisions).filter(function ([, decision]) {
+        return decision.phase === 'submitting'
+      })),
+      list: items
+        ? {
+            ...panel.conflicts.list,
+            phase: items.length === 0 ? 'empty' : 'success',
+            data: items,
+            error: null,
+            receivedAt: Date.now(),
+          }
+        : {
+            ...panel.conflicts.list,
+            phase: 'error',
+            data: null,
+            error: panelError('conflicts-unavailable', '裁决队列暂不可用'),
+            receivedAt: Date.now(),
+          },
+    },
+  })
+}
+
+function setDecisionState(key: string, next: PanelState['conflicts']['decisions'][string]): void {
+  setPanel({
+    ...panel,
+    conflicts: {
+      ...panel.conflicts,
+      decisions: { ...panel.conflicts.decisions, [key]: next },
+    },
+  })
+}
+
+function setRepairEntries(entries: Record<string, RepairEntry>): void {
+  setPanel({ ...panel, repairs: entries })
+}
+
+function setStatsLoading(): void {
+  setPanel({
+    ...panel,
+    stats: {
+      ...panel.stats,
+      phase: 'loading',
+      data: null,
+      error: null,
+      requestedAt: Date.now(),
+      receivedAt: null,
+    },
+  })
+}
+
+function setStatsPayload(payload: StatsPayload): void {
+  setPanel({
+    ...panel,
+    stats: payload.status === 'ok' && payload.data
+      ? { ...panel.stats, phase: 'success', data: payload.data, error: null, receivedAt: Date.now() }
+      : {
+          ...panel.stats,
+          phase: 'error',
+          data: null,
+          error: panelError('stats-unavailable', '统计暂不可用'),
+          receivedAt: Date.now(),
+        },
+  })
+}
+
+function setDoctorLoading(): void {
+  setPanel({
+    ...panel,
+    doctor: {
+      ...panel.doctor,
+      phase: 'loading',
+      data: null,
+      error: null,
+      requestedAt: Date.now(),
+      receivedAt: null,
+    },
+  })
+}
+
+function setDoctorPayload(payload: DoctorPayload): void {
+  const available = payload.status === 'ok'
+  setPanel({
+    ...panel,
+    doctor: available
+      ? { ...panel.doctor, phase: 'success', data: payload, error: null, receivedAt: Date.now() }
+      : {
+          ...panel.doctor,
+          phase: 'error',
+          data: payload,
+          error: panelError('doctor-unavailable', '体检暂不可用'),
+          receivedAt: Date.now(),
+        },
+  })
+}
+
 // ── Update: one POST, and only when a person clicks ────────────────
 //
 // Deliberately NOT polled and NOT retried. The only moment an install runs is
@@ -160,14 +436,11 @@ export function useMemoryOpen(): boolean {
 // story: no background upgrade, no surprise restart prompt, no request that
 // carries anything about this machine.
 
-let progress: UpdateProgress = IDLE_UPDATE
-
 /** The current install state, for non-React readers (and tests). */
-export function updateProgress(): UpdateProgress { return progress }
+export function updateProgress(): UpdateProgress { return panel.update }
 
 function setProgress(next: UpdateProgress): void {
-  progress = next
-  emit()
+  setPanel({ ...panel, update: next })
 }
 
 /**
@@ -176,7 +449,7 @@ function setProgress(next: UpdateProgress): void {
  * so a test has to be able to put it back to "nothing tried".
  */
 export function _resetUpdateForTesting(): void {
-  progress = IDLE_UPDATE
+  setPanel({ ...panel, update: IDLE_UPDATE })
 }
 
 /**
@@ -213,7 +486,7 @@ export function readUpdateOutcome(
  * double-clicking the badge must not start two pnpm runs over one lockfile.
  */
 export async function runUpdate(): Promise<UpdateProgress> {
-  if (progress.phase === 'running') return progress
+  if (panel.update.phase === 'running') return panel.update
   setProgress({ phase: 'running', version: null, reason: null })
   try {
     const r = await fetch(UPDATE_URL, {
@@ -232,7 +505,7 @@ export async function runUpdate(): Promise<UpdateProgress> {
       reason: error instanceof Error ? error.message : '网络不可用',
     })
   }
-  return progress
+  return panel.update
 }
 
 /** Read the install state from a Slot occupant. */
@@ -357,13 +630,13 @@ export function runSearchSequence(
  */
 export function useSearchRun(
   setResults: (hits: SearchHit[]) => void,
-  setBusy: (busy: boolean) => void,
+  setBusy: (busy: boolean, query?: string, hybrid?: boolean) => void,
   setError: (error: boolean) => void,
   seq: SearchSeq = { current: 0 },
 ): (q: string, hybrid: boolean) => void {
   return function (q: string, hybrid: boolean) {
     const mine = nextSeq(seq)
-    setBusy(true)
+    setBusy(true, q, hybrid)
     setError(false)
     runSearch(q, hybrid)
       .then(function (hits) {
@@ -385,25 +658,33 @@ export function useSearchRun(
 }
 
 /** Search state for the panel's first tab. Runs on demand, never polls. */
+const searchSequence: SearchSeq = { current: 0 }
+
 export function useSearch(): {
   results: SearchHit[]
   busy: boolean
   error: boolean
   run: (q: string, hybrid: boolean) => void
 } {
-  const [results, setResults] = useState<SearchHit[]>([])
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState(false)
-  // Persistent across every `run()` call in this hook's lifetime. See
-  // `useSearchRun` for why a per-call token here was the bug.
-  const seq = useRef<SearchSeq>({ current: 0 })
+  const snapshot = usePanelState()
+  const seq = useRef<SearchSeq>(searchSequence)
 
-  const run = useCallback(
-    useSearchRun(setResults, setBusy, setError, seq.current),
+  const execute = useCallback(
+    useSearchRun(
+      function (hits) { setSearchResults(hits) },
+      function (busy, query, hybrid) { if (busy) setSearchLoading(query, hybrid) },
+      function (failed) { if (failed) setSearchError('搜索暂不可用') },
+      seq.current,
+    ),
     [],
   )
 
-  return { results, busy, error, run }
+  return {
+    results: snapshot.search.results.data ?? [],
+    busy: snapshot.search.results.phase === 'loading',
+    error: snapshot.search.results.phase === 'error',
+    run: execute,
+  }
 }
 
 // ── Preview ────────────────────────────────────────────────────────
@@ -483,23 +764,24 @@ export function usePreview(view: PreviewView): {
   busy: boolean
   reload: () => void
 } {
-  const [data, setData] = useState<PreviewData | null>(null)
-  const [busy, setBusy] = useState(true)
+  const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
 
   useEffect(function () {
-    // Guards the unmount: a late response must not setState on a dead component.
     const gate = newPreviewGate()
-    setBusy(true)
+    setPreviewLoading(view)
     loadPreview(view)
-      .then(function (d) { if (canApplyPreview(gate)) setData(d) })
-      .catch(function () { if (canApplyPreview(gate)) setData(null) })
-      .finally(function () { if (canApplyPreview(gate)) setBusy(false) })
+      .then(function (d) { if (canApplyPreview(gate)) setPreviewData(view, d) })
+      .catch(function () { if (canApplyPreview(gate)) setPreviewData(view, null) })
     return gate.dispose
-    // Deps are exactly the pair `previewEffectKey` encodes.
   }, [view, nonce])
 
-  return { data, busy, reload: function () { setNonce(function (n) { return n + 1 }) } }
+  const state = snapshot.previews[view]
+  return {
+    data: state?.data ?? null,
+    busy: !state || state.phase === 'idle' || state.phase === 'loading',
+    reload: function () { setNonce(function (n) { return n + 1 }) },
+  }
 }
 
 /**
@@ -585,42 +867,6 @@ export async function loadDoc(
 }
 
 // ── Conflicts: the questions that actually need a person ───────────
-
-/** One queued conflict: a new fact and the existing line it contradicts. */
-export interface ConflictSideDetail {
-  text?: string
-  recorded?: string
-  source?: string
-}
-
-export interface ConflictDetail {
-  /** Note name without the folder path: 常用路径与环境.md */
-  doc?: string
-  new?: ConflictSideDetail
-  old?: ConflictSideDetail
-  /** Where the two sides stop agreeing; null when they are identical. */
-  change?: { prefix?: string; new?: string; old?: string; suffix?: string } | null
-  /**
-   * The agent's recommendation, when it left one. Absent for conflicts nobody
-   * has analysed yet, and for cores older than this field.
-   */
-  advice?: { choice?: string; why?: string } | null
-}
-
-export interface ConflictItem {
-  /** Stable handle for the ruling. Never a list index — resolving shifts them. */
-  key: string
-  new: string
-  old: string
-  source: string
-  /** Vault-relative note the new fact would land in. */
-  doc: string
-  /**
-   * The same two sides, stripped and diffed. Optional: an older core omits it,
-   * and the pane then falls back to the raw text rather than showing nothing.
-   */
-  detail?: ConflictDetail | null
-}
 
 /**
  * Validate the optional `detail` block.
@@ -708,6 +954,15 @@ export async function loadConflicts(limit: number = PREVIEW_LIMIT): Promise<Conf
 export async function decideConflict(
   key: string, choice: string,
 ): Promise<{ ok: boolean; reason: string | null; applied: boolean; target: string | null }> {
+  if (panel.conflicts.decisions[key]?.phase === 'submitting') {
+    return { ok: false, reason: 'busy', applied: false, target: null }
+  }
+  const startedAt = Date.now()
+  setDecisionState(key, {
+    ...createMutationState(),
+    phase: 'submitting',
+    startedAt,
+  })
   try {
     const r = await fetch(DECIDE_URL, {
       method: 'POST',
@@ -717,14 +972,28 @@ export async function decideConflict(
     })
     const body = (await r.json().catch(function () { return null })) as
       { ok?: boolean; reason?: unknown; applied?: unknown; target?: unknown } | null
-    return {
-      ok: body?.ok === true,
+    const result = {
+      ok: r.ok && body?.ok === true,
       reason: typeof body?.reason === 'string' ? body.reason : null,
       applied: body?.applied === true,
       target: typeof body?.target === 'string' ? body.target : null,
     }
+    setDecisionState(key, {
+      phase: result.ok ? 'succeeded' : 'failed',
+      error: result.ok ? null : panelError('decision-failed', result.reason ?? '裁决未落库'),
+      startedAt,
+      finishedAt: Date.now(),
+    })
+    return result
   } catch {
-    return { ok: false, reason: 'unavailable', applied: false, target: null }
+    const result = { ok: false, reason: 'unavailable', applied: false, target: null }
+    setDecisionState(key, {
+      phase: 'failed',
+      error: panelError('decision-unavailable', '裁决服务暂不可用'),
+      startedAt,
+      finishedAt: Date.now(),
+    })
+    return result
   }
 }
 
@@ -734,21 +1003,24 @@ export function useConflicts(): {
   busy: boolean
   reload: () => void
 } {
-  const [items, setItems] = useState<ConflictItem[] | null>(null)
-  const [busy, setBusy] = useState(true)
+  const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
 
   useEffect(function () {
     const gate = newPreviewGate()
-    setBusy(true)
+    setConflictsLoading()
     loadConflicts()
-      .then(function (rows) { if (canApplyPreview(gate)) setItems(rows) })
-      .catch(function () { if (canApplyPreview(gate)) setItems(null) })
-      .finally(function () { if (canApplyPreview(gate)) setBusy(false) })
+      .then(function (rows) { if (canApplyPreview(gate)) setConflictsData(rows) })
+      .catch(function () { if (canApplyPreview(gate)) setConflictsData(null) })
     return gate.dispose
   }, [nonce])
 
-  return { items, busy, reload: function () { setNonce(function (n) { return n + 1 }) } }
+  const state = snapshot.conflicts.list
+  return {
+    items: state.data,
+    busy: state.phase === 'idle' || state.phase === 'loading',
+    reload: function () { setNonce(function (n) { return n + 1 }) },
+  }
 }
 
 // ── Stats ──────────────────────────────────────────────────────────
@@ -904,21 +1176,25 @@ export function useStats(): {
   data: StatsData | null
   reload: () => void
 } {
-  const [state, setState] = useState<StatsPayload>({ status: 'loading', data: null })
+  const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
 
   useEffect(function () {
-    // Guards every settle path, so a late response cannot reach a dead component.
     const gate = newStatsGate()
-    setState({ status: 'loading', data: null })
+    setStatsLoading()
     loadStats()
-      .then(function (p) { if (canApplyPreview(gate)) setState(p) })
-      .catch(function () { if (canApplyPreview(gate)) setState({ status: 'error', data: null }) })
+      .then(function (p) { if (canApplyPreview(gate)) setStatsPayload(p) })
+      .catch(function () { if (canApplyPreview(gate)) setStatsPayload({ status: 'error', data: null }) })
     return gate.dispose
   }, [nonce])
 
+  const state = snapshot.stats
   return {
-    status: state.status,
+    status: state.phase === 'error'
+      ? 'error'
+      : state.phase === 'success' || state.phase === 'empty'
+        ? 'ok'
+        : 'loading',
     data: state.data,
     reload: function () { setNonce(function (n) { return n + 1 }) },
   }
@@ -1015,22 +1291,26 @@ export function useDoctor(): {
   counts: DoctorCounts | null
   reload: () => void
 } {
-  const [state, setState] = useState<DoctorPayload>({ status: 'loading', issues: [], counts: null })
+  const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
 
   useEffect(function () {
     const gate = newDoctorGate()
-    setState({ status: 'loading', issues: [], counts: null })
+    setDoctorLoading()
     loadDoctor()
-      .then(function (p) { if (canApplyPreview(gate)) setState(p) })
-      .catch(function () { if (canApplyPreview(gate)) setState(doctorUnavailable()) })
+      .then(function (p) { if (canApplyPreview(gate)) setDoctorPayload(p) })
+      .catch(function () { if (canApplyPreview(gate)) setDoctorPayload(doctorUnavailable()) })
     return gate.dispose
   }, [nonce])
 
+  const state = snapshot.doctor
+  const payload = state.data
   return {
-    status: state.status,
-    issues: state.issues,
-    counts: state.counts,
+    status: state.phase === 'loading' || state.phase === 'idle'
+      ? 'loading'
+      : payload?.status ?? 'unavailable',
+    issues: payload?.issues ?? [],
+    counts: payload?.counts ?? null,
     reload: function () { setNonce(function (n) { return n + 1 }) },
   }
 }
@@ -1050,30 +1330,6 @@ export function useDoctor(): {
  * the long-running case is expressed in the card as an elapsed time instead of
  * as a state transition.
  */
-export type RepairPhase =
-  | 'sending'
-  | 'sent'
-  | 'running'
-  | 'verifying'
-  | 'failed'
-  | 'mismatch'
-
-export interface RepairEntry {
-  phase: RepairPhase
-  /** When the brief was sent; drives the elapsed clock the card prints. */
-  startedAt: number
-  sessionId: string | null
-  /** Why it failed, or what the doctor still sees. Shown verbatim. */
-  note?: string
-  /**
-   * The brief itself. Kept only so a failed hand-off can still be copied:
-   * on a host with no sessions service, "copy it and paste it yourself" is the
-   * last thing that works, and it is the only thing that works for a finding
-   * with no command.
-   */
-  brief?: string
-}
-
 /** What a card needs from the hook; one entry per finding, keyed by code. */
 export interface RepairApi {
   entries: Record<string, RepairEntry>
@@ -1201,7 +1457,8 @@ export function useRepair(opts: {
   onVerify: () => void
   env: RepairEnv
 }): RepairApi {
-  const [entries, setEntries] = useState<Record<string, RepairEntry>>({})
+  const snapshot = usePanelState()
+  const entries = snapshot.repairs
   const [added, setAdded] = useState<string[]>([])
   const entriesRef = useRef<Record<string, RepairEntry>>({})
   const envRef = useRef(opts.env)
@@ -1235,11 +1492,11 @@ export function useRepair(opts: {
       )
       if (tick.changed) {
         entriesRef.current = tick.entries
-        setEntries(tick.entries)
+        setRepairEntries(tick.entries)
       } else if (Object.keys(tick.entries).some(function (code) { return tick.entries[code].phase === 'running' })) {
         // Nothing transitioned, but the card prints elapsed seconds — a new
         // object identity is the cheapest way to re-render it once a second.
-        setEntries({ ...tick.entries })
+        setRepairEntries({ ...tick.entries })
       }
       if (tick.verify) verifyRef.current()
     }, WATCH_MS)
@@ -1259,7 +1516,7 @@ export function useRepair(opts: {
     const result = reconcileRepairs(entriesRef.current, codes)
     if (result.changed) {
       entriesRef.current = result.entries
-      setEntries(result.entries)
+      setRepairEntries(result.entries)
     }
     const base = baseline.current
     if (base === null) return
@@ -1273,6 +1530,8 @@ export function useRepair(opts: {
     entries,
     send: function (finding: HealthFinding) {
       const code = finding.key
+      const phase = panel.repairs[code]?.phase
+      if (phase === 'sending' || phase === 'sent' || phase === 'running') return
       const sessions = sessionsOf()
       const brief = buildRepairPrompt(finding, envRef.current, new Date().toISOString())
       sawLoading.current = false
@@ -1283,38 +1542,39 @@ export function useRepair(opts: {
       baseline.current = base
       setAdded([])
       entriesRef.current = {
-        ...entriesRef.current,
+        ...panel.repairs,
         [code]: { phase: 'sending', startedAt: Date.now(), sessionId: null, brief },
       }
-      setEntries(entriesRef.current)
+      setRepairEntries(entriesRef.current)
 
+      const pending = entriesRef.current[code]
       sendBrief(sessions, brief, null)
         .then(function (result) {
-          const current = entriesRef.current[code]
-          if (!current) return
+          const current = panel.repairs[code]
+          if (current !== pending) return
           entriesRef.current = {
-            ...entriesRef.current,
+            ...panel.repairs,
             [code]: result.ok
               ? { phase: 'sent', startedAt: Date.now(), sessionId: result.sessionId }
               : { phase: 'failed', startedAt: current.startedAt, sessionId: result.sessionId, note: result.reason, brief: current.brief },
           }
-          setEntries(entriesRef.current)
+          setRepairEntries(entriesRef.current)
         })
         .catch(function (error: Error) {
-          const current = entriesRef.current[code]
-          if (!current) return
+          const current = panel.repairs[code]
+          if (current !== pending) return
           entriesRef.current = {
-            ...entriesRef.current,
+            ...panel.repairs,
             [code]: { phase: 'failed', startedAt: current.startedAt, sessionId: current.sessionId, note: error.message, brief: current.brief },
           }
-          setEntries(entriesRef.current)
+          setRepairEntries(entriesRef.current)
         })
     },
     clear: function (code: string) {
       const next = { ...entriesRef.current }
       delete next[code]
       entriesRef.current = next
-      setEntries(next)
+      setRepairEntries(next)
     },
     added,
     dismissAdded: function () {
