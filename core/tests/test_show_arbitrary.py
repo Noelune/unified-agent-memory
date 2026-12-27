@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory import memory as mem_mod
-from unified_memory.infra.vault import canonical_dir
+from unified_memory.infra.vault import canonical_dir, situation_dir
 
 class ShowArbitraryTest(unittest.TestCase):
     def setUp(self):
@@ -56,6 +56,52 @@ class ShowArbitraryTest(unittest.TestCase):
     def test_show_rejects_unknown_note(self):
         with self.assertRaises(SystemExit):
             mem_mod.cmd_show(Namespace(doc="nope.md"))
+
+
+class ShowNoteBoundaryTest(unittest.TestCase):
+    def setUp(self):
+        self.vault = make_scratch_vault()
+        self.addCleanup(destroy_scratch, self.vault)
+        self.ctx = canonical_dir(self.vault)
+        self.outside = self.vault.parent / "outside.md"
+        self.outside.write_text("- outsidesentinel\n", encoding="utf-8")
+
+    def _assert_link_refused(self, note, target):
+        try:
+            note.symlink_to(target)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"Cannot create a file symlink: {exc}")
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            mem_mod.cmd_show(Namespace(doc=note.name))
+        self.assertNotIn("outsidesentinel", output.getvalue())
+        self.assertNotIn("outsidesentinel", str(raised.exception))
+
+    def test_show_refuses_external_link(self):
+        self._assert_link_refused(self.ctx / "外部笔记.md", self.outside)
+
+    def test_show_refuses_external_unclassified_link(self):
+        note = situation_dir(self.vault) / "未归类事实.md"
+        note.unlink(missing_ok=True)
+        self._assert_link_refused(note, self.outside)
+
+    def test_show_refuses_broken_and_cyclic_links(self):
+        broken = self.ctx / "失效.md"
+        cycle = self.ctx / "循环.md"
+        for note, target in ((broken, self.vault.parent / "missing.md"), (cycle, cycle)):
+            with self.subTest(note=note.name):
+                self._assert_link_refused(note, target)
+
+    def test_show_keeps_chinese_note_with_or_without_suffix(self):
+        note = self.ctx / "中文对照.md"
+        note.write_text("- 普通笔记 insidesentinel\n", encoding="utf-8")
+        for name in (note.name, note.stem):
+            with self.subTest(name=name):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    mem_mod.cmd_show(Namespace(doc=name))
+                self.assertIn("普通笔记 insidesentinel", output.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

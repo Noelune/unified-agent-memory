@@ -506,7 +506,7 @@ def auto_promote_outcome(vault: Path) -> dict:
     """
     with file_lock(vault):
         journal_recovery = journal_mod.recover(vault)
-        recovered = source_tx.recover_pending(vault)
+        recovered = source_tx.recover_claims(vault)
     result = review(vault, verbose=False)
     fingerprints = result.get("source_fingerprints", {})
     with file_lock(vault):

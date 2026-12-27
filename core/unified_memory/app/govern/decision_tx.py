@@ -16,12 +16,13 @@ from pathlib import Path
 
 from ...domain.conflict import entry_key
 from ...domain.policy import ADJUDICATED_FILE
-from ...infra.store import get_conn
+from ...infra.store import audit_rows, get_conn
 from ...infra.store.ledger import claim_row, superseding_claims
 from ...infra.vault import atomic_write, read_maybe, situation_dir
 from .oldfact import locate_active_fact
 
 STAGES = ("prepared", "written", "logged", "ledger", "audited", "carriers", "dequeued", "archived")
+RECORD_ONLY_STAGES = ("prepared", "logged", "dequeued", "archived", "audited")
 
 
 def key_for(entry: dict) -> str:
@@ -48,21 +49,32 @@ def save_decision(vault: Path, tx: dict) -> None:
     atomic_write(record_path(vault, tx["key"]), json.dumps(tx, ensure_ascii=False, indent=2) + "\n")
 
 
-def remove_decision(vault: Path, key: str) -> None:
+def remove_decision(vault: Path, key: str, *, strict: bool = False) -> None:
     try:
         record_path(vault, key).unlink(missing_ok=True)
     except OSError:
-        pass
+        if strict:
+            raise
 
 
 def adjudication_logged(vault: Path, entry: dict, choice: str) -> bool:
     """True when the adjudication log already carries this exact ruling."""
     path = situation_dir(vault) / ADJUDICATED_FILE
-    needle = f"｜裁决：{choice}｜新：{entry.get('新', '')}｜旧：{entry.get('旧', '')}"
+    expected = f"{choice}｜新：{entry.get('新', '')}｜旧：{entry.get('旧', '')}"
     return any(
-        line.strip().startswith("-") and needle in line
+        line.lstrip().startswith("-") and line.partition("｜裁决：")[2] == expected
         for line in read_maybe(path).splitlines()
     )
+
+
+def audit_logged(vault: Path, choice: str, detail: str) -> bool:
+    """Check the transaction-tagged row, including retries after intervening audits."""
+    def matches(row: dict) -> bool:
+        return (row["agent"] == "adjudicator" and row["action"] == "decide:" + choice
+                and row["detail"] == detail)
+
+    latest = audit_rows(vault, limit=1)
+    return bool(latest) and (matches(latest[0]) or any(matches(row) for row in audit_rows(vault)))
 
 
 def resolve_final_successor(vault: Path, entry: dict) -> tuple[str, str, str]:

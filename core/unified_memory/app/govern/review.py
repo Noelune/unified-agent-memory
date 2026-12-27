@@ -73,6 +73,10 @@ def target_path(vault: Path, doc_id: str) -> Path:
     return canonical_path(vault, doc_id)
 
 
+class CrossDocCheckError(RuntimeError):
+    """Cross-document conflict checking could not complete."""
+
+
 def _cross_doc_hit(vault: Path, fact: str, target: Path) -> tuple[str, str] | None:
     """Find an ACTIVE line in another note that contradicts ``fact``.
 
@@ -91,8 +95,8 @@ def _cross_doc_hit(vault: Path, fact: str, target: Path) -> tuple[str, str] | No
     candidates: dict[str, str] = {}
     try:
         rows = lexical_search(vault, fact, limit=20)
-    except Exception:  # noqa: BLE001 — a broken stream must not stop review
-        rows = []
+    except Exception as exc:
+        raise CrossDocCheckError("跨文档冲突检查失败：lexical_search 不可用") from exc
     for row in rows:
         if row["doc"] != str(target) and row["line"] != fact:
             candidates.setdefault(row["line"], Path(row["doc"]).name)

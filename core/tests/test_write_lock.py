@@ -22,14 +22,21 @@ Two kinds of check, because each catches what the other misses:
   * structural — each of the three functions reaches the lock. Cheap, covers
     all three, and fails the moment someone routes a writer around the
     executor. It patches the lock where it is TAKEN: `infra.vault.file_lock`.
-  * behavioural — a second writer really waits for the first. Slow-ish and only
-    exercised through `promote`, but it is the only one that would catch a lock
+  * behavioural — a second writer really waits for the first. Only exercised
+    through `promote`, but it is the only one that would catch a lock
     that is taken and then ignored.
 """
 import argparse
+import multiprocessing
+import os
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from unittest import mock
 
 from test_common import destroy_scratch, make_scratch_vault
@@ -38,6 +45,7 @@ from unified_memory.infra.vault import canonical_path, read_maybe
 from unified_memory import forgetter, promoter
 from unified_memory.app.maintain import repair as maintenance
 from unified_memory import memory as mem_mod
+from unified_memory.infra import lock as lock_mod
 from unified_memory.infra import vault as vault_mod
 
 
@@ -86,6 +94,129 @@ class EveryCanonicalWriterTakesTheLockTest(unittest.TestCase):
         self.assertEqual(recorded, ["lock"])
 
 
+def _reclaim_lock(role, vault, dead_pid, checked, entered, counts, lost_lock):
+    owner_alive = lock_mod._owner_alive
+
+    def pause_after_check(pid):
+        alive = owner_alive(pid)
+        if role == "B" and pid == dead_pid and not alive:
+            checked.wait()
+            entered["A"].wait(2)
+        return alive
+
+    if role == "A":
+        checked.wait()
+    with mock.patch.object(lock_mod, "_owner_alive", pause_after_check):
+        with file_lock(vault, timeout_s=10, poll_s=0.02):
+            with counts.get_lock():
+                counts[0] += 1
+                counts[1] = max(counts[1], counts[0])
+            try:
+                lock_path = vault / lock_mod.LOCK_FILE
+                original = lock_path.read_bytes()
+                entered[role].set()
+                if role == "A":
+                    entered["B"].wait(2)
+                try:
+                    if lock_path.read_bytes() != original:
+                        lost_lock.set()
+                except FileNotFoundError:
+                    lost_lock.set()
+            finally:
+                with counts.get_lock():
+                    counts[0] -= 1
+
+
+def _hold_guard_until_terminated(vault, ready):
+    with lock_mod._handoff_lock(vault / lock_mod.LOCK_FILE, time.monotonic() + 5, 5, 0.02):
+        ready.set()
+        threading.Event().wait(30)
+
+
+class StaleLockRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.vault = Path(scratch.name)
+
+    def test_corrupt_lock_is_recovered_only_when_stale(self):
+        lock_path = self.vault / lock_mod.LOCK_FILE
+        for content in (b"", b"pid=invalid\n"):
+            with self.subTest(content=content):
+                lock_path.write_bytes(content)
+                with self.assertRaises(TimeoutError):
+                    with file_lock(self.vault, timeout_s=0):
+                        self.fail("fresh lock was reclaimed")
+                self.assertEqual(lock_path.read_bytes(), content)
+                stale = time.time() - 601
+                os.utime(lock_path, (stale, stale))
+                with file_lock(self.vault, timeout_s=1):
+                    self.assertNotEqual(lock_path.read_bytes(), content)
+                self.assertFalse(lock_path.exists())
+
+    def test_guard_timeout_and_release_on_process_termination(self):
+        context = multiprocessing.get_context("spawn")
+        ready = context.Event()
+        holder = context.Process(target=_hold_guard_until_terminated, args=(self.vault, ready))
+        holder.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                with file_lock(self.vault, timeout_s=0.1, poll_s=5):
+                    self.fail("entered while guard was held")
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertFalse((self.vault / lock_mod.LOCK_FILE).exists())
+        finally:
+            holder.terminate()
+            holder.join(timeout=5)
+        self.assertFalse(holder.is_alive())
+        with file_lock(self.vault, timeout_s=1, poll_s=0.02):
+            self.assertTrue((self.vault / lock_mod.LOCK_FILE).exists())
+        self.assertEqual([path.name for path in self.vault.iterdir()], [".lock.guard"])
+
+    def test_release_timeout_preserves_writer_error(self):
+        with mock.patch.object(lock_mod, "_handoff_lock", wraps=lock_mod._handoff_lock) as guard:
+            with self.assertRaisesRegex(RuntimeError, "writer failed"):
+                with file_lock(self.vault):
+                    guard.side_effect = TimeoutError("guard busy")
+                    raise RuntimeError("writer failed")
+            self.assertEqual(guard.call_count, 2)
+
+    def test_concurrent_reclaimers_preserve_new_owner(self):
+        vault = self.vault
+        with subprocess.Popen([sys.executable, "-S", "-c", "pass"]) as child:
+            child.wait(timeout=10)
+        (vault / lock_mod.LOCK_FILE).write_text(f"pid={child.pid} token=crashed\n", encoding="utf-8")
+
+        context = multiprocessing.get_context("spawn")
+        checked = context.Barrier(2, timeout=10)
+        entered = {role: context.Event() for role in ("A", "B")}
+        counts = context.Array("i", 2)
+        lost_lock = context.Event()
+        workers = []
+        try:
+            for role in entered:
+                worker = context.Process(target=_reclaim_lock, args=(
+                    role, vault, child.pid, checked, entered, counts, lost_lock,
+                ))
+                worker.start()
+                workers.append(worker)
+            for worker in workers:
+                worker.join(timeout=20)
+                self.assertEqual(worker.exitcode, 0)
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(timeout=5)
+
+        self.assertEqual(
+            {"peak": counts[1], "new_lock_lost": lost_lock.is_set()},
+            {"peak": 1, "new_lock_lost": False},
+        )
+
+
 class TheLockActuallyExcludesTest(unittest.TestCase):
     def setUp(self):
         self.vault = make_scratch_vault()
@@ -94,36 +225,67 @@ class TheLockActuallyExcludesTest(unittest.TestCase):
         destroy_scratch(self.vault)
 
     def test_a_second_writer_waits_for_the_first(self):
-        """A promote started while the vault is locked must finish after it.
+        """The second writer must reach the lock but not enter while A holds it."""
+        order = self._run_writers(bypass_lock=False)
+        self.assertEqual(order, ["A-in", "B-attempt", "A-out", "B-enter", "B-done"])
 
-        The main thread holds the lock and starts a promote; the promote appends
-        a fact. If it wrote without waiting, its entry would land between
-        ``A-in`` and ``A-out``. The wait for ``B-start`` is what makes the
-        assertion discriminating rather than merely ordered: it guarantees the
-        writer has reached the promote call before the hold is released.
+    def test_bypassing_the_lock_enters_before_release(self):
+        order = self._run_writers(bypass_lock=True)
+        self.assertLess(order.index("B-enter"), order.index("A-out"))
+
+    def _run_writers(self, *, bypass_lock):
+        """Normally A waits for attempt before releasing its lock. The probe
+        signals attempt just before calling file_lock, not as proof of blocking.
+        In the bypass control A waits for entered instead, signaled after the
+        context manager successfully enters. Timeouts only guard against hangs.
         """
         order = []
+        attempt = threading.Event()
+        entered = threading.Event()
+        ready_or_error = entered if bypass_lock else attempt
+        done = threading.Event()
+        errors = []
+
+        @contextmanager
+        def probing_lock(vault, **kwargs):
+            order.append("B-attempt")
+            attempt.set()
+            lock = nullcontext() if bypass_lock else file_lock(vault, **kwargs)
+            with lock:
+                order.append("B-enter")
+                entered.set()
+                yield
 
         def writer():
-            order.append("B-start")
-            promoter.promote(self.vault, [{"分类": "prefs", "内容": "并发写入的事实", "来源": "test"}])
-            order.append("B-done")
+            try:
+                promoter.promote(self.vault, [{"分类": "prefs", "内容": "并发写入的事实", "来源": "test"}])
+                order.append("B-done")
+                done.set()
+            except BaseException as exc:
+                errors.append(exc)
+                ready_or_error.set()
 
-        with file_lock(self.vault):
-            order.append("A-in")
-            thread = threading.Thread(target=writer, daemon=True)
-            thread.start()
-            deadline = time.time() + 10
-            while "B-start" not in order and time.time() < deadline:
-                time.sleep(0.01)
-            # The writer is now inside promote; if the lock were ignored this is
-            # far more time than it needs to finish.
-            time.sleep(0.3)
-            order.append("A-out")
-        thread.join(10)
+        thread = threading.Thread(target=writer, daemon=True)
+        with mock.patch.object(vault_mod, "file_lock", probing_lock):
+            try:
+                with file_lock(self.vault):
+                    order.append("A-in")
+                    thread.start()
+                    self.assertTrue(ready_or_error.wait(10), "writer did not reach the expected lock event")
+                    if not errors:
+                        if not bypass_lock:
+                            self.assertFalse(entered.is_set(), "writer entered while A held the lock")
+                            self.assertFalse(done.is_set(), "writer finished while A held the lock")
+                        order.append("A-out")
+            finally:
+                if thread.ident is not None:
+                    thread.join(10)
+                    self.assertFalse(thread.is_alive(), "writer did not exit")
+                if errors:
+                    raise errors[0]
 
-        self.assertEqual(order, ["A-in", "B-start", "A-out", "B-done"])
         self.assertIn("并发写入的事实", read_maybe(canonical_path(self.vault, "prefs")))
+        return order
 
 
 class NoDeclaredOwnerTest(unittest.TestCase):

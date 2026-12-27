@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from ...domain import state as domain_state
 from ...domain.conflict import entry_key
@@ -35,7 +36,7 @@ from ..maintain.drift_verify import DRIFT_SOURCE
 from . import decision_tx
 from .oldfact import active_fact_claim, locate_active_fact, normalize_fact, resolve_note_clue
 from .promote import _refresh_index, _resolve_target, archive_sources
-from .queue import append_conflict, read_conflicts, record_adjudication, remove_conflict
+from .queue import append_conflict, find_conflict, read_conflicts, record_adjudication, remove_conflict
 from .review import _adjudicated_facts
 
 
@@ -179,10 +180,6 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _save_stage(vault: Path, tx: dict) -> None:
-    decision_tx.save_decision(vault, tx)
-
-
 def _stage_index(tx: dict) -> int:
     stage = tx.get("stage", "prepared")
     return decision_tx.STAGES.index(stage) if stage in decision_tx.STAGES else 0
@@ -203,23 +200,23 @@ def _execute_tx(vault: Path, entry: dict, choice: str, why: str, tx: dict) -> di
             decision_tx.remove_decision(vault, key)
             return _refused(choice, "note-changed")
         tx["stage"] = "written"
-        _save_stage(vault, tx)
+        decision_tx.save_decision(vault, tx)
         idx = stages.index("written")
     if idx < stages.index("logged"):
         if not decision_tx.adjudication_logged(vault, entry, choice):
             record_adjudication(vault, entry, choice, why=why, locked=True)
         tx["stage"] = "logged"
-        _save_stage(vault, tx)
+        decision_tx.save_decision(vault, tx)
         idx = stages.index("logged")
     if idx < stages.index("ledger"):
         _ledger_after_replace(vault, note, str(tx.get("old_claim_id", "")), str(tx.get("fresh_claim_id", "")))
         tx["stage"] = "ledger"
-        _save_stage(vault, tx)
+        decision_tx.save_decision(vault, tx)
         idx = stages.index("ledger")
     if idx < stages.index("audited"):
         _record_decision_audit(vault, entry, choice, why)
         tx["stage"] = "audited"
-        _save_stage(vault, tx)
+        decision_tx.save_decision(vault, tx)
         idx = stages.index("audited")
     if idx < stages.index("carriers"):
         _enqueue_carriers(
@@ -232,18 +229,18 @@ def _execute_tx(vault: Path, entry: dict, choice: str, why: str, tx: dict) -> di
             choice,
         )
         tx["stage"] = "carriers"
-        _save_stage(vault, tx)
+        decision_tx.save_decision(vault, tx)
         idx = stages.index("carriers")
     if idx < stages.index("dequeued"):
         if any(decision_tx.key_for(pending) == key for pending in read_conflicts(vault)):
             remove_conflict(vault, entry, locked=True)
         tx["stage"] = "dequeued"
-        _save_stage(vault, tx)
+        decision_tx.save_decision(vault, tx)
         idx = stages.index("dequeued")
     if idx < stages.index("archived"):
         archive_settled_source(vault, entry, locked=True)
         tx["stage"] = "archived"
-        _save_stage(vault, tx)
+        decision_tx.save_decision(vault, tx)
     decision_tx.remove_decision(vault, key)
     return {"ok": True, "reason": None, "choice": choice, "applied": True,
             "target": _rel(vault, note)}
@@ -281,7 +278,7 @@ def _apply_propagation(vault: Path, entry: dict, target: Path, why: str) -> dict
         "carrier_old": normalize_fact(carrier), "replacement": replacement,
         "stage": "prepared", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    _save_stage(vault, tx)
+    decision_tx.save_decision(vault, tx)
     return _execute_tx(vault, entry, "用新", why, tx)
 
 
@@ -310,30 +307,17 @@ def _apply_normal(vault: Path, entry: dict, choice: str, why: str, target: Path)
         "fresh_claim_id": fresh_claim_id, "carrier_old": old, "replacement": new,
         "stage": "prepared", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    _save_stage(vault, tx)
+    decision_tx.save_decision(vault, tx)
     return _execute_tx(vault, entry, choice, why, tx)
 
 
 def _apply_replace(vault: Path, entry: dict, choice: str, why: str) -> dict:
-    """``用新`` / ``并存``: resumable transaction under one lock."""
+    """Start a ``用新`` / ``并存`` transaction with the vault lock held."""
     target = _resolve_target(vault, entry)
-    key = decision_tx.key_for(entry)
     source = str(entry.get("来源", "")).strip()
-    with file_lock(vault):
-        pending = decision_tx.load_decision(vault, key)
-        if pending is not None:
-            if pending.get("choice") != choice:
-                return _refused(choice, "in-progress")
-            result = _execute_tx(vault, entry, choice, why, pending)
-        elif _queue_entry_gone(vault, entry):
-            return _refused(choice, "not-found")
-        elif choice == "用新" and source == PROPAGATION_SOURCE:
-            result = _apply_propagation(vault, entry, target, why)
-        else:
-            result = _apply_normal(vault, entry, choice, why, target)
-    if result.get("ok"):
-        _refresh_index(vault)
-    return result
+    if choice == "用新" and source == PROPAGATION_SOURCE:
+        return _apply_propagation(vault, entry, target, why)
+    return _apply_normal(vault, entry, choice, why, target)
 
 
 def _ledger_after_replace(vault: Path, target: Path, old_claim_id: str, fresh_claim_id: str) -> None:
@@ -374,24 +358,47 @@ def _enqueue_carriers(
 
 
 def _record_only(vault: Path, entry: dict, choice: str, why: str) -> dict:
-    """``保留旧`` / ``跳过``: record and dequeue under one lock.
+    """Prepare a ``保留旧`` / ``跳过`` ruling while the vault lock is held."""
+    tx = {
+        "version": 1, "kind": "record-only", "key": decision_tx.key_for(entry),
+        "choice": choice, "why": why, "stage": "prepared", "audit_id": uuid4().hex,
+        "entry": {field: entry.get(field, "") for field in ("新", "旧", "来源")},
+    }
+    decision_tx.save_decision(vault, tx)
+    return _execute_record_only(vault, tx)
 
-    Canonical notes are not touched; recording and dequeuing happen together so
-    another process cannot observe a half-resolved conflict.
-    """
-    with file_lock(vault):
-        if _queue_entry_gone(vault, entry):
-            return _refused(choice, "not-found")
-        record_adjudication(vault, entry, choice, why=why, locked=True)
-        remove_conflict(vault, entry, locked=True)
-        archive_settled_source(vault, entry, locked=True)
-        _record_decision_audit(vault, entry, choice, why)
+
+def _execute_record_only(vault: Path, tx: dict) -> dict:
+    """Resume from durable inputs even when the original queue block is gone."""
+    key, entry, choice, why = tx["key"], tx["entry"], tx["choice"], tx["why"]
+    stages = decision_tx.RECORD_ONLY_STAGES
+    start = tx["stage"]
+    for stage in stages[stages.index(start) + 1:]:
+        if stage == "logged":
+            if not decision_tx.adjudication_logged(vault, entry, choice):
+                record_adjudication(vault, entry, choice, why=why, locked=True)
+        elif stage == "dequeued":
+            queued = find_conflict(vault, key)
+            if queued is not None:
+                remove_conflict(vault, queued, locked=True)
+        elif stage == "archived":
+            archive_settled_source(vault, entry, locked=True)
+        elif stage == "audited":
+            marker = f" [decision:{tx['audit_id']}]"
+            detail = why[:200 - len(marker)] + marker
+            if start != "archived" or not decision_tx.audit_logged(vault, choice, detail):
+                _record_decision_audit(vault, entry, choice, detail)
+                if not decision_tx.audit_logged(vault, choice, detail):
+                    raise OSError("decision audit was not persisted")
+        tx["stage"] = stage
+        decision_tx.save_decision(vault, tx)
+    decision_tx.remove_decision(vault, key, strict=True)
     return {"ok": True, "reason": None, "choice": choice, "applied": False,
             "target": None}
 
 
-def decide(vault: Path, entry: dict, choice: str, why: str = "") -> dict:
-    """Resolve ONE pending conflict.
+def decide(vault: Path, entry: dict | str, choice: str, why: str = "") -> dict:
+    """Resolve ONE pending conflict by entry or stable queue key.
 
     The single-decision API behind both the interactive CLI and the panel's
     buttons, extracted from `adjudicate`'s loop body so the two surfaces cannot
@@ -424,9 +431,31 @@ def decide(vault: Path, entry: dict, choice: str, why: str = "") -> dict:
         return {"ok": False, "reason": "unknown-choice", "choice": choice,
                 "applied": False, "target": None}
 
-    if choice in ("用新", "并存"):
-        return _apply_replace(vault, entry, choice, why)
-    return _record_only(vault, entry, choice, why)
+    with file_lock(vault):
+        key = entry.strip() if isinstance(entry, str) else decision_tx.key_for(entry)
+        pending = decision_tx.load_decision(vault, key)
+        if pending is not None:
+            if pending.get("key") != key:
+                return _refused(choice, "not-found")
+            if pending.get("choice") != choice:
+                return _refused(choice, "in-progress")
+            if pending.get("kind") == "record-only":
+                return _execute_record_only(vault, pending)
+        if isinstance(entry, str):
+            entry = find_conflict(vault, key)
+            if entry is None:
+                return _refused(choice, "not-found")
+        elif pending is None and _queue_entry_gone(vault, entry):
+            return _refused(choice, "not-found")
+        if pending is not None:
+            result = _execute_tx(vault, entry, choice, why, pending)
+        elif choice in ("用新", "并存"):
+            result = _apply_replace(vault, entry, choice, why)
+        else:
+            return _record_only(vault, entry, choice, why)
+    if result.get("ok"):
+        _refresh_index(vault)
+    return result
 
 
 def adjudicate(vault: Path) -> None:
