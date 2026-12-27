@@ -3,6 +3,7 @@ import io
 import sys
 import unittest
 from contextlib import redirect_stdout
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -92,6 +93,40 @@ class InjectContextTest(unittest.TestCase):
         self.assertTrue(out.startswith("<memory-context>"))
         self.assertTrue(out.rstrip().endswith("</memory-context>"))
         self.assertIn("content below comes from vault files", out)
+
+    def _write_prefs(self, text):
+        path = inject_context.canonical_dir(self.vault) / inject_context.CANONICAL_DOCS["prefs"]
+        path.write_text(text, encoding="utf-8")
+
+    def _pack(self):
+        return inject_context.build_pack(self.vault, notes=7, max_lines=10, max_chars=5000)
+
+    def test_prose_fallback_skips_only_historical_content(self):
+        self._write_prefs("# prefs\n\n## 已取代\n历史段落内容\n- 历史 bullet\n")
+        out = self._pack()
+        self.assertNotIn("历史段落内容", out)
+        self.assertNotIn("历史 bullet", out)
+
+    def test_prose_fallback_skips_only_expired_content(self):
+        today = date.today().isoformat()
+        self._write_prefs(
+            f"# prefs\n\n- 到期事实（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 {today}）\n"
+        )
+        out = self._pack()
+        self.assertNotIn("到期事实", out)
+
+    def test_prose_fallback_keeps_active_prose_in_mixed_content(self):
+        today = date.today().isoformat()
+        self._write_prefs(
+            "# prefs\n\n"
+            "## 已取代\n历史段落内容\n"
+            "## 当前\n普通 prose 内容\n"
+            f"- 到期事实（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 {today}）\n"
+        )
+        out = self._pack()
+        self.assertIn("普通 prose 内容", out)
+        self.assertNotIn("历史段落内容", out)
+        self.assertNotIn("到期事实", out)
 
 
 class DailyCronDigestTest(unittest.TestCase):

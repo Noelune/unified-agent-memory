@@ -1,13 +1,19 @@
 # -*- coding: utf-8 -*-
 """Tests for hybrid retrieval (unified_memory.search)."""
 import os
+import struct
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory.app.retrieve import pipeline as search
+from unified_memory.infra.store import fts_search
+from unified_memory.infra.store import active_memories, get_conn, lexical_search, update_index
+from unified_memory.infra.store import search_index as index_store
 from unified_memory.infra.vault import canonical_path
+from integrations.hermes.inject_context import _fact_lines
 
 class RrfFuseTest(unittest.TestCase):
     def test_multi_stream_agreement_ranks_higher(self):
@@ -218,6 +224,132 @@ class HybridSearchTest(unittest.TestCase):
         kept, _ = search._format_results(list(results), "compact", budget=None)
         self.assertTrue(kept[0]["truncated"])
         self.assertLessEqual(len(kept[0]["line"]), 78)
+
+
+class ReviewDateAndSupersessionRecallTest(unittest.TestCase):
+    def setUp(self):
+        self.vault = make_scratch_vault()
+
+    def tearDown(self):
+        destroy_scratch(self.vault)
+
+    def _append(self, doc_id, text):
+        path = canonical_path(self.vault, doc_id)
+        path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+
+    def test_review_due_today_skips_auto_but_manual_searches_and_keeps_entry(self):
+        today = date.today().isoformat()
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        self._append(
+            "prefs",
+            "\n"
+            f"- review-due-today fact（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 {today}）\n"
+            f"- review-due-tomorrow fact（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 {tomorrow}）\n",
+        )
+
+        auto_today = search.hybrid_search(self.vault, "review-due-today", limit=5)
+        self.assertFalse(
+            any("review-due-today" in row["line"] for row in auto_today["results"]),
+            "a fact due for review today must be absent from automatic recall",
+        )
+        auto_tomorrow = search.hybrid_search(self.vault, "review-due-tomorrow", limit=5)
+        self.assertTrue(
+            any("review-due-tomorrow" in row["line"] for row in auto_tomorrow["results"]),
+            "a fact whose review date is tomorrow remains eligible for automatic recall",
+        )
+
+        manual = fts_search(self.vault, "review-due-today", 8)
+        self.assertTrue(
+            any("review-due-today" in row["snippet"] for row in manual["results"]),
+            "manual search must still show a due fact",
+        )
+        body = canonical_path(self.vault, "prefs").read_text(encoding="utf-8")
+        self.assertIn("review-due-today fact", body, "recall must not delete the canonical entry")
+
+    def test_superseded_fact_skips_auto_but_manual_searches_and_keeps_history(self):
+        self._append(
+            "env",
+            "\n"
+            "- replacement-current fact（写入 2026-01-02｜来源：Agent提交区/test.md）\n"
+            "\n## 已取代\n"
+            "- superseded-manual-only fact（写入 2026-01-01｜来源：Agent提交区/test.md｜被替代：replacement-current fact）\n",
+        )
+
+        auto = search.hybrid_search(self.vault, "superseded-manual-only", limit=5)
+        self.assertFalse(
+            any("superseded-manual-only" in row["line"] for row in auto["results"]),
+            "a superseded fact must be absent from automatic recall",
+        )
+        manual = fts_search(self.vault, "superseded-manual-only", 8)
+        self.assertTrue(
+            any("superseded-manual-only" in row["snippet"] for row in manual["results"]),
+            "manual search must still show a superseded fact",
+        )
+        body = canonical_path(self.vault, "env").read_text(encoding="utf-8")
+        self.assertIn("superseded-manual-only fact", body, "superseded history must not be deleted")
+
+    def test_shared_injection_skips_due_and_superseded_facts(self):
+        today = date.today().isoformat()
+        facts = _fact_lines(
+            "# prefs\n"
+            f"- injection-due fact（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 {today}）\n"
+            "- injection-live fact\n"
+            "\n## 已取代\n"
+            "- injection-old fact（写入 2026-01-01｜来源：Agent提交区/test.md）\n"
+        )
+        self.assertEqual(facts, ["injection-live fact"])
+
+    def test_unchanged_file_recomputes_expiry_for_all_streams(self):
+        note = canonical_path(self.vault, "prefs")
+        note.write_text(
+            note.read_text(encoding="utf-8")
+            + "\n- expirable fact（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 2026-12-28）\n",
+            encoding="utf-8",
+        )
+        with patch.object(index_store.time, "strftime", return_value="2026-12-27"):
+            update_index(self.vault)
+            row = next(row for row in active_memories(self.vault) if row["line"] == "expirable fact")
+            with get_conn(self.vault) as conn:
+                conn.execute(
+                    "INSERT INTO embeddings (memory_id, dim, vector) VALUES (?, ?, ?)",
+                    (row["id"], 1, struct.pack("<f", 1.0)),
+                )
+                conn.commit()
+            self.assertTrue(lexical_search(self.vault, "expirable"))
+            self.assertTrue(search.embed.vector_search(self.vault, [1.0], limit=5))
+            self.assertTrue(search.graph_mod.expand_search(self.vault, "expirable", limit=5))
+        original = note.read_bytes()
+        with patch.object(index_store.time, "strftime", return_value="2026-12-28"):
+            update_index(self.vault)
+            self.assertEqual(note.read_bytes(), original)
+            self.assertFalse(lexical_search(self.vault, "expirable"))
+            self.assertFalse(search.embed.vector_search(self.vault, [1.0], limit=5))
+            self.assertFalse(search.graph_mod.expand_search(self.vault, "expirable", limit=5))
+
+    def test_force_refresh_recomputes_expiry_for_unchanged_file(self):
+        self._append(
+            "prefs",
+            "\n- force-expirable fact（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 2026-12-28）\n",
+        )
+        with patch.object(index_store.time, "strftime", return_value="2026-12-27"):
+            update_index(self.vault)
+        with patch.object(index_store.time, "strftime", return_value="2026-12-28"):
+            result = update_index(self.vault, force=True)
+            self.assertGreaterEqual(result["changed_docs"], 1)
+            self.assertFalse(lexical_search(self.vault, "force-expirable"))
+
+    def test_invalid_valid_until_remains_active(self):
+        self._append(
+            "prefs",
+            "\n"
+            "- invalid-february fact（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 2026-02-30）\n"
+            "- invalid-month fact（写入 2026-01-01｜来源：Agent提交区/test.md｜有效至 2026-13-01）\n",
+        )
+        with patch.object(index_store.time, "strftime", return_value="2026-12-27"):
+            update_index(self.vault)
+        active = {row["line"] for row in active_memories(self.vault)}
+        self.assertIn("invalid-february fact", active)
+        self.assertIn("invalid-month fact", active)
 
 class QueryCacheTest(unittest.TestCase):
     def setUp(self):
