@@ -45,6 +45,13 @@ interface FakeRoute {
   ) => void | Promise<void>
 }
 
+interface FakeConfigEditor {
+  edit: (
+    entry: unknown,
+    change: (current: Record<string, unknown>) => Record<string, unknown>,
+  ) => Promise<unknown>
+}
+
 /**
  * A request a local client would actually send.
  *
@@ -65,7 +72,7 @@ function localReq(method = 'GET'): {
 }
 
 /** Build a cordis-like context that refuses services the plugin did not declare. */
-function makeCtx(opts: { profile?: string; fiber?: { update?: (next: Record<string, unknown>) => unknown } } = {}) {
+function makeCtx(opts: { profile?: string; fiber?: { entry?: unknown }; configEditor?: FakeConfigEditor } = {}) {
   const declared = host.inject as readonly string[]
   const tools: string[] = []
   const routes: FakeRoute[] = []
@@ -121,8 +128,9 @@ function makeCtx(opts: { profile?: string; fiber?: { update?: (next: Record<stri
         }
       }
       // `ctx.get(name)` is a Context method, not a service: Cordis answers it
-      // from the service registry. Only `profileContext` is modelled, because
-      // it is the service the plugin reads through it (the write prefix).
+      // from the service registry. `profileContext` and the optional
+      // `configEditor` are modelled here because the plugin reads both through
+      // this accessor.
       //
       // `webServer` is answered from the same `services` table: the host entry
       // resolves it through this accessor rather than declaring it in `inject`
@@ -130,10 +138,13 @@ function makeCtx(opts: { profile?: string; fiber?: { update?: (next: Record<stri
       // fake that returns undefined here would model a headless profile and
       // register no routes at all.
       if (prop === 'get') {
-        return (name: string) =>
-          name === 'profileContext' && opts.profile !== undefined
-            ? { name: opts.profile, dir: '/profiles/' + opts.profile }
-            : services[name]
+        return (name: string) => {
+          if (name === 'profileContext' && opts.profile !== undefined) {
+            return { name: opts.profile, dir: '/profiles/' + opts.profile }
+          }
+          if (name === 'configEditor') return opts.configEditor
+          return services[name]
+        }
       }
       if (!(prop in services)) return undefined
       if (!declared.includes(prop)) {
@@ -174,6 +185,15 @@ function settingsReq(body: unknown) {
       if (event === 'end') callback()
     },
   }
+}
+
+function makeConfigEditor(current: Record<string, unknown>, opts: { callChange?: boolean } = {}) {
+  const entry = { name: 'settings-entry' }
+  let next: Record<string, unknown> | undefined
+  const edit = vi.fn(async (_entry: unknown, change: (raw: Record<string, unknown>) => Record<string, unknown>) => {
+    if (opts.callChange !== false) next = change(current)
+  })
+  return { entry, edit, next: () => next }
 }
 
 describe('status route: corrupt core readings degrade the whole stats object', () => {
@@ -438,9 +458,41 @@ describe('host plugin contract', () => {
     expect(body.agentSource).toBe('profile')
   })
 
+  it('saves against the host current config without reviving startup values', async () => {
+    const editor = makeConfigEditor({
+      vaultPath: 'C:/host-current',
+      recallLimit: 4,
+      keepHostOnly: true,
+    })
+    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
+    host.apply(ctx as never, { vaultPath: 'C:/startup-old', recallLimit: 5, startupOnly: true })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+
+    const { res, out } = capture()
+    await route.handler(settingsReq({ values: { recallLimit: 9 }, reset: ['vaultPath'] }), res)
+
+    expect(out.code).toBe(200)
+    expect(editor.edit).toHaveBeenCalledWith(editor.entry, expect.any(Function))
+    expect(editor.next()).toEqual({ recallLimit: 9, keepHostOnly: true })
+    expect(JSON.parse(out.body).fields.find((field: { key: string }) => field.key === 'recallLimit').value).toBe(9)
+  })
+
+  it('removes overrides for reset without dropping unrelated host config', async () => {
+    const editor = makeConfigEditor({ recallLimit: 7, recallInstructions: false, keepHostOnly: 'yes' })
+    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', recallLimit: 5 })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+
+    const { res, out } = capture()
+    await route.handler(settingsReq({ reset: ['recallLimit', 'recallInstructions'] }), res)
+
+    expect(out.code).toBe(200)
+    expect(editor.next()).toEqual({ keepHostOnly: 'yes' })
+  })
+
   it('requires explicit confirmation before enabling lifecycle writes', async () => {
-    const update = vi.fn(async () => {})
-    const { ctx, routes } = makeCtx({ fiber: { update } })
+    const editor = makeConfigEditor({ vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
+    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
     host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
     const route = routes.find((item) => item.path.endsWith('/settings'))!
 
@@ -448,39 +500,43 @@ describe('host plugin contract', () => {
     await route.handler(settingsReq({ values: { catchupMode: 'write' }, confirmWrite: false }), declined.res)
     expect(declined.out.code).toBe(409)
     expect(JSON.parse(declined.out.body)).toMatchObject({ ok: false, field: 'catchupMode' })
-    expect(update).not.toHaveBeenCalled()
+    expect(editor.next()).toBeUndefined()
 
     const confirmed = capture()
     await route.handler(settingsReq({ values: { catchupMode: 'write' }, confirmWrite: true }), confirmed.res)
     expect(confirmed.out.code).toBe(200)
-    expect(update).toHaveBeenCalledWith({ vaultPath: 'C:/tmp/vault', catchupMode: 'write' })
+    expect(editor.next()).toEqual({ vaultPath: 'C:/tmp/vault', catchupMode: 'write' })
   })
 
-  it('rejects a second settings write while the first host update is pending', async () => {
+  it('rejects a second settings write while the first editor update is pending', async () => {
     let release: (() => void) | undefined
-    const update = vi.fn(() => new Promise<void>((resolve) => { release = resolve }))
-    const { ctx, routes } = makeCtx({ fiber: { update } })
+    const entry = { name: 'settings-entry' }
+    const edit = vi.fn(async (_entry: unknown, change: (current: Record<string, unknown>) => Record<string, unknown>) => {
+      change({ vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
+      await new Promise<void>((resolve) => { release = resolve })
+    })
+    const { ctx, routes } = makeCtx({ fiber: { entry }, configEditor: { edit } })
     host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
     const route = routes.find((item) => item.path.endsWith('/settings'))!
 
     const first = capture()
     const firstWrite = route.handler(settingsReq({ values: { recallLimit: 9 } }), first.res)
     await Promise.resolve()
-    expect(update).toHaveBeenCalledTimes(1)
+    expect(edit).toHaveBeenCalledTimes(1)
 
     const second = capture()
     await route.handler(settingsReq({ values: { recallLimit: 10 } }), second.res)
     expect(second.out.code).toBe(409)
     expect(JSON.parse(second.out.body)).toMatchObject({ ok: false })
-    expect(update).toHaveBeenCalledTimes(1)
+    expect(edit).toHaveBeenCalledTimes(1)
 
     release!()
     await firstWrite
     expect(first.out.code).toBe(200)
   })
 
-  it('does not report success when the host cannot persist settings', async () => {
-    const { ctx, routes } = makeCtx()
+  it('returns 409 when the config editor is unavailable', async () => {
+    const { ctx, routes } = makeCtx({ fiber: { entry: { name: 'settings-entry' } } })
     host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
     const route = routes.find((item) => item.path.endsWith('/settings'))!
     const { res, out } = capture()
@@ -489,6 +545,59 @@ describe('host plugin contract', () => {
 
     expect(out.code).toBe(409)
     expect(JSON.parse(out.body)).toEqual({ ok: false, error: '宿主不支持插件配置写入' })
+  })
+
+  it('returns 409 when the config editor entry is unavailable', async () => {
+    const editor = makeConfigEditor({ vaultPath: 'C:/tmp/vault' })
+    const { ctx, routes } = makeCtx({ configEditor: editor })
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+    const { res, out } = capture()
+
+    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
+
+    expect(out.code).toBe(409)
+    expect(editor.edit).not.toHaveBeenCalled()
+  })
+
+  it('returns 409 when the config editor rejects the edit', async () => {
+    const entry = { name: 'settings-entry' }
+    const edit = vi.fn(async () => { throw new Error('editor rejected') })
+    const { ctx, routes } = makeCtx({ fiber: { entry }, configEditor: { edit } })
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+    const { res, out } = capture()
+
+    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
+
+    expect(out.code).toBe(409)
+    expect(JSON.parse(out.body)).toEqual({ ok: false, error: '宿主配置写入失败' })
+  })
+
+  it('returns 409 when the editor silently skips the change callback', async () => {
+    const editor = makeConfigEditor({ vaultPath: 'C:/tmp/vault' }, { callChange: false })
+    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+    const { res, out } = capture()
+
+    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
+
+    expect(out.code).toBe(409)
+    expect(JSON.parse(out.body)).toEqual({ ok: false, error: '宿主配置编辑器未应用变更' })
+  })
+
+  it('does not bypass the editor when an old host only exposes fiber.update', async () => {
+    const legacyUpdate = vi.fn(async () => {})
+    const { ctx, routes } = makeCtx({ fiber: { update: legacyUpdate } as never })
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+    const { res, out } = capture()
+
+    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
+
+    expect(out.code).toBe(409)
+    expect(legacyUpdate).not.toHaveBeenCalled()
   })
 
   it('registers the six tools and every route without tripping the guard', () => {

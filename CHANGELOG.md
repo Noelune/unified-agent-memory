@@ -8,8 +8,14 @@ All notable changes to this project are documented in this file.
 
 - 修复面板关闭后仍持续轮询的问题；状态查询改为复用既有索引结果，避免缓存过期时逐篇读盘。
 
+### Fixed
+
+- 设置 `PUT /settings` 改用宿主 `configEditor.edit(entry, change)`，基于宿主最新配置合并改动。缺少编辑器或目标条目时返回 HTTP 409，不回退到直接更新 fiber；编辑器未执行变更时不再报告成功。
+- 恢复 `status` 与 `status --snapshot` 的 `index.files` 为磁盘合格文件数，新增 `indexedFiles`、`missingFiles`、`staleFiles` 和 `verifiedAt`。快照只读，不读笔记正文也不重建索引；普通 `status` 强制校验正文，可发现增量刷新在 24 小时窗口内可能漏掉的 `mmap` 等长改写。
+
 ### Verification
 
+- **真实宿主待验收**：设置 PUT 已有模拟编辑器契约测试，尚未在真实 DSH 宿主验证 profile patch 落盘、GET 回读及重载或重启后的实际生效。验收步骤见 `docs/panel-redesign.md` §4.3。
 - Vitest：47 个测试文件、977 项通过。
 - Python core：849 项通过、2 项跳过；setup tests：111 项通过。
 - Node tests：31 项通过；`typecheck`、build、JS/Python drift checks 均通过。
