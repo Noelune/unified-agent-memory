@@ -66,7 +66,6 @@ describe('resolveConfig', () => {
     delete process.env.UNIFIED_MEMORY_VAULT
     delete process.env.UNIFIED_MEMORY_PYTHON
     delete process.env.UNIFIED_MEMORY_COREPATH
-    delete process.env.UNIFIED_MEMORY_REMOTE
     delete process.env.UNIFIED_MEMORY_AGENT
     // Not a value the host sets in this process — see the `profile` cases below.
     // Cleared anyway so a developer who exported it by hand cannot skew a test.
@@ -81,7 +80,6 @@ describe('resolveConfig', () => {
     const cfg = resolveConfig({ vaultPath: '/custom/path' })
     expect(cfg.vaultPath).toBe('/custom/path')
     expect(cfg.pythonPath).toBe('python')
-    expect(cfg.remoteEnabled).toBe(false)
   })
 
   it('falls back to environment variables when cordis config is absent', () => {
@@ -101,7 +99,6 @@ describe('resolveConfig', () => {
     // back to the core's own config file, so its value depends on the machine.
     // The resolution chain is covered by the dedicated cases below.
     expect(cfg.pythonPath).toBe('python')
-    expect(cfg.remoteEnabled).toBe(false)
     expect(cfg.corePath).toContain('core')
   })
 
@@ -203,7 +200,7 @@ describe('resolveConfig', () => {
       })
       expect(result.ok, JSON.stringify(result)).toBe(true)
       expect(readFileSync(join(home, 'target.txt'), 'utf8')).toBe(
-        sample.expected + '|' + (sample.explicit ?? ''),
+        sample.expected + '|' + sample.expected,
       )
     } finally {
       rmSync(home, { recursive: true, force: true })
@@ -242,6 +239,17 @@ describe('resolveConfig', () => {
     }
   })
 
+  it('degrades to "" on invalid UTF-8 in the default core config', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'uam-cfg-encoding-'))
+    try {
+      const f = join(dir, 'cfg.yaml')
+      writeFileSync(f, Buffer.from([0x76, 0x61, 0x75, 0x6c, 0x74, 0x3a, 0x20, 0xff]))
+      expect(readCoreConfigVault(f)).toBe('')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   // Regression: the plugin consulted only its own cordis config, so an install
   // relying on ~/.unified-memory.yaml (what `setup.py init` writes) reported
   // configured:false and every tool answered "not configured" — while the HTTP
@@ -267,47 +275,8 @@ describe('resolveConfig', () => {
     expect(cfg.vaultPath).toBe('/config/vault')
   })
 
-  it('casts remoteEnabled to boolean', () => {
-    const cfg = resolveConfig({ remoteEnabled: true })
-    expect(cfg.remoteEnabled).toBe(true)
-  })
-
-  // Regression: `Boolean(value)` was used here, and `Boolean('false')` is
-  // `true` — so a string "false" from a YAML config or an env var silently
-  // turned the remote index ON.
-  it('treats string "false" as disabled, not as truthy', () => {
-    expect(resolveConfig({ remoteEnabled: 'false' }).remoteEnabled).toBe(false)
-    expect(resolveConfig({ remoteEnabled: 'FALSE' }).remoteEnabled).toBe(false)
-    expect(resolveConfig({ remoteEnabled: 'no' }).remoteEnabled).toBe(false)
-    expect(resolveConfig({ remoteEnabled: 'off' }).remoteEnabled).toBe(false)
-    expect(resolveConfig({ remoteEnabled: '0' }).remoteEnabled).toBe(false)
-  })
-
-  it('accepts the truthy spellings that appear in config and env', () => {
-    expect(resolveConfig({ remoteEnabled: 'true' }).remoteEnabled).toBe(true)
-    expect(resolveConfig({ remoteEnabled: 'yes' }).remoteEnabled).toBe(true)
-    expect(resolveConfig({ remoteEnabled: 'on' }).remoteEnabled).toBe(true)
-    expect(resolveConfig({ remoteEnabled: '1' }).remoteEnabled).toBe(true)
-    expect(resolveConfig({ remoteEnabled: 1 }).remoteEnabled).toBe(true)
-  })
-
-  it('falls back rather than guessing on an unparseable value', () => {
-    expect(resolveConfig({ remoteEnabled: 'maybe' }).remoteEnabled).toBe(false)
-    expect(resolveConfig({ remoteEnabled: '' }).remoteEnabled).toBe(false)
-    expect(resolveConfig({ remoteEnabled: null }).remoteEnabled).toBe(false)
-    expect(resolveConfig({ remoteEnabled: {} }).remoteEnabled).toBe(false)
-  })
-
-  it('reads remoteEnabled from UNIFIED_MEMORY_REMOTE', () => {
-    process.env.UNIFIED_MEMORY_REMOTE = 'true'
-    expect(resolveConfig().remoteEnabled).toBe(true)
-    process.env.UNIFIED_MEMORY_REMOTE = 'false'
-    expect(resolveConfig().remoteEnabled).toBe(false)
-  })
-
-  it('prefers cordis config over the env var for remoteEnabled', () => {
-    process.env.UNIFIED_MEMORY_REMOTE = 'true'
-    expect(resolveConfig({ remoteEnabled: 'false' }).remoteEnabled).toBe(false)
+  it('does not expose the retired remote toggle in the resolved config', () => {
+    expect(resolveConfig({ remoteEnabled: true })).not.toHaveProperty('remoteEnabled')
   })
 })
 
@@ -315,13 +284,13 @@ describe('resolveConfig', () => {
 
 describe('checkVaultHealth', () => {
   it('returns warning when vaultPath is empty', () => {
-    const result = checkVaultHealth({ vaultPath: '', pythonPath: 'python', corePath: '', remoteEnabled: false })
+    const result = checkVaultHealth({ vaultPath: '', pythonPath: 'python', corePath: '' })
     expect(result).toContain('vaultPath not set')
   })
 
   it('returns warning when 50-Agent-Context does not exist', () => {
     // Use a non-existent path
-    const result = checkVaultHealth({ vaultPath: '/nonexistent/vault', pythonPath: 'python', corePath: '', remoteEnabled: false })
+    const result = checkVaultHealth({ vaultPath: '/nonexistent/vault', pythonPath: 'python', corePath: '' })
     expect(result).toContain('50-Agent-Context not found')
   })
 

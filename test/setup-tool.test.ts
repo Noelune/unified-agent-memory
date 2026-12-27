@@ -24,7 +24,6 @@ function cfg(): PluginConfig {
     vaultPath: VAULT,
     pythonPath: PYTHON,
     corePath: CORE,
-    remoteEnabled: false,
     agentName: 'dsh-desktop',
   }
 }

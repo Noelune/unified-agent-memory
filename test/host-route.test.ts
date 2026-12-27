@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { buildStatusPayload } from '../src/status-payload.ts'
 
 describe('buildStatusPayload', () => {
-  const cfg = { vaultPath: '/v', pythonPath: 'python', corePath: '/c', remoteEnabled: false }
+  const cfg = { vaultPath: '/v', pythonPath: 'python', corePath: '/c' }
   const ui = { currentVersion: '0.5.2', latestVersion: '0.5.2', updateAvailable: false }
 
   it('keeps the existing keys and adds the read-only stats', () => {
@@ -10,7 +10,7 @@ describe('buildStatusPayload', () => {
     expect(p.ok).toBe(true)
     expect(p.vaultPath).toBe('/v')
     expect(p.version).toBe('0.5.2')
-    expect(p.remoteEnabled).toBe(false)
+    expect(p).not.toHaveProperty('remoteEnabled')
     expect(p.stats).toEqual({ memories: 42, vectors: 7, pending: 3 })
     expect(p.index).toEqual({ ok: true })
   })

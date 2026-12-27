@@ -105,7 +105,7 @@ describe('POST /decide against the real Python core', () => {
       '# 常用路径与环境\n\n- 备份目录是 C:/backups（写入 2026-10-16｜来源：Agent提交区/x.md）\n',
       'utf8',
     )
-    cfg = { vaultPath: vault, pythonPath, corePath: CORE_PATH, remoteEnabled: false }
+    cfg = { vaultPath: vault, pythonPath, corePath: CORE_PATH }
   })
 
   afterAll(() => {

@@ -193,7 +193,7 @@ function applyEnv(info) {
   // test-only name, unless it lives in a protected directory.
   if (env.UAM_TEST_PYTHON === undefined) {
     const chosen = env.UNIFIED_MEMORY_PYTHON
-    env.UAM_TEST_PYTHON = chosen && !isProtected(chosen) ? chosen : 'python'
+    if (chosen && !isProtected(chosen)) env.UAM_TEST_PYTHON = chosen
   }
   let scrubbed = 0
   for (const key of Object.keys(env)) {
@@ -214,6 +214,9 @@ function applyEnv(info) {
   const entries = String(env.PATH ?? '').split(path.delimiter)
   const kept = entries.filter((entry) => !entry || !isProtected(entry))
   env.PATH = kept.join(path.delimiter)
+  env.UAM_TEST_PYTHON ??= !WIN && kept.some((entry) => entry && real.existsSync(path.join(entry, 'python3')))
+    ? 'python3'
+    : 'python'
   env[MARK] = JSON.stringify({ root: info.root, home: info.home })
   env[PROTECTED_ENV] = JSON.stringify(info.protected)
   return { scrubbed, pathDropped: entries.length - kept.length }

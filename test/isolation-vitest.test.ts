@@ -39,9 +39,9 @@ describe('vitest test isolation', () => {
     try {
       realConfig = join(userInfo().homedir, '.unified-memory.yaml')
     } catch (error) {
-      const config = isolation!.info.protected.find(path => basename(path) === '.unified-memory.yaml')
-      if (!config || (error as { info?: { code?: string } }).info?.code !== 'ENOENT') throw error
-      realConfig = config
+      const inherited = isolation!.info.protected.find((file) => basename(file) === '.unified-memory.yaml')
+      if (!inherited || (error as { info?: { code?: string } }).info?.code !== 'ENOENT') throw error
+      realConfig = inherited
     }
     expect(() => readFileSync(realConfig)).toThrow(/production path blocked/)
     // Consumed here so the per-test hook does not fail this (deliberate) case.

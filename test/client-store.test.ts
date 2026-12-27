@@ -113,6 +113,13 @@ afterEach(() => {
 })
 
 describe('client store surface', () => {
+  it('reference-counts one status poll for all mounted readers', () => {
+    expect(SRC).toContain('let pollers = 0')
+    expect(SRC).toContain('if (pollers === 1)')
+    expect(SRC).toContain('if (pollers > 0) return')
+    expect(SRC).toContain('if (!d || d.ok !== true) throw new Error')
+  })
+
   it('exports the async entry points the panes call', () => {
     // `dismissItem` / `acceptItem` used to be listed here. They are gone: the
     // console no longer promotes or retires a submission, so the only writers
@@ -304,6 +311,13 @@ describe('loadDoc', () => {
     })
   })
 
+  it('does not trust a success-shaped body on an HTTP error', async () => {
+    stubFetch({ status: 500, body: { ok: true, body: 'stale', path: '/old' } })
+    await expect(loadDoc('a.md')).resolves.toEqual({
+      ok: false, body: null, path: null, reason: 'unavailable',
+    })
+  })
+
   it('reports a missing path as null rather than inventing one', async () => {
     stubFetch({ body: { ok: true, name: 'a.md', body: 'x' } })
     const got = await loadDoc('a.md')
@@ -433,6 +447,11 @@ describe('loadConflicts', () => {
     await expect(loadConflicts()).resolves.toEqual([])
   })
 
+  it('does not turn an unsupported view into an empty queue', async () => {
+    stubFetch({ status: 200, body: { ok: true, status: 'unsupported', items: [] } })
+    await expect(loadConflicts()).resolves.toBeNull()
+  })
+
   it('is null, not empty, when the transport dies', async () => {
     stubFetch({ throws: true })
     await expect(loadConflicts()).resolves.toBeNull()
@@ -440,6 +459,15 @@ describe('loadConflicts', () => {
 })
 
 describe('decideConflict', () => {
+  it('blocks a second decision for the same key until the first write settles', async () => {
+    stubFetch({ status: 200, body: { ok: true, applied: true } })
+    const first = decideConflict('in-flight', '用新')
+    const second = decideConflict('in-flight', '保留旧')
+    await expect(second).resolves.toMatchObject({ ok: false, reason: 'busy' })
+    await expect(first).resolves.toMatchObject({ ok: true })
+    expect(calls).toHaveLength(1)
+  })
+
   it('posts the key and the choice, and reports what was written', async () => {
     stubFetch({
       status: 200,
@@ -568,6 +596,20 @@ describe('useSearch concurrency across separate run() calls (production path)', 
     // A stale settle must not restart the spinner.
     expect(busyLog[busyLog.length - 1]).toBe(false)
   })
+
+  it('does not send the same search twice while it is in flight', async () => {
+    let release: (r: Reply) => void = () => {}
+    const pending = new Promise<Reply>((resolve) => { release = resolve })
+    stubFetch(() => pending)
+
+    const run = useSearchRun(() => {}, () => {}, () => {})
+    run('same', false)
+    run('same', false)
+    expect(calls).toHaveLength(1)
+
+    release({ body: { ok: true, results: [] } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
 })
 
 describe('useSearch delegates its guard to the shared path', () => {
@@ -600,10 +642,12 @@ describe('useSearch delegates its guard to the shared path', () => {
     expect(body).not.toMatch(/nextSeq\s*\(/)
   })
 
-  it('holds the sequence token in a useRef cell, not a per-call allocation', () => {
+  it('keeps one search sequence across hook remounts and passes it to the runner', () => {
     const body = hookBody()
-    // The seq must outlive a single `run()` call, or the guard is dead again.
-    expect(body).toMatch(/useRef<\s*SearchSeq\s*>\s*\(\s*\{\s*current:\s*0\s*\}\s*\)/)
+    const beforeHook = SRC.slice(0, SRC.indexOf('export function useSearch('))
+    expect(beforeHook).toMatch(/^const searchSequence: SearchSeq = \{ current: 0 \}/m)
+    expect(body).toMatch(/const seq = useRef<SearchSeq>\(searchSequence\)/)
+    expect(body).toMatch(/useSearchRun\([\s\S]*?seq\.current,/)
   })
 })
 
@@ -645,27 +689,15 @@ describe('usePreview effect decision (pure, no renderer)', () => {
     expect(body).toMatch(/\[\s*view\s*,\s*nonce\s*\]/)
   })
 
-  it('makes the hook actually CALL the guard: gate, three checks, one cleanup', () => {
-    // The gap this closes: the pure functions above were tested on their own,
-    // but nothing forced `usePreview` to call them. Deleting the gate from the
-    // hook — restoring the exact "setState after unmount" accident this task
-    // exists to prevent — left the whole suite green.
-    //
-    // The effect cannot be executed here (no renderer, no jsdom, by
-    // constraint), so this pins the call sites at source level. It answers
-    // "does the hook consult the guard?" — NOT "does React's scheduling deliver
-    // the response at the wrong time?". See the report for that ceiling.
+  it('guards both preview outcomes and disposes the gate on cleanup', () => {
     const start = SRC.indexOf('export function usePreview(')
-    const body = SRC.slice(start, SRC.indexOf('// ── Conflicts: the questions that actually need a person'))
-
-    // One gate per effect run.
-    expect(body).toMatch(/newPreviewGate\s*\(\)/)
-    // Every settling branch — then, catch, finally — must consult it. Three
-    // separate checks, or a late response leaks through the ungated branch.
-    const checks = body.match(/canApplyPreview\s*\(\s*gate\s*\)/g) ?? []
-    expect(checks.length).toBe(3)
-    // The cleanup must dispose the gate, or it stays alive past unmount.
-    expect(body).toMatch(/return\s+gate\.dispose/)
+    const body = SRC.slice(start, SRC.indexOf('\n}', SRC.indexOf('const gate = newPreviewGate()', start)))
+    expect(body).toMatch(/const gate = newPreviewGate\(\)/)
+    expect(body).toMatch(/\.then\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, d\)/)
+    expect(body).toMatch(/\.catch\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, null\)/)
+    expect(body).not.toContain('.finally(')
+    expect(body).toMatch(/gate\.dispose\(\)/)
+    expect(body).toMatch(/gateRef\.current\s*===\s*gate/)
   })
 })
 
@@ -881,7 +913,8 @@ describe('useStats effect decision (pure, no renderer)', () => {
 
     expect(body).toMatch(/newStatsGate\s*\(\)/)
     expect(body).toMatch(/canApplyPreview\s*\(\s*gate\s*\)/)
-    expect(body).toMatch(/return\s+gate\.dispose/)
+    expect(body).toMatch(/gate\.dispose\(\)/)
+    expect(body).toMatch(/gateRef\.current\s*===\s*gate/)
   })
 })
 
@@ -1072,19 +1105,19 @@ describe('runUpdate', () => {
     expect(second.phase).toBe('running')
     expect(calls).toHaveLength(1)
 
-    settle({ status: 'installed', version: '0.8.5' })
+    settle({ ok: true, status: 'installed', version: '0.8.5' })
     expect((await first).phase).toBe('installed')
   })
 })
 
 describe('readUpdateOutcome', () => {
   it('maps installed to a finished install', () => {
-    expect(readUpdateOutcome(200, { status: 'installed', version: '0.8.5' }))
+    expect(readUpdateOutcome(200, { ok: true, status: 'installed', version: '0.8.5' }))
       .toEqual({ phase: 'installed', version: '0.8.5', reason: null })
   })
 
   it('maps up-to-date to "nothing to do", not to a failure', () => {
-    expect(readUpdateOutcome(200, { status: 'up-to-date', version: '0.8.4' }).phase).toBe('current')
+    expect(readUpdateOutcome(200, { ok: true, status: 'up-to-date', version: '0.8.4' }).phase).toBe('current')
   })
 
   it('keeps unsupported and unknown-version as failures with their own reason', () => {
@@ -1100,5 +1133,17 @@ describe('readUpdateOutcome', () => {
     const got = readUpdateOutcome(502, null)
     expect(got.phase).toBe('failed')
     expect(got.reason).toContain('502')
+  })
+
+  it('never treats a non-2xx install response as success', () => {
+    expect(readUpdateOutcome(500, { status: 'installed', version: '0.8.5' })).toEqual({
+      phase: 'failed', version: null, reason: 'installed',
+    })
+  })
+
+  it('never treats a 2xx ok:false response as success', () => {
+    expect(readUpdateOutcome(200, { ok: false, status: 'installed', version: '0.8.5' })).toEqual({
+      phase: 'failed', version: null, reason: 'installed',
+    })
   })
 })
