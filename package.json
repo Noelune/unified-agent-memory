@@ -58,6 +58,7 @@
     "test:js": "vitest run",
     "test:node": "node --import ./test/support/node-preload.mjs --test test/*.test.mjs",
     "check": "npm run typecheck && npm run drift:check && npm run sync:check && npm run test:js && npm run test && npm run test:setup && npm run build && npm run test:node && npm run drift:python",
+    "check:ci": "npm run typecheck && npm run drift:check && npm run test:js && npm run test && npm run test:setup && npm run build && npm run test:node && npm run drift:python && npm run audit:package",
     "release": "node scripts/release.mjs"
   },
   "peerDependencies": {
