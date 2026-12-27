@@ -13,13 +13,19 @@
  * @module src/client/view
  */
 
-import type { DoctorCounts, DoctorIssue, StatsData } from './types.ts'
+import { PANEL_TABS } from './types.ts'
+import type {
+  ConflictItem, DoctorCounts, DoctorIssue, DoctorPayload, PanelTab,
+  ReadState, StatsData, StatusPayload, UpdateProgress,
+} from './types.ts'
+
+export type { UpdatePhase, UpdateProgress } from './types.ts'
 
 /** Tab ids, in display order. The console renders these left to right. */
-export const CONSOLE_TABS = ['inbox', 'search', 'health', 'stats'] as const
+export const CONSOLE_TABS = PANEL_TABS
 
 /** One tab id. */
-export type TabId = (typeof CONSOLE_TABS)[number]
+export type TabId = PanelTab
 
 /** Chinese label per tab. */
 export const TAB_LABEL: Record<TabId, string> = {
@@ -50,6 +56,120 @@ export const TAB_LABEL: Record<TabId, string> = {
  * things are waiting on you".)
  */
 export const BADGE_TAB: TabId = 'inbox'
+
+export interface PanelTabView {
+  id: TabId
+  label: string
+  badge: number | null
+}
+
+export function panelTabs(conflictCount: number | null): PanelTabView[] {
+  return CONSOLE_TABS.map(function (id) {
+    return {
+      id,
+      label: TAB_LABEL[id],
+      badge: id === BADGE_TAB ? conflictCount : null,
+    }
+  })
+}
+
+export interface PanelSummaryItem {
+  key: 'attention' | 'library' | 'health' | 'activity'
+  tab: PanelTab
+  label: string
+  value: string
+  detail: string
+  tone: 'ok' | 'warn' | 'muted'
+}
+
+export interface PanelSummaryInput {
+  status: ReadState<StatusPayload>
+  conflicts: ReadState<ConflictItem[]>
+  stats: ReadState<StatsData>
+  doctor: ReadState<DoctorPayload>
+}
+
+function summaryValue(state: ReadState<unknown>): string {
+  if (state.phase === 'loading' || state.phase === 'idle') return '读取中'
+  if (state.phase === 'error') return '不可用'
+  return '—'
+}
+
+export function panelSummary(input: PanelSummaryInput): PanelSummaryItem[] {
+  const conflictCount = input.conflicts.data?.length
+  const status = input.status.data
+  const statusStats = status?.stats ?? null
+  const stats = input.stats.data
+  const doctor = input.doctor.data
+  const doctorProblemCount = doctor?.issues.filter(function (issue) {
+    return issue.severity === 'error' || issue.severity === 'warn'
+  }).length ?? 0
+
+  const attentionKnown = typeof conflictCount === 'number' && input.conflicts.phase !== 'error'
+  const healthKnown = status !== null && input.status.phase !== 'error'
+  const healthBroken = status?.index?.ok === false || doctorProblemCount > 0
+
+  return [
+    {
+      key: 'attention',
+      tab: 'inbox',
+      label: '需要裁决',
+      value: attentionKnown
+        ? conflictCount === 0 ? '无' : String(conflictCount) + ' 条'
+        : summaryValue(input.conflicts),
+      detail: attentionKnown ? '来自冲突队列' : '冲突队列状态',
+      tone: !attentionKnown ? 'muted' : conflictCount === 0 ? 'ok' : 'warn',
+    },
+    {
+      key: 'library',
+      tab: 'health',
+      label: '记忆库',
+      value: statusStats
+        ? compactCount(statusStats.memories)
+        : stats
+          ? compactCount(stats.totals.memories)
+          : summaryValue(input.status),
+      detail: statusStats
+        ? compactCount(statusStats.vectors) + ' 个向量'
+        : stats
+          ? compactCount(stats.totals.vectors) + ' 个向量'
+          : '等待状态读取',
+      tone: statusStats || stats ? 'ok' : 'muted',
+    },
+    {
+      key: 'health',
+      tab: 'health',
+      label: '系统健康',
+      value: !healthKnown
+        ? summaryValue(input.status)
+        : healthBroken
+          ? '需处理'
+          : doctor?.status === 'ok'
+            ? '正常'
+            : '基础正常',
+      detail: !healthKnown
+        ? '状态接口不可用'
+        : doctorProblemCount > 0
+          ? String(doctorProblemCount) + ' 项体检问题'
+          : doctor?.status === 'ok'
+            ? 'doctor 已完成'
+            : '详细体检未运行',
+      tone: !healthKnown ? 'muted' : healthBroken ? 'warn' : 'ok',
+    },
+    {
+      key: 'activity',
+      tab: 'stats',
+      label: '累计访问',
+      value: stats
+        ? compactCount(stats.totals.accesses)
+        : summaryValue(input.stats),
+      detail: stats
+        ? '来自统计接口'
+        : input.stats.phase === 'error' ? '统计接口不可用' : '等待统计读取',
+      tone: stats ? 'ok' : 'muted',
+    },
+  ]
+}
 
 /** One fragment of an annotated string. */
 export interface Part {
@@ -128,18 +248,6 @@ export function updateNotice(
 // package name and reinstall by hand, and nobody does that. The badge closes the
 // loop — the text says a version is waiting, and clicking it asks the HOST's
 // plugin manager to install that version.
-
-/** Where the last install attempt stands. `idle` = nothing has been tried. */
-export type UpdatePhase = 'idle' | 'running' | 'installed' | 'current' | 'failed'
-
-/** What the client knows about the install in progress (or the last one). */
-export interface UpdateProgress {
-  phase: UpdatePhase
-  /** Version the attempt targeted; null while it has no answer yet. */
-  version: string | null
-  /** The host's own words when the attempt failed. */
-  reason: string | null
-}
 
 /** The state before any click: nothing running, nothing to report. */
 export const IDLE_UPDATE: UpdateProgress = { phase: 'idle', version: null, reason: null }
