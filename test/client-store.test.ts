@@ -12,11 +12,6 @@
  *     `fetch` stubbed — a static `toContain` cannot tell whether a slower
  *     earlier search overwrites a newer one.
  *
- * Race coverage lives in the pure guard `isCurrentSearch` (the mechanism
- * `runSearchSequence`/`useSearch` both use), because React hooks cannot be
- * mounted in this environment: asserting the guard's behavior covers exactly
- * the decision the hook makes, without a renderer.
- *
  * @module test/client-store.test
  */
 
@@ -30,22 +25,16 @@ const TYPES = readFileSync(new URL('../src/client/types.ts', import.meta.url), '
 // URL invalid, and store.ts must therefore not depend on a window.
 import {
   _resetUpdateForTesting,
-  canApplyPreview,
   decideConflict,
   isCurrentSearch,
   loadConflicts,
   loadDoc,
   loadDoctor,
-  loadNote,
-  loadPreview,
   loadStats,
-  newPreviewGate,
-  newStatsGate,
+  newRequestGate,
   nextSeq,
-  previewEffectKey,
   readUpdateOutcome,
   runSearch,
-  runSearchSequence,
   runUpdate,
   statsEffectKey,
   updateProgress,
@@ -53,7 +42,6 @@ import {
   UPDATE_URL,
 } from '../src/client/store.ts'
 
-import type { SearchHit } from '../src/client/types.ts'
 
 type Reply = { ok?: boolean; status?: number; body?: unknown; throws?: boolean }
 
@@ -124,7 +112,7 @@ describe('client store surface', () => {
     // `dismissItem` / `acceptItem` used to be listed here. They are gone: the
     // console no longer promotes or retires a submission, so the only writers
     // left are the reader (`loadDoc`) and the ruling (`decideConflict`).
-    for (const fn of ['runSearch', 'loadPreview', 'decideConflict', 'loadDoc']) {
+    for (const fn of ['runSearch', 'loadConflicts', 'decideConflict', 'loadDoc']) {
       expect(SRC, `missing ${fn}`).toContain(`export async function ${fn}`)
     }
     for (const gone of ['dismissItem', 'acceptItem']) {
@@ -133,7 +121,7 @@ describe('client store surface', () => {
   })
 
   it('exports the two new hooks', () => {
-    for (const hook of ['useSearch', 'usePreview']) {
+    for (const hook of ['useSearch', 'useConflicts']) {
       expect(SRC, `missing ${hook}`).toContain(`export function ${hook}`)
     }
   })
@@ -149,11 +137,6 @@ describe('client store surface', () => {
   it('never caches a panel read', () => {
     const fetches = SRC.match(/cache:\s*'no-store'/g) ?? []
     expect(fetches.length).toBeGreaterThanOrEqual(4)
-  })
-
-  it('declares the preview view union in types', () => {
-    expect(TYPES).toContain('PreviewView')
-    expect(TYPES).toContain("'forgetting'")
   })
 
   it('does not import react directly', () => {
@@ -214,66 +197,6 @@ describe('runSearch', () => {
   })
 })
 
-describe('loadPreview', () => {
-  it('normalizes the payload and carries status through verbatim', async () => {
-    stubFetch({
-      body: { ok: true, view: 'conflicts', status: 'unsupported', count: 0, items: [] },
-    })
-    const d = await loadPreview('conflicts')
-    expect(d).toEqual({ view: 'conflicts', status: 'unsupported', count: 0, items: [] })
-    expect(calls[0].url).toBe('/api/dsh-unified-agent-memory/preview?view=conflicts&limit=20')
-    expect(calls[0].init?.cache).toBe('no-store')
-  })
-
-  it('forwards a caller-supplied limit', async () => {
-    stubFetch({ body: { ok: true, view: 'pending', status: 'ok', count: 0, items: [] } })
-    await loadPreview('pending', 5)
-    expect(calls[0].url).toContain('&limit=5')
-  })
-
-  it('returns null for ok:false or a throw', async () => {
-    stubFetch({ body: { ok: false } })
-    await expect(loadPreview('pending')).resolves.toBeNull()
-    stubFetch({ throws: true })
-    await expect(loadPreview('pending')).resolves.toBeNull()
-  })
-
-  it('passes a caller-supplied limit through untouched', async () => {
-    // The host clamps `limit` into its own range, and a garbage value falls back
-    // to the host default; the client must not invent a third policy.
-    stubFetch({ body: { ok: true, status: 'ok', count: 0, items: [] } })
-    await loadPreview('pending', 0)
-    expect(calls[0].url).toContain('&limit=0')
-  })
-
-  it('keeps unsupported distinct from an empty list', async () => {
-    // Both are count 0; only `status` tells them apart, and the UI needs both.
-    stubFetch({ body: { ok: true, status: 'unsupported', count: 0, items: [] } })
-    await expect(loadPreview('conflicts')).resolves.toMatchObject({ status: 'unsupported' })
-    stubFetch({ body: { ok: true, status: 'ok', count: 0, items: [] } })
-    await expect(loadPreview('conflicts')).resolves.toMatchObject({ status: 'ok' })
-  })
-})
-
-describe('loadNote', () => {
-  it('returns the body and encodes the name into the query', async () => {
-    stubFetch({ body: { ok: true, name: 'a b.md', body: '# 标题\n正文', untrusted: true } })
-    await expect(loadNote('a b.md')).resolves.toEqual({ ok: true, body: '# 标题\n正文', reason: null })
-    expect(calls[0].url).toBe('/api/dsh-unified-agent-memory/note?name=a%20b.md')
-  })
-
-  it('keeps a refusal reason instead of collapsing it into "no body"', async () => {
-    // `not-found` and `invalid-name` are different facts with different advice.
-    stubFetch({ body: { ok: false, name: 'x.md', body: null, reason: 'not-found', untrusted: true } })
-    await expect(loadNote('x.md')).resolves.toEqual({ ok: false, body: null, reason: 'not-found' })
-  })
-
-  it('reports an unreadable route as unavailable', async () => {
-    stubFetch({ throws: true })
-    await expect(loadNote('x.md')).resolves.toEqual({ ok: false, body: null, reason: 'unavailable' })
-  })
-})
-
 describe('loadDoc', () => {
   it('returns body AND path, and encodes the name into the query', async () => {
     stubFetch({ body: {
@@ -292,6 +215,11 @@ describe('loadDoc', () => {
     stubFetch({ body: { ok: true, name: 'a.md', path: '/p', body: 'x' } })
     await loadDoc('a.md')
     expect(calls[0].url.startsWith('/api/dsh-unified-agent-memory/doc?')).toBe(true)
+  })
+
+  it.each(['not-found', 'invalid-name'])('keeps the refusal reason %s', async (reason) => {
+    stubFetch({ body: { ok: false, reason } })
+    expect(await loadDoc('x.md')).toEqual({ ok: false, body: null, path: null, reason })
   })
 
   it('treats ok:true with a null body as a refusal, keeping the reason', async () => {
@@ -352,7 +280,21 @@ describe('loadConflicts', () => {
       // render from the raw sides, so the absence is a null, not a missing key.
       detail: null,
     }])
-    expect(calls[0].url).toContain('view=conflicts')
+    expect(calls[0].url).toBe('/api/dsh-unified-agent-memory/preview?view=conflicts&limit=20')
+  })
+
+  it('forwards a caller-supplied limit', async () => {
+    stubFetch({ body: { ok: true, view: 'conflicts', status: 'ok', count: 0, items: [] } })
+    await loadConflicts(5)
+    expect(calls[0].url).toContain('&limit=5')
+  })
+
+  it('passes a caller-supplied limit through untouched', async () => {
+    // The host clamps `limit` into its own range, and a garbage value falls back
+    // to the host default; the client must not invent a third policy.
+    stubFetch({ body: { ok: true, status: 'ok', count: 0, items: [] } })
+    await loadConflicts(0)
+    expect(calls[0].url).toContain('&limit=0')
   })
 
   it('carries the cleaned sides through when the core sends them', async () => {
@@ -504,32 +446,6 @@ describe('search race guard', () => {
     expect(isCurrentSearch(seq, first)).toBe(false) // the slow older request
     expect(isCurrentSearch(seq, second)).toBe(true)
   })
-
-  it('drops a slow earlier response and keeps the newer one', async () => {
-    // The slow reply must itself be a well-formed `ok:true` hit, so the test
-    // proves the OLDER result was discarded — not merely that it was empty.
-    let releaseSlow: (r: Reply) => void = () => {}
-    const slow = new Promise<Reply>((resolve) => { releaseSlow = resolve })
-    stubFetch(() => slow, { body: { ok: true, results: [hit('new.md')] } })
-
-    // Mirrors two `run()` calls in a row: the panel fires both without awaiting
-    // the first, the newer response lands, and the older one settles LAST.
-    // The fast one is awaited on its own — awaiting `all()` here would deadlock
-    // the scenario the test exists to exercise.
-    const ran = runSearchSequence([
-      ['old', false],
-      ['new', false],
-    ])
-    await ran.one(1)
-    expect(ran.settled[1]).toEqual([hit('new.md')])
-    expect(ran.newest()).toEqual([hit('new.md')])
-
-    // The stale response arrives afterwards and must be discarded.
-    releaseSlow({ body: { ok: true, results: [hit('old.md')] } })
-    await ran.all()
-    expect(ran.newest()).toEqual([hit('new.md')])
-    expect(ran.settled[0]).toBeUndefined()
-  })
 })
 
 describe('useSearch concurrency across separate run() calls (production path)', () => {
@@ -545,34 +461,32 @@ describe('useSearch concurrency across separate run() calls (production path)', 
   // `useSearch.run` executes) with real `runSearch` and only `fetch` stubbed. It
   // asserts the cross-call property the guard exists for: state must end on the
   // NEWEST result even though the OLDEST request settles LAST.
-  it('drops a slow earlier run() response and keeps the newer results', async () => {
-    let releaseSlow: (r: Reply) => void = () => {}
-    const slow = new Promise<Reply>((resolve) => { releaseSlow = resolve })
-    // First request (old) hangs; second (new) answers immediately.
-    stubFetch(() => slow, { body: { ok: true, results: [hit('new.md')] } })
+  it.each([
+    { outcome: 'success', body: { ok: true, results: [hit('old.md')] } },
+    { outcome: 'failure', body: { ok: false } },
+  ])('ignores a stale $outcome after the newer run succeeds', async ({ body }) => {
+    let releaseSlow!: () => void
+    const slow = new Promise<void>(resolve => { releaseSlow = resolve })
+    stubFetch(async () => {
+      await slow
+      return { body }
+    }, { body: { ok: true, results: [hit('new.md')] } })
 
-    // The two state holders stand in for React's `useState` cells.
-    let results: SearchHit[] = []
-    let busy = false
-    const run = useSearchRun(
-      (next) => { results = next },
-      (next) => { busy = next },
-      () => {},
-    )
+    const setResults = vi.fn()
+    const setBusy = vi.fn()
+    const setError = vi.fn()
+    const run = useSearchRun(setResults, setBusy, setError)
+    run('old', false)
+    run('new', false)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(setResults).toHaveBeenCalledWith([hit('new.md')])
+    expect(setBusy).toHaveBeenLastCalledWith(false)
 
-    run('old', false) // slow: settles last, must be discarded
-    run('new', false) // fast: settles first, must win
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
-
-    // The stale response arrives afterwards carrying real hits…
-    releaseSlow({ body: { ok: true, results: [hit('old.md')] } })
-    await new Promise((r) => setTimeout(r, 20))
-
-    // …and must NOT have overwritten the newer result.
-    expect(results).toEqual([hit('new.md')])
-    expect(busy).toBe(false)
+    releaseSlow()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(setResults).toHaveBeenCalledTimes(1)
+    expect(setError).not.toHaveBeenCalledWith(true)
+    expect(setBusy).toHaveBeenLastCalledWith(false)
   })
 
   it('keeps busy true until the newest run settles, not the stale one', async () => {
@@ -613,11 +527,6 @@ describe('useSearch concurrency across separate run() calls (production path)', 
 })
 
 describe('useSearch delegates its guard to the shared path', () => {
-  // Why this test exists: `useSearch` used to carry its OWN copy of the
-  // `isCurrentSearch` branch, so mutating the guard inside the hook left every
-  // test green — the suite only ever exercised the copy in `runSearchSequence`.
-  // Production was therefore untested while appearing covered.
-  //
   // The hook cannot be mounted here (no renderer, by design), so instead of
   // re-testing the guard we pin the one property that makes the mountable
   // guard reachable: the hook's `run` must route through `useSearchRun` — the
@@ -628,7 +537,7 @@ describe('useSearch delegates its guard to the shared path', () => {
     const start = SRC.indexOf('export function useSearch(')
     expect(start, 'useSearch not found').toBeGreaterThan(-1)
     return SRC.slice(start, SRC.indexOf('function useSearchRun(') === -1
-      ? SRC.indexOf('export function usePreview(')
+      ? SRC.indexOf('export interface RequestGate')
       : SRC.length)
   }
 
@@ -651,53 +560,48 @@ describe('useSearch delegates its guard to the shared path', () => {
   })
 })
 
-describe('usePreview effect decision (pure, no renderer)', () => {
-  // `useEffect` cannot run here: there is no renderer in this repo (no
-  // @testing-library/react, no jsdom, no react-dom) and the brief forbids adding
-  // a dependency. So the two decisions the effect makes are extracted into pure
-  // functions the hook MUST call, and asserted directly. Limit: this pins the
-  // decision logic and the dependency set, not React's own scheduling — see the
-  // report for the exact ceiling.
+describe('request gates', () => {
+  it('ignores both outcomes after cleanup, even when disposed twice', () => {
+    const commit = vi.fn()
+    const fallback = vi.fn(() => 'unavailable')
+    const gate = newRequestGate(commit, fallback)
+    gate.resolve('ready')
+    expect(commit).toHaveBeenCalledWith('ready')
 
-  it('treats a load as live before unmount and dead after', () => {
-    const gate = newPreviewGate()
-    expect(gate.alive).toBe(true)
-    expect(canApplyPreview(gate)).toBe(true)
-
-    gate.dispose() // what the effect's cleanup does on unmount / re-run
-    expect(gate.alive).toBe(false)
-    // The late response must not reach setState on a dead component.
-    expect(canApplyPreview(gate)).toBe(false)
+    gate.dispose()
+    gate.dispose()
+    gate.resolve('late')
+    gate.reject()
+    expect(commit).toHaveBeenCalledTimes(1)
+    expect(fallback).not.toHaveBeenCalled()
   })
 
-  it('refetches when the view changes', () => {
-    expect(previewEffectKey('pending', 0)).not.toBe(previewEffectKey('conflicts', 0))
+  it('keeps a newer request live when the previous one is disposed', () => {
+    const commit = vi.fn()
+    const previous = newRequestGate(commit, () => 'old failure')
+    const current = newRequestGate(commit, () => 'new failure')
+    previous.dispose()
+    previous.reject()
+    current.reject()
+    expect(commit.mock.calls).toEqual([['new failure']])
   })
 
-  it('refetches when reload bumps the nonce', () => {
-    expect(previewEffectKey('pending', 0)).not.toBe(previewEffectKey('pending', 1))
-  })
-
-  it('does not refetch when neither the view nor the nonce moved', () => {
-    expect(previewEffectKey('recent', 3)).toBe(previewEffectKey('recent', 3))
-  })
-
-  it('pins the effect dependency array to exactly [view, nonce]', () => {
-    // The decision above only matters if the effect is actually keyed on both.
-    const start = SRC.indexOf('export function usePreview(')
-    const body = SRC.slice(start, SRC.indexOf('// ── Conflicts: the questions that actually need a person'))
-    expect(body).toMatch(/\[\s*view\s*,\s*nonce\s*\]/)
-  })
-
-  it('guards both preview outcomes and disposes the gate on cleanup', () => {
-    const start = SRC.indexOf('export function usePreview(')
-    const body = SRC.slice(start, SRC.indexOf('\n}', SRC.indexOf('const gate = newPreviewGate()', start)))
-    expect(body).toMatch(/const gate = newPreviewGate\(\)/)
-    expect(body).toMatch(/\.then\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, d\)/)
-    expect(body).toMatch(/\.catch\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, null\)/)
+  it.each([
+    ['useConflicts', 'loadConflicts', 'setConflictsData'],
+    ['useStats', 'loadStats', 'setStatsPayload'],
+    ['useDoctor', 'loadDoctor', 'setDoctorPayload'],
+  ])('%s guards both outcomes and disposes its own request', (hook, load, commit) => {
+    const start = SRC.indexOf(`export function ${hook}(`)
+    expect(start).toBeGreaterThan(-1)
+    const end = SRC.indexOf('\n}\n', start)
+    expect(end).toBeGreaterThan(start)
+    const body = SRC.slice(start, end)
+    expect(body).toContain(`newRequestGate(${commit},`)
+    expect(body).toContain(`${load}().then(gate.resolve).catch(gate.reject)`)
     expect(body).not.toContain('.finally(')
     expect(body).toMatch(/gate\.dispose\(\)/)
     expect(body).toMatch(/gateRef\.current\s*===\s*gate/)
+    expect(body).toContain('gateRef.current?.dispose()')
   })
 })
 
@@ -885,36 +789,9 @@ describe('loadStats', () => {
 })
 
 describe('useStats effect decision (pure, no renderer)', () => {
-  // Same ceiling as `usePreview`: there is no renderer here, so the effect's
-  // decisions are pure functions the hook MUST call, asserted directly.
-
-  it('treats a load as live before the gate closes and dead after', () => {
-    const gate = newStatsGate()
-    expect(canApplyPreview(gate)).toBe(true)
-    gate.dispose()
-    expect(canApplyPreview(gate)).toBe(false)
-  })
-
   it('refetches when the nonce bumps, and not otherwise', () => {
     expect(statsEffectKey(0)).not.toBe(statsEffectKey(1))
     expect(statsEffectKey(3)).toBe(statsEffectKey(3))
-  })
-
-  it('makes useStats CALL the guard: gate, one check, one cleanup', () => {
-    // Without this the pure helpers above could be tested and never used, and a
-    // late response would setState on an unmounted component.
-    const start = SRC.indexOf('export function useStats(')
-    expect(start, 'useStats not found').toBeGreaterThan(-1)
-    const rest = SRC.slice(start + 1)
-    const end = [rest.indexOf('export function useSearch('), rest.indexOf('export function usePreview(')]
-      .filter((i) => i >= 0)
-      .sort((a, b) => a - b)[0]
-    const body = rest.slice(0, end)
-
-    expect(body).toMatch(/newStatsGate\s*\(\)/)
-    expect(body).toMatch(/canApplyPreview\s*\(\s*gate\s*\)/)
-    expect(body).toMatch(/gate\.dispose\(\)/)
-    expect(body).toMatch(/gateRef\.current\s*===\s*gate/)
   })
 })
 

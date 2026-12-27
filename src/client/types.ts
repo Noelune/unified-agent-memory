@@ -98,24 +98,6 @@ export interface ConflictItem {
   detail?: ConflictDetail | null
 }
 
-/** One row of a governance view. */
-export interface PreviewItem {
-  name: string
-  path: string
-  mtime: number
-}
-
-/** A governance view's payload. `status` distinguishes unsupported from empty. */
-export interface PreviewData {
-  view: string
-  status: string
-  count: number
-  items: PreviewItem[]
-}
-
-/** The four views the core exposes. */
-export type PreviewView = 'pending' | 'recent' | 'forgetting' | 'conflicts'
-
 /** One day (or bucket) of a `daily` / `access` series. */
 export interface DayCount { date: string; count: number }
 
@@ -269,7 +251,6 @@ export interface PanelState {
   update: UpdateProgress
   search: SearchPanelState
   conflicts: ConflictPanelState
-  previews: Partial<Record<PreviewView, ReadState<PreviewData>>>
   stats: ReadState<StatsData>
   doctor: ReadState<DoctorPayload>
   repairs: Record<string, RepairEntry>
@@ -309,7 +290,6 @@ export function createPanelState(): PanelState {
       list: createReadState<ConflictItem[]>(),
       decisions: {},
     },
-    previews: {},
     stats: createReadState<StatsData>(),
     doctor: createReadState<DoctorPayload>(),
     repairs: {},

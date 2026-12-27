@@ -77,7 +77,7 @@ import { STATS_PATH, buildStatsArgs, shapeStatsResult } from './route-stats.ts'
 import { UPDATE_PATH, applyUpdate } from './route-update.ts'
 import type { PluginManagerLike } from './route-update.ts'
 import {
-  SETTINGS_PATH, applySettingsPatch, buildSettingsPayload, parseSettingsBody,
+  SETTINGS_PATH, buildSettingsPayload, prepareSettingsPatch,
 } from './route-settings.ts'
 import { startUpgradeReconcile, upgradeInfo } from './upgrade-boot.ts'
 import { catchupState, startMemoryCatchup } from './catchup-boot.ts'
@@ -803,22 +803,22 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           sendJson(res, 413, { ok: false, error: 'body too large' })
           return
         }
-        const body = parseSettingsBody(raw)
-        if ('error' in body) {
-          sendJson(res, 400, body)
+        const prepared = prepareSettingsPatch(raw)
+        if ('error' in prepared) {
+          sendJson(res, 400, prepared)
           return
         }
         if (settingsSaving) {
           sendJson(res, 409, { ok: false, error: '设置正在保存，请稍后重试' })
           return
         }
-        const patch = applySettingsPatch(settingsConfig, body)
+        const patch = prepared.applyTo(settingsConfig)
         if (!patch.ok) {
           sendJson(res, 400, patch)
           return
         }
         const nextEffective = resolveConfig(patch.config, { profile: hostProfile })
-        if (nextEffective.catchupMode === 'write' && resolveConfig(settingsConfig, { profile: hostProfile }).catchupMode !== 'write' && !body.confirmWrite) {
+        if (nextEffective.catchupMode === 'write' && resolveConfig(settingsConfig, { profile: hostProfile }).catchupMode !== 'write' && !prepared.confirmWrite) {
           sendJson(res, 409, { ok: false, error: '请确认生命周期写入模式', field: 'catchupMode' })
           return
         }

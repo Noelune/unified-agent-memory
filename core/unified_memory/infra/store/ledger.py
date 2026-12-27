@@ -95,13 +95,14 @@ def _delete_orphan_claims(conn) -> None:
     )
 
 
-def refresh_ledger(vault: Path) -> dict:
+def refresh_ledger(vault: Path, *, indexed_paths: list[Path] | None = None) -> dict:
     """Re-derive the whole projection from the vault. Idempotent."""
     conn = get_conn(vault)
     try:
         total = 0
         docs = []
-        for path in indexed_files(vault):
+        paths = indexed_files(vault) if indexed_paths is None else indexed_paths
+        for path in paths:
             total += refresh_doc(conn, vault, path)
             docs.append(path.name)
         # Occurrences whose doc vanished from the vault (and claims that left

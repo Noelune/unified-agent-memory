@@ -1,4 +1,4 @@
-import { resolveConfig } from './utils.ts'
+import { createConfigResolver } from './utils.ts'
 import type { PluginConfig } from './types.ts'
 
 export const SETTINGS_PATH = '/api/dsh-unified-agent-memory/settings'
@@ -128,10 +128,11 @@ export function buildSettingsPayload(
 ): SettingsPayload {
   const env = opts.env ?? process.env
   const profile = opts.profile ?? null
-  const effective = resolveConfig(raw, { profile, env })
+  const resolveSnapshotConfig = createConfigResolver({ profile, env })
+  const effective = resolveSnapshotConfig(raw)
   const fallbackRaw = { ...raw }
   for (const key of SETTINGS_KEYS) delete fallbackRaw[key]
-  const fallback = resolveConfig(fallbackRaw, { profile, env })
+  const fallback = resolveSnapshotConfig(fallbackRaw)
 
   return {
     ok: true,
@@ -190,7 +191,9 @@ function validateValue(key: SettingsKey, value: unknown): SettingsValue | null |
   return bad('不支持的设置项', key)
 }
 
-export function parseSettingsBody(raw: string): SettingsPatchBody | SettingsPatchFailure {
+type CheckedSettingsBody = SettingsPatchBody & { reset?: string[] }
+
+export function parseSettingsBody(raw: string): CheckedSettingsBody | SettingsPatchFailure {
   let value: unknown
   try {
     value = JSON.parse(raw || '{}')
@@ -198,7 +201,10 @@ export function parseSettingsBody(raw: string): SettingsPatchBody | SettingsPatc
     return bad('设置请求不是有效 JSON')
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return bad('设置请求格式错误')
-  const body = value as Record<string, unknown>
+  return validateSettingsBody(value as Record<string, unknown>)
+}
+
+function validateSettingsBody(body: Record<string, unknown> | SettingsPatchBody): CheckedSettingsBody | SettingsPatchFailure {
   for (const key of Object.keys(body)) {
     if (!PATCH_BODY_KEYS.has(key)) return bad('不支持的设置请求字段', key)
   }
@@ -218,25 +224,30 @@ export function parseSettingsBody(raw: string): SettingsPatchBody | SettingsPatc
   }
 }
 
+export function prepareSettingsPatch(raw: string) {
+  const body = parseSettingsBody(raw)
+  if ('error' in body) return body
+  return {
+    confirmWrite: body.confirmWrite,
+    applyTo: (current: Record<string, unknown>) => applyCheckedPatch(current, body),
+  }
+}
+
 export function applySettingsPatch(
   current: Record<string, unknown>,
   body: SettingsPatchBody,
 ): SettingsPatchResult | SettingsPatchFailure {
-  for (const key of Object.keys(body)) {
-    if (!PATCH_BODY_KEYS.has(key)) return bad('不支持的设置请求字段', key)
-  }
-  if (body.values !== undefined && (!body.values || typeof body.values !== 'object' || Array.isArray(body.values))) {
-    return bad('values 必须是对象')
-  }
-  if (body.reset !== undefined && (!Array.isArray(body.reset) || body.reset.some((key) => typeof key !== 'string'))) {
-    return bad('reset 必须是字段名数组')
-  }
-  if (body.confirmWrite !== undefined && typeof body.confirmWrite !== 'boolean') {
-    return bad('confirmWrite 必须是布尔值')
-  }
+  const checked = validateSettingsBody(body)
+  if ('error' in checked) return checked
+  return applyCheckedPatch(current, checked)
+}
+
+function applyCheckedPatch(
+  current: Record<string, unknown>,
+  body: CheckedSettingsBody,
+): SettingsPatchResult | SettingsPatchFailure {
   const next = { ...current }
-  const reset = Array.isArray(body.reset) ? body.reset : []
-  for (const rawKey of reset) {
+  for (const rawKey of body.reset ?? []) {
     if (!(SETTINGS_KEYS as readonly string[]).includes(rawKey)) return bad('不支持的设置项', rawKey)
     delete next[rawKey]
   }

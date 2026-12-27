@@ -71,15 +71,16 @@ _orphan_indexes = orphan_index_report
 # byte-compared by the CLI snapshot.
 
 
-def _check_index(vault: Path, report: dict) -> None:
+def _check_index(vault: Path, report: dict) -> list[Path]:
     """Fill the ``index`` and ``digest`` sections."""
     db_path = store_index_db_for(vault)
     store_update_index(vault)
+    canonical_files = vault_indexed_files(vault)
     # The ledger is a derived projection like the memories table: a refresh
     # here keeps it honest after out-of-band vault edits (audit 2026-11-01:
     # 51 stale `---` claims survived because refresh_ledger only ever ran in
     # the one-time backfill, so the projection never followed the files).
-    refresh_ledger(vault)
+    refresh_ledger(vault, indexed_paths=canonical_files)
     counts = index_counts(vault)
     report["index"] = {
         "path": str(db_path),
@@ -87,6 +88,7 @@ def _check_index(vault: Path, report: dict) -> None:
         **counts,
     }
     report["digest"] = {"cursor": get_meta(vault, "digest_cursor")}
+    return canonical_files
 
 
 def _check_inbox(ctx: Path, report: dict) -> None:
@@ -105,9 +107,15 @@ def _check_inbox(ctx: Path, report: dict) -> None:
     }
 
 
-def _check_canonical(ctx: Path, vault: Path, report: dict) -> None:
+def _check_canonical(
+    ctx: Path,
+    vault: Path,
+    report: dict,
+    *,
+    indexed_paths: list[Path] | None = None,
+) -> None:
     """Fill the ``canonical`` section."""
-    canonical_files = vault_indexed_files(vault)
+    canonical_files = vault_indexed_files(vault) if indexed_paths is None else indexed_paths
     copies = sorted(p.name for p in ctx.glob("*.md") if is_conflict_copy(p.name))
     duplicates: list[dict] = []
     for path in canonical_files:
@@ -127,7 +135,7 @@ def _check_canonical(ctx: Path, vault: Path, report: dict) -> None:
         "files": len(canonical_files),
         "conflictCopies": copies,
         "duplicateLines": duplicates,
-        "unindexedNotes": unindexed_notes(vault),
+        "unindexedNotes": unindexed_notes(vault, indexed_paths=canonical_files),
         # Count bullets the same way the duplicate scan above does. A bare
         # `startswith("-")` also matches a markdown `---` rule, so the note
         # reported one phantom "fact" per horizontal rule and the "N fact(s)
@@ -398,9 +406,9 @@ def doctor(vault: Path) -> dict:
         "digest": {},
         "issues": [],
     }
-    _check_index(vault, report)
+    indexed_paths = _check_index(vault, report)
     _check_inbox(ctx, report)
-    _check_canonical(ctx, vault, report)
+    _check_canonical(ctx, vault, report, indexed_paths=indexed_paths)
     _check_conflicts(vault, report)
     _check_embeddings(vault, report)
     _check_orphans(vault, report)
