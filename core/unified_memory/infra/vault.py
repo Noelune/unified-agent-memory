@@ -8,9 +8,14 @@ surface named in the batch-B taskbook keeps working.
 """
 from __future__ import annotations
 
+import errno
 import os
+import stat
+import sys
 import uuid
 from pathlib import Path
+
+import ctypes
 
 from ..domain.policy import (
     AGENT_CONTEXT,
@@ -25,21 +30,11 @@ from ..domain.policy import (
     is_conflict_copy,
 )
 from .journal import recover as _journal_recover
+from .journal import snapshot as _journal_snapshot
 from .journal import write_commit as _journal_write_commit
 from .journal import write_intent as _journal_write_intent
+from .errors import VaultMissing
 from .lock import file_lock
-
-
-class VaultMissing(RuntimeError):
-    """This machine has no memory vault at the resolved path.
-
-    A subclass rather than a bare RuntimeError so the CLI can turn *exactly*
-    this one condition into a one-line error while leaving every other
-    RuntimeError a traceback. Ten commands call `ensure_vault` as their first
-    step, so a user who follows doctor's own advice on a fresh machine
-    (`memory gc --apply`) used to get a stack trace for a state the message
-    already knows how to fix in one documented command.
-    """
 
 
 def canonical_dir(vault: Path) -> Path:
@@ -52,6 +47,12 @@ def canonical_path(vault: Path, doc_id: str) -> Path:
             f"unknown document {doc_id!r} — choose from: {', '.join(CANONICAL_DOCS)}"
         )
     return canonical_dir(vault) / CANONICAL_DOCS[doc_id]
+
+
+def resolve_canonical_doc(vault: Path, doc_id: str) -> Path | None:
+    """Resolve a fixed document id through the same boundary checks as notes."""
+    canonical_path(vault, doc_id)
+    return resolve_canonical_note(vault, CANONICAL_DOCS[doc_id])
 
 
 def is_bare_note_name(name: str) -> bool:
@@ -105,20 +106,24 @@ def resolve_canonical_note(vault: Path, name: str) -> Path | None:
     reports has to be readable by name — otherwise that one hit is the single
     row the console can show but cannot open.
 
-    Returns None for a refused or missing name. The input is a single segment
-    after ``note_named`` (``is_bare_note_name``), so nothing outside the
-    canonical directory can be reached.
+    Returns None for a refused name or a missing or out-of-root target.
     """
     name = note_named(name)
     if not is_bare_note_name(name):
         return None
     ctx = canonical_dir(vault)
-    direct = ctx / name
-    if direct.is_file():
-        return direct
-    nested = ctx / UNCLASSIFIED_FACT_REL
-    if nested.name == name and nested.is_file():
-        return nested
+    paths = NotePaths(vault)
+    for candidate in (ctx / name, ctx / UNCLASSIFIED_FACT_REL):
+        if candidate.name == name:
+            target = paths.resolve(candidate, indexed=True)
+            real_root = paths.roots.get(ctx)
+            if target is not None and real_root is not None:
+                real_rel = target.relative_to(real_root)
+                if target.suffix.lower() != ".md":
+                    continue
+                if len(real_rel.parts) > 1 and real_rel.as_posix() != UNCLASSIFIED_FACT_REL:
+                    continue
+                return target
     return None
 
 
@@ -173,18 +178,34 @@ def atomic_write(path: Path, text: str) -> None:
 
 
 def atomic_create(path: Path, text: str) -> bool:
-    """Create ``path`` with complete content, without replacing an existing file.
+    """Publish a flushed file by hard link or exclusive rename; only collisions return False."""
 
-    A same-directory hard link makes both publication and exclusive creation a
-    single filesystem operation.  This lets concurrent submitters retry a new
-    file name without exposing a partly-written inbox entry to the promoter.
-    On filesystems without hard-link support (FAT32, some network mounts) we
-    fall back to O_CREAT|O_EXCL so exclusive creation is still preserved.
-    """
+    def unsupported(error):
+        return (error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
+                or getattr(error, "winerror", None) in (1, 50, 120))
+
+    def rename_exclusive():
+        if os.name == "nt":
+            return os.rename(tmp, path)
+        try:
+            symbol, at_fdcwd, no_replace = {
+                "linux": ("renameat2", -100, 1),
+                "darwin": ("renameatx_np", -2, 4),
+            }[sys.platform]
+            rename = getattr(ctypes.CDLL(None, use_errno=True), symbol)
+        except (KeyError, AttributeError) as exc:
+            raise OSError(errno.ENOTSUP, "exclusive rename unavailable", path) from exc
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        if rename(at_fdcwd, os.fsencode(tmp), at_fdcwd, os.fsencode(path), no_replace):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), path)
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    handle = tmp.open("x", encoding="utf-8", newline="")
+    renamed = False
     try:
-        with tmp.open("w", encoding="utf-8", newline="") as handle:
+        with handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -192,18 +213,28 @@ def atomic_create(path: Path, text: str) -> bool:
             os.link(tmp, path)
         except FileExistsError:
             return False
-        except OSError:
-            # Hard links unsupported here: publish via an exclusive create.
+        except OSError as exc:
+            if exc.errno != errno.EPERM and not unsupported(exc):
+                raise
+            if os.path.lexists(path):
+                return False
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                rename_exclusive()
             except FileExistsError:
                 return False
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                handle.write(text)
-                handle.flush()
+            except OSError as failure:
+                if failure.errno != errno.EINVAL and not unsupported(failure):
+                    raise
+                if os.path.lexists(path):
+                    return False
+                if exc.errno == errno.EPERM:
+                    raise exc from failure
+                raise
+            renamed = True
         return True
     finally:
-        tmp.unlink(missing_ok=True)
+        if not renamed:
+            tmp.unlink(missing_ok=True)
 
 
 def read_maybe(path: Path) -> str:
@@ -229,15 +260,92 @@ NON_INDEXED_AREAS = frozenset({
 })
 
 
-def _index_skip_name(name: str) -> bool:
-    """True for a file or folder name the derived index never treats as a fact note."""
-    lower = name.lower()
-    return (
-        name.startswith(("_", "."))
-        or name == "README.md"
-        or is_conflict_copy(name)
-        or ".bak" in lower
-    )
+class NotePaths:
+    """Map allowed note roots to their real directories for one vault scan."""
+
+    def __init__(self, vault: Path):
+        self.roots: dict[Path, Path] = {}
+        self.base: Path | None = None
+        try:
+            base = vault.resolve(strict=True)
+        except PermissionError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            return
+        self.base = base
+        for name in (AGENT_CONTEXT, *KNOWLEDGE_SUBDIRS):
+            root = vault / name
+            try:
+                real = root.resolve(strict=True)
+                if real != base and real.is_relative_to(base) and stat.S_ISDIR(real.stat().st_mode):
+                    self.roots[root] = real
+            except PermissionError:
+                raise
+            except (OSError, RuntimeError, ValueError):
+                continue
+
+    def resolve(self, path: Path, *, indexed: bool = False) -> Path | None:
+        """Return the real file only if it stays within its own allowed root."""
+        for root, real_root in self.roots.items():
+            if not path.is_relative_to(root):
+                continue
+            rel = path.relative_to(root)
+            if ".." in rel.parts:
+                return None
+            try:
+                if self._has_unopenable_link(path):
+                    return None
+                target = path.resolve(strict=True)
+                if not target.is_relative_to(real_root):
+                    return None
+                if not stat.S_ISREG(target.stat().st_mode):
+                    return None
+            except PermissionError:
+                raise
+            except (OSError, RuntimeError, ValueError):
+                return None
+            real_rel = target.relative_to(real_root)
+            vault_rel = target.relative_to(self.base) if self.base is not None else real_rel
+            if indexed and self._excluded(root, rel, real_rel, vault_rel):
+                return None
+            return target
+        return None
+
+    @staticmethod
+    def skip_name(name: str) -> bool:
+        return (
+            name.startswith(("_", "."))
+            or name == "README.md"
+            or is_conflict_copy(name)
+            or ".bak" in name.lower()
+        )
+
+    @staticmethod
+    def _has_unopenable_link(path: Path) -> bool:
+        if not path.is_symlink():
+            return False
+        try:
+            return os.readlink(path).endswith(("/", "\\"))
+        except OSError:
+            return True
+
+    @classmethod
+    def _excluded(
+        cls, root: Path, rel: Path, real_rel: Path, vault_rel: Path,
+    ) -> bool:
+        for candidate in (rel, real_rel):
+            if candidate.suffix.lower() != ".md" or any(cls.skip_name(part) for part in candidate.parts):
+                return True
+        if vault_rel.parts and vault_rel.parts[0] in KNOWN_NON_MEMORY_DIRS:
+            return True
+        if vault_rel.parts[0] != AGENT_CONTEXT:
+            return False
+        context_rel = Path(*vault_rel.parts[1:])
+        return (
+            len(context_rel.parts) > 1
+            and context_rel.parts[0] in NON_INDEXED_AREAS
+            and context_rel.as_posix() != UNCLASSIFIED_FACT_REL
+        )
 
 
 def indexed_files(vault: Path) -> list[Path]:
@@ -265,31 +373,15 @@ def indexed_files(vault: Path) -> list[Path]:
     stay out for the same duplicate/stale-row reasons as before. Dot-prefixed,
     underscore-prefixed and ``.bak*`` names are skipped at every depth.
     """
-    ctx = canonical_dir(vault)
-    if not ctx.is_dir():
+    paths = NotePaths(vault)
+    if canonical_dir(vault) not in paths.roots:
         return []
-    files: list[Path] = []
-    for p in sorted(ctx.rglob("*.md")):
-        if not p.is_file() or _index_skip_name(p.name):
-            continue
-        rel = p.relative_to(ctx)
-        if any(_index_skip_name(part) for part in rel.parts[:-1]):
-            continue
-        if len(rel.parts) > 1 and rel.parts[0] in NON_INDEXED_AREAS:
-            if rel.as_posix() != UNCLASSIFIED_FACT_REL:
-                continue
-        files.append(p)
-    for subdir in KNOWLEDGE_SUBDIRS:
-        base = vault / subdir
-        if not base.is_dir():
-            continue
-        for p in sorted(base.rglob("*.md")):
-            if not p.is_file() or _index_skip_name(p.name):
-                continue
-            if any(_index_skip_name(part) for part in p.relative_to(base).parts[:-1]):
-                continue
-            files.append(p)
-    return files
+    return [
+        path
+        for root in paths.roots
+        for path in sorted(root.rglob("*.md"))
+        if paths.resolve(path, indexed=True) is not None
+    ]
 
 
 # Vault-template areas that hold the user's own workspace (journal, inbox,
@@ -330,7 +422,7 @@ def unindexed_notes(vault: Path) -> dict:
         top = parts[0]
         if top in KNOWN_NON_MEMORY_DIRS:
             continue
-        if any(_index_skip_name(part) for part in parts):
+        if any(NotePaths.skip_name(part) for part in parts):
             continue
         if p.name == "README.md" or is_conflict_copy(p.name):
             continue
@@ -378,12 +470,8 @@ def _apply_locked(vault: Path, changeset):
     # re-plan; without one it is refused — writing over a file the plan never
     # read would be guessing.
     for _ in range(2):
-        stale = [
-            c
-            for c in changeset.changes
-            if read_maybe(c.doc) not in (c.before_text, c.after_text)
-        ]
-        if not stale:
+        before = _journal_snapshot(changeset)
+        if all(change.matches_snapshot(before[change.doc]) for change in changeset.changes):
             break
         if changeset.replan is None:
             raise RuntimeError(
@@ -399,7 +487,7 @@ def _apply_locked(vault: Path, changeset):
     changed = [c for c in changeset.changes if c.after_text != c.before_text]
     if not changed:
         return changeset
-    seq = _journal_write_intent(vault, changeset)
+    seq = _journal_write_intent(vault, changeset, before=before)
     for change in changed:
         if change.op == "backup_doc":
             change.doc.parent.mkdir(parents=True, exist_ok=True)
