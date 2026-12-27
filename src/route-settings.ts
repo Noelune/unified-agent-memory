@@ -48,6 +48,8 @@ export interface SettingsPatchFailure {
   field?: string
 }
 
+const PATCH_BODY_KEYS = new Set(['values', 'reset', 'confirmWrite'])
+
 const LABELS: Record<SettingsKey, string> = {
   vaultPath: '记忆库路径',
   pythonPath: 'Python 可执行文件',
@@ -197,11 +199,17 @@ export function parseSettingsBody(raw: string): SettingsPatchBody | SettingsPatc
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return bad('设置请求格式错误')
   const body = value as Record<string, unknown>
+  for (const key of Object.keys(body)) {
+    if (!PATCH_BODY_KEYS.has(key)) return bad('不支持的设置请求字段', key)
+  }
   if (body.values !== undefined && (!body.values || typeof body.values !== 'object' || Array.isArray(body.values))) {
     return bad('values 必须是对象')
   }
   if (body.reset !== undefined && (!Array.isArray(body.reset) || body.reset.some((key) => typeof key !== 'string'))) {
     return bad('reset 必须是字段名数组')
+  }
+  if (body.confirmWrite !== undefined && typeof body.confirmWrite !== 'boolean') {
+    return bad('confirmWrite 必须是布尔值')
   }
   return {
     values: body.values as Record<string, unknown> | undefined,
@@ -214,6 +222,18 @@ export function applySettingsPatch(
   current: Record<string, unknown>,
   body: SettingsPatchBody,
 ): SettingsPatchResult | SettingsPatchFailure {
+  for (const key of Object.keys(body)) {
+    if (!PATCH_BODY_KEYS.has(key)) return bad('不支持的设置请求字段', key)
+  }
+  if (body.values !== undefined && (!body.values || typeof body.values !== 'object' || Array.isArray(body.values))) {
+    return bad('values 必须是对象')
+  }
+  if (body.reset !== undefined && (!Array.isArray(body.reset) || body.reset.some((key) => typeof key !== 'string'))) {
+    return bad('reset 必须是字段名数组')
+  }
+  if (body.confirmWrite !== undefined && typeof body.confirmWrite !== 'boolean') {
+    return bad('confirmWrite 必须是布尔值')
+  }
   const next = { ...current }
   const reset = Array.isArray(body.reset) ? body.reset : []
   for (const rawKey of reset) {

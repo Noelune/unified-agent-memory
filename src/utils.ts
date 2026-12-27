@@ -71,8 +71,7 @@ function isNoteName(doc: string): boolean {
  * Coerce a config/env value to a boolean.
  *
  * `Boolean(value)` is wrong here: cordis config and environment variables are
- * commonly strings, and `Boolean('false')` is `true` — so `remoteEnabled:
- * 'false'` would silently enable the remote index. Accept the spellings that
+ * commonly strings, and `Boolean('false')` is `true`. Accept the spellings that
  * actually appear in config files and env vars, and treat anything else as
  * "unset" rather than guessing.
  */
@@ -250,7 +249,6 @@ export function resolveConfig(
         env.UNIFIED_MEMORY_COREPATH ??
         join(HERE, '..', 'core'),
     ),
-    remoteEnabled: toBool(config.remoteEnabled ?? env.UNIFIED_MEMORY_REMOTE, false),
     catchupMode: resolveCatchupMode(config.catchupMode === undefined
       ? env.UNIFIED_MEMORY_CATCHUP_MODE : config.catchupMode),
     // Automatic recall (the merged discipline layer). Defaults mirror the

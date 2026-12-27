@@ -19,7 +19,6 @@ function cfg(overrides: Partial<PluginConfig> = {}): PluginConfig {
     vaultPath: '/tmp/vault',
     pythonPath: 'python',
     corePath: '/tmp/core',
-    remoteEnabled: false,
     catchupMode: 'write',
     agentName: 'dsh-desktop',
     agentNameSource: 'profile',

@@ -86,7 +86,6 @@ export function buildStatusPayload(
     vaultPath: cfg.vaultPath || '(not set)',
     pythonPath: cfg.pythonPath,
     corePath: cfg.corePath,
-    remoteEnabled: cfg.remoteEnabled,
     // Exposed so a cutover can be verified from /status without reading config files.
     catchupMode: cfg.catchupMode,
     // The submission prefix and its provenance: two runtimes sharing a vault

@@ -108,6 +108,11 @@ describe('sidebar update badge', () => {
     expect(code).toContain('updateLine(notice, progress)')
   })
 
+  it('uses the phase-aware badge for the sidebar dot', () => {
+    expect(trigger).toContain('hasUpdate: badge.installs')
+    expect(trigger).not.toContain('hasUpdate: data?.updateAvailable === true')
+  })
+
   it('styles the badge, and only widens the trigger in the row seat', () => {
     // The rail seat is a 36px square: four characters there would wrap or push
     // the neighbouring actions aside, so the label is drawn for `wide` only.
@@ -125,5 +130,16 @@ describe('conflict decisions', () => {
     expect(console).toContain("role: 'dialog'")
     expect(console).toContain('这会移除当前记忆并写入来提交')
     expect(console).toContain('onClick: function () { askRule(it.key, c.value) }')
+  })
+})
+
+describe('panel action states', () => {
+  it('offers a settings retry and guards save completion after unmount', () => {
+    const panel = read('src/client/Panel.tsx')
+    expect(panel).toContain('function retryLoad()')
+    expect(panel).toContain('onClick: retryLoad')
+    expect(panel).toContain('savingRef.current')
+    expect(panel).toContain('if (!aliveRef.current) return')
+    expect(panel).toContain('暂无可编辑的设置。')
   })
 })

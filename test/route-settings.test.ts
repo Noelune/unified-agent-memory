@@ -38,6 +38,25 @@ describe('settings route model', () => {
     expect(applySettingsPatch({}, { values: { vaultPath: 'relative' } })).toMatchObject({ ok: false, field: 'vaultPath' })
     expect(applySettingsPatch({}, { values: { recallLimit: 99 } })).toMatchObject({ ok: false, field: 'recallLimit' })
     expect(applySettingsPatch({}, { values: { remoteEnabled: true } })).toMatchObject({ ok: false, field: 'remoteEnabled' })
+    expect(applySettingsPatch({ recall: 'auto' }, { reset: ['remoteEnabled'] })).toMatchObject({ ok: false, field: 'remoteEnabled' })
+  })
+
+  it('rejects invalid enum values and every numeric limit edge', () => {
+    expect(applySettingsPatch({}, { values: { catchupMode: 'invalid' } })).toMatchObject({ ok: false, field: 'catchupMode' })
+    expect(applySettingsPatch({}, { values: { recall: 'sometimes' } })).toMatchObject({ ok: false, field: 'recall' })
+
+    const limits = [
+      ['recallLimit', 1, 20, 0, 21],
+      ['recallMaxChars', 200, 20_000, 199, 20_001],
+      ['recallMinQueryChars', 0, 200, -1, 201],
+      ['recallTimeoutMs', 1_000, 60_000, 999, 60_001],
+    ] as const
+    for (const [key, min, max, below, above] of limits) {
+      expect(applySettingsPatch({}, { values: { [key]: min } })).toEqual({ ok: true, config: { [key]: min } })
+      expect(applySettingsPatch({}, { values: { [key]: max } })).toEqual({ ok: true, config: { [key]: max } })
+      expect(applySettingsPatch({}, { values: { [key]: below } })).toMatchObject({ ok: false, field: key })
+      expect(applySettingsPatch({}, { values: { [key]: above } })).toMatchObject({ ok: false, field: key })
+    }
   })
 
   it('carries every supported override through to its effective value', () => {
@@ -60,6 +79,11 @@ describe('settings route model', () => {
     if (!patched.ok) return
 
     const payload = buildSettingsPayload(patched.config, { env: {}, profile: 'desktop' })
+    expect(payload.fields.map((field) => field.key)).toEqual([
+      'vaultPath', 'pythonPath', 'corePath', 'agentName', 'catchupMode',
+      'recall', 'recallLimit', 'recallMaxChars', 'recallMinQueryChars',
+      'recallTimeoutMs', 'recallInstructions',
+    ])
     const fields = Object.fromEntries(payload.fields.map((field) => [field.key, field]))
     for (const [key, value] of Object.entries(values)) {
       expect(fields[key as keyof typeof fields]?.value).toBe(value)
@@ -72,6 +96,10 @@ describe('settings route model', () => {
     expect(parseSettingsBody('{')).toMatchObject({ ok: false })
     expect(parseSettingsBody('{"values":[]}')).toMatchObject({ ok: false })
     expect(parseSettingsBody('{"reset":[1]}')).toMatchObject({ ok: false })
+    expect(parseSettingsBody('{"unexpected":true}')).toMatchObject({ ok: false, field: 'unexpected' })
+    expect(parseSettingsBody('{"confirmWrite":"true"}')).toMatchObject({ ok: false })
+    expect(applySettingsPatch({}, { unexpected: true } as never)).toMatchObject({ ok: false, field: 'unexpected' })
+    expect(applySettingsPatch({}, { confirmWrite: 'true' as never })).toMatchObject({ ok: false })
     expect(parseSettingsBody('{"values":{"recall":"off"}}')).toEqual({
       values: { recall: 'off' }, reset: undefined, confirmWrite: false,
     })

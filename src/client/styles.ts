@@ -573,10 +573,13 @@ export const PANEL_CSS = `
   cursor: pointer; white-space: nowrap;
   transition: color .12s, background .12s, border-color .12s;
 }
-.dsh-memory-health-retry:hover {
+.dsh-memory-health-retry:hover:not(:disabled) {
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-interactive-bg-hover);
   border-color: var(--dsw-alias-border-l3);
+}
+.dsh-memory-health-retry:disabled {
+  opacity: .55; cursor: default;
 }
 
 /* ── Health findings ────────────────────────────────────────────────

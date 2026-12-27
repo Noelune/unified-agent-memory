@@ -37,7 +37,6 @@
  *   vaultPath     (UNIFIED_MEMORY_VAULT)   required — your Obsidian vault path
  *   pythonPath    (UNIFIED_MEMORY_PYTHON)  default "python"
  *   corePath      (UNIFIED_MEMORY_COREPATH) optional — core/ dir for PYTHONPATH
- *   remoteEnabled                         default false (local index only)
  *   recall        (UNIFIED_MEMORY_RECALL)  auto | always | off, default "auto"
  *   recallLimit / recallMaxChars / recallMinQueryChars / recallTimeoutMs
  *   recallInstructions                    default true (once per session)

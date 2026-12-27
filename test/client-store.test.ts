@@ -113,6 +113,13 @@ afterEach(() => {
 })
 
 describe('client store surface', () => {
+  it('reference-counts one status poll for all mounted readers', () => {
+    expect(SRC).toContain('let pollers = 0')
+    expect(SRC).toContain('if (pollers === 1)')
+    expect(SRC).toContain('if (pollers > 0) return')
+    expect(SRC).toContain('if (!d || d.ok !== true) throw new Error')
+  })
+
   it('exports the async entry points the panes call', () => {
     // `dismissItem` / `acceptItem` used to be listed here. They are gone: the
     // console no longer promotes or retires a submission, so the only writers
@@ -304,6 +311,13 @@ describe('loadDoc', () => {
     })
   })
 
+  it('does not trust a success-shaped body on an HTTP error', async () => {
+    stubFetch({ status: 500, body: { ok: true, body: 'stale', path: '/old' } })
+    await expect(loadDoc('a.md')).resolves.toEqual({
+      ok: false, body: null, path: null, reason: 'unavailable',
+    })
+  })
+
   it('reports a missing path as null rather than inventing one', async () => {
     stubFetch({ body: { ok: true, name: 'a.md', body: 'x' } })
     const got = await loadDoc('a.md')
@@ -431,6 +445,11 @@ describe('loadConflicts', () => {
 
     stubFetch({ status: 200, body: { ok: true, items: [] } })
     await expect(loadConflicts()).resolves.toEqual([])
+  })
+
+  it('does not turn an unsupported view into an empty queue', async () => {
+    stubFetch({ status: 200, body: { ok: true, status: 'unsupported', items: [] } })
+    await expect(loadConflicts()).resolves.toBeNull()
   })
 
   it('is null, not empty, when the transport dies', async () => {
@@ -577,6 +596,20 @@ describe('useSearch concurrency across separate run() calls (production path)', 
     // A stale settle must not restart the spinner.
     expect(busyLog[busyLog.length - 1]).toBe(false)
   })
+
+  it('does not send the same search twice while it is in flight', async () => {
+    let release: (r: Reply) => void = () => {}
+    const pending = new Promise<Reply>((resolve) => { release = resolve })
+    stubFetch(() => pending)
+
+    const run = useSearchRun(() => {}, () => {}, () => {})
+    run('same', false)
+    run('same', false)
+    expect(calls).toHaveLength(1)
+
+    release({ body: { ok: true, results: [] } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  })
 })
 
 describe('useSearch delegates its guard to the shared path', () => {
@@ -663,7 +696,8 @@ describe('usePreview effect decision (pure, no renderer)', () => {
     expect(body).toMatch(/\.then\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, d\)/)
     expect(body).toMatch(/\.catch\([^\n]*if \(canApplyPreview\(gate\)\) setPreviewData\(view, null\)/)
     expect(body).not.toContain('.finally(')
-    expect(body).toMatch(/return\s+gate\.dispose/)
+    expect(body).toMatch(/gate\.dispose\(\)/)
+    expect(body).toMatch(/gateRef\.current\s*===\s*gate/)
   })
 })
 
@@ -879,7 +913,8 @@ describe('useStats effect decision (pure, no renderer)', () => {
 
     expect(body).toMatch(/newStatsGate\s*\(\)/)
     expect(body).toMatch(/canApplyPreview\s*\(\s*gate\s*\)/)
-    expect(body).toMatch(/return\s+gate\.dispose/)
+    expect(body).toMatch(/gate\.dispose\(\)/)
+    expect(body).toMatch(/gateRef\.current\s*===\s*gate/)
   })
 })
 
@@ -1098,5 +1133,11 @@ describe('readUpdateOutcome', () => {
     const got = readUpdateOutcome(502, null)
     expect(got.phase).toBe('failed')
     expect(got.reason).toContain('502')
+  })
+
+  it('never treats a non-2xx install response as success', () => {
+    expect(readUpdateOutcome(500, { status: 'installed', version: '0.8.5' })).toEqual({
+      phase: 'failed', version: null, reason: 'installed',
+    })
   })
 })

@@ -65,7 +65,7 @@ function localReq(method = 'GET'): {
 }
 
 /** Build a cordis-like context that refuses services the plugin did not declare. */
-function makeCtx(opts: { profile?: string } = {}) {
+function makeCtx(opts: { profile?: string; fiber?: { update?: (next: Record<string, unknown>) => unknown } } = {}) {
   const declared = host.inject as readonly string[]
   const tools: string[] = []
   const routes: FakeRoute[] = []
@@ -108,6 +108,7 @@ function makeCtx(opts: { profile?: string } = {}) {
       if (prop === 'logger') {
         return { warn: (message: string) => { warnings.push(message) } }
       }
+      if (prop === 'fiber') return opts.fiber
       // `ctx.effect(fn, label)` is a Context member, like `on`: it runs `fn`
       // immediately and keeps whatever disposer `fn` returns, calling it when
       // the fiber is disposed. Modelling it is what lets a test observe that
@@ -162,6 +163,17 @@ function capture() {
     },
   }
   return { res, out }
+}
+
+function settingsReq(body: unknown) {
+  const raw = JSON.stringify(body)
+  return {
+    ...localReq('PUT'),
+    on(event: string, callback: (chunk?: unknown) => void) {
+      if (event === 'data') callback(raw)
+      if (event === 'end') callback()
+    },
+  }
 }
 
 describe('status route: corrupt core readings degrade the whole stats object', () => {
@@ -424,6 +436,59 @@ describe('host plugin contract', () => {
     const body = JSON.parse(out.body)
     expect(body.agentName).toBe('dsh-desktop')
     expect(body.agentSource).toBe('profile')
+  })
+
+  it('requires explicit confirmation before enabling lifecycle writes', async () => {
+    const update = vi.fn(async () => {})
+    const { ctx, routes } = makeCtx({ fiber: { update } })
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+
+    const declined = capture()
+    await route.handler(settingsReq({ values: { catchupMode: 'write' }, confirmWrite: false }), declined.res)
+    expect(declined.out.code).toBe(409)
+    expect(JSON.parse(declined.out.body)).toMatchObject({ ok: false, field: 'catchupMode' })
+    expect(update).not.toHaveBeenCalled()
+
+    const confirmed = capture()
+    await route.handler(settingsReq({ values: { catchupMode: 'write' }, confirmWrite: true }), confirmed.res)
+    expect(confirmed.out.code).toBe(200)
+    expect(update).toHaveBeenCalledWith({ vaultPath: 'C:/tmp/vault', catchupMode: 'write' })
+  })
+
+  it('rejects a second settings write while the first host update is pending', async () => {
+    let release: (() => void) | undefined
+    const update = vi.fn(() => new Promise<void>((resolve) => { release = resolve }))
+    const { ctx, routes } = makeCtx({ fiber: { update } })
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+
+    const first = capture()
+    const firstWrite = route.handler(settingsReq({ values: { recallLimit: 9 } }), first.res)
+    await Promise.resolve()
+    expect(update).toHaveBeenCalledTimes(1)
+
+    const second = capture()
+    await route.handler(settingsReq({ values: { recallLimit: 10 } }), second.res)
+    expect(second.out.code).toBe(409)
+    expect(JSON.parse(second.out.body)).toMatchObject({ ok: false })
+    expect(update).toHaveBeenCalledTimes(1)
+
+    release!()
+    await firstWrite
+    expect(first.out.code).toBe(200)
+  })
+
+  it('does not report success when the host cannot persist settings', async () => {
+    const { ctx, routes } = makeCtx()
+    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
+    const route = routes.find((item) => item.path.endsWith('/settings'))!
+    const { res, out } = capture()
+
+    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
+
+    expect(out.code).toBe(409)
+    expect(JSON.parse(out.body)).toEqual({ ok: false, error: '宿主不支持插件配置写入' })
   })
 
   it('registers the six tools and every route without tripping the guard', () => {

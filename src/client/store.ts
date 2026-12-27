@@ -113,9 +113,10 @@ function startPolling(): () => void {
         .fetch(STATUS_URL, { signal: abort!.signal, cache: 'no-store' })
         .then(function (r: Response) {
           if (!r.ok) throw new Error('HTTP ' + r.status)
-          return r.json() as Promise<StatusPayload>
+          return r.json() as Promise<StatusPayload | null>
         })
         .then(function (d) {
+          if (!d || d.ok !== true) throw new Error('状态响应无效')
           if (mine !== statusRequest) return
           setStatus({
             phase: 'success',
@@ -467,6 +468,9 @@ export function readUpdateOutcome(
   const status = typeof body?.status === 'string' ? body.status : ''
   const version = typeof body?.version === 'string' ? body.version : null
   const reason = typeof body?.reason === 'string' ? body.reason : null
+  if (http < 200 || http >= 300) {
+    return { phase: 'failed', version: null, reason: reason ?? (status || 'HTTP ' + http) }
+  }
   if (status === 'installed') return { phase: 'installed', version, reason: null }
   if (status === 'up-to-date') return { phase: 'current', version, reason: null }
   if (status !== '') return { phase: 'failed', version: null, reason: reason ?? status }
@@ -549,7 +553,10 @@ export async function runSearch(query: string, hybrid: boolean): Promise<SearchH
 }
 
 /** A monotonic request counter; the newest token wins. */
-export interface SearchSeq { current: number }
+export interface SearchSeq {
+  current: number
+  inFlight?: string
+}
 
 /** Claim the next token. Mirrors `++seq.current` inside the hook's `run`. */
 export function nextSeq(seq: SearchSeq): number {
@@ -635,7 +642,10 @@ export function useSearchRun(
   seq: SearchSeq = { current: 0 },
 ): (q: string, hybrid: boolean) => void {
   return function (q: string, hybrid: boolean) {
+    const requestKey = JSON.stringify([q, hybrid])
+    if (seq.inFlight === requestKey) return
     const mine = nextSeq(seq)
+    seq.inFlight = requestKey
     setBusy(true, q, hybrid)
     setError(false)
     runSearch(q, hybrid)
@@ -653,7 +663,11 @@ export function useSearchRun(
         setResults([])
         setError(true)
       })
-      .finally(function () { if (isCurrentSearch(seq, mine)) setBusy(false) })
+      .finally(function () {
+        if (!isCurrentSearch(seq, mine)) return
+        seq.inFlight = undefined
+        setBusy(false)
+      })
   }
 }
 
@@ -766,21 +780,31 @@ export function usePreview(view: PreviewView): {
 } {
   const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
+  const gateRef = useRef<PreviewGate | null>(null)
 
   useEffect(function () {
     const gate = newPreviewGate()
+    gateRef.current = gate
     setPreviewLoading(view)
     loadPreview(view)
       .then(function (d) { if (canApplyPreview(gate)) setPreviewData(view, d) })
       .catch(function () { if (canApplyPreview(gate)) setPreviewData(view, null) })
-    return gate.dispose
+    return function () {
+      gate.dispose()
+      if (gateRef.current === gate) gateRef.current = null
+    }
   }, [view, nonce])
 
   const state = snapshot.previews[view]
   return {
     data: state?.data ?? null,
     busy: !state || state.phase === 'idle' || state.phase === 'loading',
-    reload: function () { setNonce(function (n) { return n + 1 }) },
+    reload: function () {
+      if (panel.previews[view]?.phase === 'loading') return
+      gateRef.current?.dispose()
+      setPreviewLoading(view)
+      setNonce(function (n) { return n + 1 })
+    },
   }
 }
 
@@ -845,6 +869,7 @@ export async function loadDoc(
   try {
     const url = `${DOC_URL}?name=${encodeURIComponent(name)}`
     const r = await fetch(url, { cache: 'no-store' })
+    if (!r.ok) return { ok: false, body: null, path: null, reason: 'unavailable' }
     const body = (await r.json().catch(function () { return null })) as
       { ok?: boolean; body?: unknown; path?: unknown; reason?: unknown } | null
     if (!body || body.ok !== true || typeof body.body !== 'string') {
@@ -923,8 +948,9 @@ export async function loadConflicts(limit: number = PREVIEW_LIMIT): Promise<Conf
     const url = `${PREVIEW_URL}?view=conflicts&limit=${limit}`
     const r = await fetch(url, { cache: 'no-store' })
     if (!r.ok) return null
-    const body = (await r.json()) as { ok?: boolean; items?: unknown }
+    const body = (await r.json()) as { ok?: boolean; status?: unknown; items?: unknown }
     if (body.ok !== true || !Array.isArray(body.items)) return null
+    if (body.status !== undefined && body.status !== 'ok') return null
     return body.items.flatMap(function (raw): ConflictItem[] {
       if (!raw || typeof raw !== 'object') return []
       const o = raw as Record<string, unknown>
@@ -1001,25 +1027,37 @@ export async function decideConflict(
 export function useConflicts(): {
   items: ConflictItem[] | null
   busy: boolean
+  error: boolean
   reload: () => void
 } {
   const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
+  const gateRef = useRef<PreviewGate | null>(null)
 
   useEffect(function () {
     const gate = newPreviewGate()
+    gateRef.current = gate
     setConflictsLoading()
     loadConflicts()
       .then(function (rows) { if (canApplyPreview(gate)) setConflictsData(rows) })
       .catch(function () { if (canApplyPreview(gate)) setConflictsData(null) })
-    return gate.dispose
+    return function () {
+      gate.dispose()
+      if (gateRef.current === gate) gateRef.current = null
+    }
   }, [nonce])
 
   const state = snapshot.conflicts.list
   return {
     items: state.data,
     busy: state.phase === 'idle' || state.phase === 'loading',
-    reload: function () { setNonce(function (n) { return n + 1 }) },
+    error: state.phase === 'error',
+    reload: function () {
+      if (panel.conflicts.list.phase === 'loading') return
+      gateRef.current?.dispose()
+      setConflictsLoading()
+      setNonce(function (n) { return n + 1 })
+    },
   }
 }
 
@@ -1178,14 +1216,19 @@ export function useStats(): {
 } {
   const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
+  const gateRef = useRef<StatsGate | null>(null)
 
   useEffect(function () {
     const gate = newStatsGate()
+    gateRef.current = gate
     setStatsLoading()
     loadStats()
       .then(function (p) { if (canApplyPreview(gate)) setStatsPayload(p) })
       .catch(function () { if (canApplyPreview(gate)) setStatsPayload({ status: 'error', data: null }) })
-    return gate.dispose
+    return function () {
+      gate.dispose()
+      if (gateRef.current === gate) gateRef.current = null
+    }
   }, [nonce])
 
   const state = snapshot.stats
@@ -1196,7 +1239,12 @@ export function useStats(): {
         ? 'ok'
         : 'loading',
     data: state.data,
-    reload: function () { setNonce(function (n) { return n + 1 }) },
+    reload: function () {
+      if (panel.stats.phase === 'loading') return
+      gateRef.current?.dispose()
+      setStatsLoading()
+      setNonce(function (n) { return n + 1 })
+    },
   }
 }
 
@@ -1293,14 +1341,19 @@ export function useDoctor(): {
 } {
   const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
+  const gateRef = useRef<DoctorGate | null>(null)
 
   useEffect(function () {
     const gate = newDoctorGate()
+    gateRef.current = gate
     setDoctorLoading()
     loadDoctor()
       .then(function (p) { if (canApplyPreview(gate)) setDoctorPayload(p) })
       .catch(function () { if (canApplyPreview(gate)) setDoctorPayload(doctorUnavailable()) })
-    return gate.dispose
+    return function () {
+      gate.dispose()
+      if (gateRef.current === gate) gateRef.current = null
+    }
   }, [nonce])
 
   const state = snapshot.doctor
@@ -1311,7 +1364,12 @@ export function useDoctor(): {
       : payload?.status ?? 'unavailable',
     issues: payload?.issues ?? [],
     counts: payload?.counts ?? null,
-    reload: function () { setNonce(function (n) { return n + 1 }) },
+    reload: function () {
+      if (panel.doctor.phase === 'loading') return
+      gateRef.current?.dispose()
+      setDoctorLoading()
+      setNonce(function (n) { return n + 1 })
+    },
   }
 }
 

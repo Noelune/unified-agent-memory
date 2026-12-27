@@ -341,5 +341,5 @@ test('resolveConfig prefers explicit config over environment defaults', () => {
   assert.equal(cfg.pythonPath, 'py3')
   // corePath defaults to the package's own core/ so no pip install is needed.
   assert.match(cfg.corePath, /core$/)
-  assert.equal(cfg.remoteEnabled, false)
+  assert.equal('remoteEnabled' in cfg, false)
 })

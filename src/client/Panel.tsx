@@ -165,9 +165,12 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
   const [reset, setReset] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [loadNonce, setLoadNonce] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [confirmWrite, setConfirmWrite] = useState(false)
+  const aliveRef = useRef(true)
+  const savingRef = useRef(false)
 
   function applySnapshot(next: SettingsField[]): void {
     const values: DraftSettings = {}
@@ -179,15 +182,27 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
   }
 
   useEffect(function () {
+    aliveRef.current = true
     const controller = new AbortController()
     loadSettings(controller.signal).then(function (result) {
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || !aliveRef.current) return
       setLoading(false)
       if (!result.ok) { setError(result.error); return }
       applySnapshot(result.fields)
     })
-    return function () { controller.abort() }
-  }, [])
+    return function () {
+      controller.abort()
+      aliveRef.current = false
+    }
+  }, [loadNonce])
+
+  function retryLoad(): void {
+    if (loading || saving) return
+    setLoading(true)
+    setError(null)
+    setNotice(null)
+    setLoadNonce(function (n) { return n + 1 })
+  }
 
   function change(key: string, value: SettingsValue | string): void {
     if (saving) return
@@ -219,7 +234,7 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
   }
 
   function save(): void {
-    if (saving || !dirty()) return
+    if (saving || savingRef.current || !dirty()) return
     const catchup = draft.catchupMode
     if (catchup === 'write' && fields.find(function (field) { return field.key === 'catchupMode' })?.value !== 'write' && !confirmWrite) {
       setConfirmWrite(true)
@@ -232,14 +247,22 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
       if (reset[field.key]) resetKeys.push(field.key)
       else if (draft[field.key] !== field.value) values[field.key] = draft[field.key]
     })
+    savingRef.current = true
     setSaving(true)
     setError(null)
     setNotice(null)
     saveSettings(values, resetKeys, confirmWrite).then(function (result) {
+      savingRef.current = false
+      if (!aliveRef.current) return
       setSaving(false)
       if (!result.ok) { setError(result.error); return }
       applySnapshot(result.fields)
       setNotice('已保存到宿主插件配置。')
+    }, function () {
+      savingRef.current = false
+      if (!aliveRef.current) return
+      setSaving(false)
+      setError('设置保存失败')
     })
   }
 
@@ -263,6 +286,7 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
         h('h4', null, '记忆系统设置'),
       ),
       h('p', { className: 'dsh-memory-settings-error' }, error),
+      h('button', { type: 'button', className: 'dsh-memory-action', onClick: retryLoad }, '重试'),
     )
   }
 
@@ -276,6 +300,9 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
         h('p', null, '保存目标是宿主插件配置；环境变量和自动值不会被改写。'),
       ),
     ),
+    fields.length === 0
+      ? h('p', { className: 'dsh-memory-settings-state' }, '暂无可编辑的设置。')
+      : null,
     ...settingsGroups(fields).map(function (group) {
       return h('div', { key: group.key, className: 'dsh-memory-setting-group' },
         h('h5', null, group.label),
@@ -301,7 +328,7 @@ function MemorySettingsSection(props: { onClose?: () => void }): Child {
     notice ? h('p', { className: 'dsh-memory-settings-notice' }, notice) : null,
     h('footer', { className: 'dsh-memory-settings-actions' },
       props.onClose
-        ? h('button', { type: 'button', className: 'dsh-memory-action', onClick: props.onClose }, '取消')
+        ? h('button', { type: 'button', className: 'dsh-memory-action', disabled: saving, onClick: props.onClose }, '取消')
         : null,
       h('button', {
         type: 'button',
@@ -329,8 +356,8 @@ function restoreSetting(field: SettingsField, restore: (field: SettingsField) =>
  * The main panel. Registered as its own occupant of `shell.overlay`, so it
  * reads the shared store rather than receiving props from the trigger.
  *
- * The old read-only KV groups (vault path / pythonPath / corePath /
- * remoteEnabled) stay out of the panel. Live version state is shown here because
+ * The old read-only KV groups (vault path / pythonPath / corePath) stay out of
+ * the panel. Live version state is shown here because
  * it has an explicit update action; health facts remain in {@link Console}.
  */
 export function MemoryPanel() {
@@ -474,7 +501,7 @@ export function MemoryTrigger(props: MemoryButtonProps) {
       else setOpen(true)
     },
   },
-    h(MemoryGlyph, { size: wide ? 14 : 16, hasUpdate: data?.updateAvailable === true }),
+    h(MemoryGlyph, { size: wide ? 14 : 16, hasUpdate: badge.installs }),
     wide && badge.label !== null
       ? h('span', { className: 'dsh-memory-badge' }, badge.label)
       : null,

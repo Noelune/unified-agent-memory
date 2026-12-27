@@ -31,10 +31,10 @@
 
 import { h, useEffect, useRef, useState } from '../deps.ts'
 import type { HTMLAttributes } from '../deps.ts'
-import type { SearchHit, StatsPayload } from './types.ts'
+import type { SearchHit } from './types.ts'
 import {
   decideConflict, loadDoc, setActiveTab, setSearchDraft, setSearchHybrid, usePanelState,
-  useConflicts, useDoctor, usePreview, useRepair, useSearch, useStats,
+  useConflicts, useDoctor, useRepair, useSearch, useStats,
 } from './store.ts'
 import type { RepairApi, RepairEntry } from './store.ts'
 import {
@@ -97,7 +97,7 @@ const TAB_PANE: Record<TabId, PaneOf> = {
   inbox: function InboxPane(props) { return h(InboxTab, { conflicts: props.conflicts }) },
   search: function SearchPane() { return h(SearchTab, null) },
   health: function HealthPane(props) {
-    return h(HealthTab, { status: props.status, stats: props.stats })
+    return h(HealthTab, { status: props.status, conflicts: props.conflicts })
   },
   stats: function StatsPane(props) {
     return h(StatsTab, { stats: props.stats })
@@ -600,18 +600,18 @@ function SearchTab(): Child {
  *   - the config rows (index / recall / prefix / version) as label→value pairs,
  *     which is what they are.
  *
- * The conflict count is a second read (`conflicts` view) fired when this pane
- * mounts — not on every panel open, since it costs a core call and the answer
- * only matters to someone already asking about health. `null` means "could not
- * be read", which renders as "—" and is deliberately not 0.
+ * The conflict count comes from the console root's shared `useConflicts()` feed,
+ * so the badge, inbox rows and this health metric cannot disagree or duplicate
+ * the same route request. `null` means "could not be read", which renders as
+ * "—" and is deliberately not 0.
  */
-function HealthTab(props: { status: ConsoleStatus | null; stats: StatsPayload }): Child {
-  const conflicts = usePreview('conflicts')
+function HealthTab(props: { status: ConsoleStatus | null; conflicts: ConflictsFeed }): Child {
+  const conflicts = props.conflicts
   const doctor = useDoctor()
   const rows = healthRows({
     stats: props.status?.stats ?? null,
     indexOk: props.status?.index?.ok ?? null,
-    conflicts: conflicts.data && conflicts.data.status === 'ok' ? conflicts.data.count : null,
+    conflicts: conflicts.items === null ? null : conflicts.items.length,
     recallMode: props.status?.recall?.mode ?? null,
     agentName: props.status?.agentName ?? null,
     agentSource: props.status?.agentSource ?? null,
@@ -668,6 +668,7 @@ function HealthTab(props: { status: ConsoleStatus | null; stats: StatsPayload })
         type: 'button',
         className: 'dsh-memory-health-retry',
         title: '重新跑一次体检',
+        disabled: doctor.status === 'loading',
         onClick: doctor.reload,
       }, doctor.status === 'loading' ? '体检中…' : '重新体检'),
     ),
@@ -716,8 +717,15 @@ function HealthTab(props: { status: ConsoleStatus | null; stats: StatsPayload })
     h('div', { className: 'dsh-memory-card' },
       h('div', { className: 'dsh-memory-cardhead' },
         '运行与配置',
-        conflicts.busy ? h('span', { className: 'dsh-memory-cardcount' }, '读取中…') : null,
+        conflicts.busy
+          ? h('span', { className: 'dsh-memory-cardcount' }, '读取中…')
+          : conflicts.error
+            ? h('span', { className: 'dsh-memory-cardcount' }, '读取失败')
+            : null,
       ),
+      conflicts.error
+        ? h(Failure, { text: '冲突队列读不到，无法确认待裁决数量', onRetry: conflicts.reload })
+        : null,
       h('div', { className: 'dsh-memory-rows' },
         ...groups.settings.map(function (r) {
           return h('div', {
@@ -857,7 +865,7 @@ function RepairStatus(props: { entry: RepairEntry; finding: HealthFinding; repai
       h('button', {
         type: 'button',
         className: 'dsh-memory-act',
-        onClick: function () { props.repair.clear(code) },
+        onClick: function () { props.repair.send(props.finding) },
       }, '重试'),
       // The last thing that still works when the host cannot be driven from
       // here — and the only thing that works at all for a finding whose fix is

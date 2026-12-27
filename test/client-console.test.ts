@@ -192,9 +192,11 @@ describe('console structure', () => {
     expect(CONSOLE_CODE).not.toMatch(/usePreview\(\s*'pending'\s*\)/)
     expect(CONSOLE_CODE).not.toMatch(/\bdismissItem\(/)
     expect(CONSOLE_CODE).not.toMatch(/\bacceptItem\(/)
-    // The health pane's conflict count is its own read; the figures' feed stays
-    // the single `useStats()` call (asserted below).
-    expect(CONSOLE_CODE).toMatch(/usePreview\(\s*'conflicts'\s*\)/)
+    // Health receives the same conflict feed as inbox; a second `usePreview`
+    // read would duplicate the request and let the badge disagree with health.
+    expect(CONSOLE_CODE).not.toMatch(/usePreview\(\s*'conflicts'\s*\)/)
+    expect((CONSOLE_CODE.match(/=\s*useConflicts\(\)/g) ?? []).length).toBe(1)
+    expect(CONSOLE_CODE).toMatch(/h\(HealthTab, \{ status: props\.status, conflicts: props\.conflicts \}\)/)
   })
 
   it('imports react api from deps only', () => {
@@ -368,6 +370,20 @@ describe('wiring: the health pane states a verdict', () => {
     const body = healthBody()
     expect(body).toMatch(/healthSummary\(rows\)/)
     expect(body).toMatch(/data-tone/)
+  })
+
+  it('uses the shared conflict feed and prevents duplicate doctor reloads', () => {
+    const body = healthBody()
+    expect(body).toMatch(/conflicts\.items === null \? null : conflicts\.items\.length/)
+    expect(body).toMatch(/disabled: doctor\.status === 'loading'/)
+  })
+
+  it('makes a failed repair retry send again instead of only clearing the card', () => {
+    const start = CONSOLE_CODE.indexOf("if (e.phase === 'failed')")
+    const end = CONSOLE_CODE.indexOf("if (e.phase === 'mismatch')", start)
+    const failed = CONSOLE_CODE.slice(start, end)
+    expect(failed).toMatch(/props\.repair\.send\(props\.finding\)/)
+    expect(failed).not.toMatch(/props\.repair\.clear\(code\)/)
   })
 
   it('splits counts from configuration instead of listing eight equal rows', () => {

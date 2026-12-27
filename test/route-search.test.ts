@@ -117,7 +117,7 @@ describe('shapeSearchResult', () => {
 describe('handleSearch', () => {
   const cfg = {
     vaultPath: 'C:/tmp/vault', pythonPath: 'python',
-    corePath: 'C:/tmp/core', remoteEnabled: false,
+    corePath: 'C:/tmp/core',
   }
 
   it('degrades to an empty result when the core call fails', async () => {

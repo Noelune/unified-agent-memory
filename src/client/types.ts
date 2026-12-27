@@ -20,7 +20,6 @@ export interface StatusPayload {
   vaultPath?: string
   pythonPath?: string
   corePath?: string
-  remoteEnabled?: boolean
   version?: string
   latestVersion?: string | null
   updateAvailable?: boolean | null
