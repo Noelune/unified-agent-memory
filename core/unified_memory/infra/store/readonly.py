@@ -59,9 +59,17 @@ def index_snapshot(vault: Path) -> dict | None:
             """SELECT (SELECT COUNT(*) FROM docs) AS files,
                       (SELECT COUNT(*) FROM memories) AS memories,
                       (SELECT COUNT(*) FROM embeddings) AS vectors,
+                      (SELECT MIN(v.verified_at)
+                         FROM docs AS d
+                         JOIN doc_versions AS v
+                           ON v.path = d.path AND v.digest = d.digest) AS verified_at,
                       EXISTS(SELECT 1 FROM pragma_module_list WHERE name = 'fts5') AS fts5"""
         ).fetchone()
-        return dict(row)
+        snapshot = dict(row)
+        snapshot["doc_paths"] = [
+            item["path"] for item in conn.execute("SELECT path FROM docs")
+        ]
+        return snapshot
     except sqlite3.Error:
         return None
     finally:

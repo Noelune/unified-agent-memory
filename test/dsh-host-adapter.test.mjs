@@ -88,7 +88,7 @@ const ROUTE_PATHS = [
   // The core's own issue list, behind the health pane's verdict.
   '/api/dsh-unified-agent-memory/doctor',
   // The host-backed settings form reads effective values and writes overrides
-  // through fiber.update; it is registered after the read-only panel routes.
+  // through the host config editor; it is registered after the read-only panel routes.
   '/api/dsh-unified-agent-memory/settings',
   // The sidebar badge's install. The only route that mutates the PROFILE rather
   // than the vault: it hands the version to the host's plugin manager, so this

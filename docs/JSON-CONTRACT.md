@@ -192,7 +192,7 @@ vault not initialized at <path> — run "memory init --vault <path>" (or set UNI
 
 ---
 
-## 3. `memory status --json`
+## 3. `memory status --json` 与 `memory status --snapshot --json`
 
 ### 3.1 正常路径（vault 可用）
 
@@ -205,7 +205,16 @@ vault not initialized at <path> — run "memory init --vault <path>" (or set UNI
     "vaultEnv": "<环境变量 UNIFIED_MEMORY_VAULT 的值，未设为 \"\">",
     "config": "<config.yaml 绝对路径>",
     "structure": "ok",
-    "index": {"path": "<db 路径>", "reindexed": 0, "fts5": true},
+    "index": {
+      "path": "<db 路径>",
+      "reindexed": 0,
+      "fts5": true,
+      "files": 7,
+      "indexedFiles": 7,
+      "missingFiles": 0,
+      "staleFiles": 0,
+      "verifiedAt": 1766860800
+    },
     "memories": {"count": 22, "vectors": 0, "embedConfigured": true},
     "inboxPending": 2
   }
@@ -215,14 +224,23 @@ vault not initialized at <path> — run "memory init --vault <path>" (or set UNI
 字段说明：
 
 - `structure`：`"ok"`，或 vault 结构缺失时的 `"MISSING: <原因>"` 字符串（**不是**布尔）。
-- `index.path`：派生索引数据库路径。`index.reindexed`：本次重建的文件数（整数）。
+- `index.path`：派生索引数据库路径。`index.reindexed`：本次重建的文件数（整数，快照模式为 `0`）。
   `index.fts5`：布尔，SQLite 是否支持 FTS5。
+- `index.files`：磁盘上当前符合索引规则的文件数；两种模式都按 `indexed_files(vault)` 枚举。
+- `index.indexedFiles`：索引库 `docs` 的行数，包括已删除但尚未清理的条目。
+- `index.missingFiles`：磁盘合格路径中尚未进入 `docs` 的数量。
+- `index.staleFiles`：`docs` 路径中在磁盘上已删除或已不符合索引规则的数量。两项按路径分别求差；新增和删除各一篇时，总数可以相同，但两项均为 `1`。
+- `index.verifiedAt`：与库内 `docs` 的路径和摘要均匹配的 `doc_versions` 记录中，最早的 `verified_at`（整数，Unix epoch 秒）。没有匹配记录时为 `null`；它不是快照生成时间，也不保证所有正文都已校验。
 - `memories`：核心计数读取失败时为 **`null`**（不是零值对象）；
   成功时为 `{count, vectors, embedConfigured}`。
 - `inboxPending`：`Agent提交区/` 下 `*.md` 文件数（整数，无该目录时为 `0`）。
-- **写副作用说明**：`cmd_status` 内部会调用 `update_index` 重建**派生索引**。
-  这属于既有自愈行为，不改动 canonical vault、也不提供写接口；
-  「只读」指的是不改 canonical、不写用户内容，重建派生索引不违背该定义。
+
+**两种模式的读取边界**
+
+- `status --json` 先强制校验候选笔记正文并更新派生索引，再报告覆盖情况。重读正文不等于重建文档。
+- `status --snapshot --json` 只枚举目录、检查文件元数据（`stat`）并只读查询已有索引；不读取笔记正文，不创建、写入或重建索引。库缺失、损坏或无法查询时，`index` 和 `memories` 均为 `null`，不是零值对象。文件增删可见，但原路径上的正文改写不能靠快照判定。
+
+**24 小时校验窗口**：非强制增量刷新可复用可靠且未变化的文件版本，最长 24 小时。共享 `mmap` 等长改写可能不改变版本，因而暂时读到旧内容。缓存命中不续期；从上次正文校验起满 86,400 秒后的首次增量刷新才会重新校验。没有后台定时保证，仅轮询快照不会触发校验。需要立即核对已完成的写入时，运行 `memory sync --no-embed` 强制同步索引，或在 Python 中调用 `update_index(vault, force=True)`。
 
 ### 3.2 缺失/未配置 vault 路径：字段会**整体缺席**
 

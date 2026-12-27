@@ -26,9 +26,7 @@ from ..infra.store import (
     fts_search as store_fts_search,
     index_db_for as store_index_db_for,
     index_snapshot,
-    memory_count,
     update_index as store_update_index,
-    vector_count,
 )
 from ..infra.vault import atomic_write, canonical_dir, canonical_path, ensure_vault, indexed_files
 
@@ -264,17 +262,30 @@ def _status_index(vault: Path, snapshot: bool) -> tuple[dict | None, dict | None
         counts = index_snapshot(vault)
         if counts is None:
             return None, None
-        changed, fts_ok, file_count = 0, bool(counts["fts5"]), counts["files"]
+        changed, fts_ok = 0, bool(counts["fts5"])
     else:
-        changed, fts_ok = update_index(vault)
-        # File coverage (audit finding #11): status used to report only
-        # memories/vectors, so 209/209 vectors read as "100%" even when half
-        # the vault's recallable notes were outside the index entirely.
-        file_count = len(indexed_files(vault))
-    index = {"path": str(index_db_for(vault)), "reindexed": changed, "fts5": fts_ok, "files": file_count}
+        changed, fts_ok = update_index(vault, force=True)
+        counts = index_snapshot(vault)
+        if counts is None:
+            return None, None
+    disk_files = indexed_files(vault)
+    disk_paths = {str(path) for path in disk_files}
+    doc_paths = set(counts["doc_paths"])
+    index = {
+        "path": str(index_db_for(vault)),
+        "reindexed": changed,
+        "fts5": fts_ok,
+        "files": len(disk_files),
+        "indexedFiles": int(counts["files"]),
+        "missingFiles": len(disk_paths - doc_paths),
+        "staleFiles": len(doc_paths - disk_paths),
+        "verifiedAt": (
+            int(counts["verified_at"]) if counts["verified_at"] is not None else None
+        ),
+    }
     try:
-        memories = counts["memories"] if snapshot else memory_count(vault)
-        embedded = counts["vectors"] if snapshot else vector_count(vault)
+        memories = counts["memories"]
+        embedded = counts["vectors"]
         return index, {"count": memories, "vectors": embedded, "embedConfigured": embed_mod.configured()}
     except Exception:  # noqa: BLE001 — status should never crash
         return index, None
@@ -298,7 +309,9 @@ def cmd_status(args: Namespace) -> None:
                 print("index: unavailable")
             else:
                 print(f"index: {index['path']} (re-indexed {index['reindexed']} file(s), "
-                      f"fts5={'yes' if index['fts5'] else 'no'}, files={index['files']})")
+                      f"fts5={'yes' if index['fts5'] else 'no'}, files={index['files']}, "
+                      f"indexed={index['indexedFiles']}, missing={index['missingFiles']}, "
+                      f"stale={index['staleFiles']}, verifiedAt={index['verifiedAt']})")
             if memories is None:
                 print("memories: unavailable")
             else:

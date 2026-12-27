@@ -141,6 +141,18 @@ interface StatusRoute {
   auth?: 'anonymous' | 'required' | 'deny'
 }
 
+interface ConfigEditorLike {
+  edit(
+    entry: unknown,
+    change: (current: Record<string, unknown>) => Record<string, unknown>,
+  ): Promise<unknown>
+}
+
+interface ConfigEditorContextLike {
+  get?: (name: string) => unknown
+  fiber?: { entry?: unknown }
+}
+
 // ── Read-only stats ─────────────────────────────────────────────────
 
 /**
@@ -812,29 +824,62 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           sendJson(res, 409, { ok: false, error: '设置正在保存，请稍后重试' })
           return
         }
-        const patch = applySettingsPatch(settingsConfig, body)
-        if (!patch.ok) {
-          sendJson(res, 400, patch)
-          return
+        const configContext = ctx as unknown as ConfigEditorContextLike
+        let configEditor: ConfigEditorLike | undefined
+        let entry: unknown
+        try {
+          const candidate = configContext.get?.('configEditor')
+          if (candidate && typeof (candidate as { edit?: unknown }).edit === 'function') {
+            configEditor = candidate as ConfigEditorLike
+          }
+          entry = configContext.fiber?.entry
+        } catch {
+          configEditor = undefined
+          entry = undefined
         }
-        const nextEffective = resolveConfig(patch.config, { profile: hostProfile })
-        if (nextEffective.catchupMode === 'write' && resolveConfig(settingsConfig, { profile: hostProfile }).catchupMode !== 'write' && !body.confirmWrite) {
-          sendJson(res, 409, { ok: false, error: '请确认生命周期写入模式', field: 'catchupMode' })
-          return
-        }
-        const fiber = (ctx as unknown as { fiber?: { update?: (next: Record<string, unknown>) => unknown } }).fiber
-        if (!fiber || typeof fiber.update !== 'function') {
+        if (!configEditor || entry === undefined || entry === null) {
           sendJson(res, 409, { ok: false, error: '宿主不支持插件配置写入' })
           return
         }
+        let changedConfig: Record<string, unknown> | undefined
+        let changeFailure: { status: 400 | 409; body: { ok: false; error: string; field?: string } } | undefined
         try {
           settingsSaving = true
-          await Promise.resolve(fiber.update(patch.config))
-          settingsConfig = patch.config
+          await configEditor.edit(entry, (current) => {
+            const patch = applySettingsPatch(current, body)
+            if (!patch.ok) {
+              changeFailure = { status: 400, body: patch }
+              throw new Error('invalid settings patch')
+            }
+            const currentEffective = resolveConfig(current, { profile: hostProfile })
+            const nextEffective = resolveConfig(patch.config, { profile: hostProfile })
+            if (nextEffective.catchupMode === 'write' && currentEffective.catchupMode !== 'write' && !body.confirmWrite) {
+              changeFailure = {
+                status: 409,
+                body: { ok: false, error: '请确认生命周期写入模式', field: 'catchupMode' },
+              }
+              throw new Error('settings write confirmation required')
+            }
+            changedConfig = patch.config
+            return patch.config
+          })
+          if (changeFailure) {
+            sendJson(res, changeFailure.status, changeFailure.body)
+            return
+          }
+          if (!changedConfig) {
+            sendJson(res, 409, { ok: false, error: '宿主配置编辑器未应用变更' })
+            return
+          }
+          settingsConfig = changedConfig
           clearStatsCache()
-          sendJson(res, 200, buildSettingsPayload(patch.config, { profile: hostProfile }))
+          sendJson(res, 200, buildSettingsPayload(changedConfig, { profile: hostProfile }))
         } catch {
-          sendJson(res, 409, { ok: false, error: '宿主配置写入失败' })
+          if (changeFailure) {
+            sendJson(res, changeFailure.status, changeFailure.body)
+          } else {
+            sendJson(res, 409, { ok: false, error: '宿主配置写入失败' })
+          }
         } finally {
           settingsSaving = false
         }
