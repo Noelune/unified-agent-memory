@@ -25,6 +25,7 @@ from ..infra.console import emit_json
 from ..infra.store import (
     fts_search as store_fts_search,
     index_db_for as store_index_db_for,
+    index_snapshot,
     memory_count,
     update_index as store_update_index,
     vector_count,
@@ -258,6 +259,27 @@ def cmd_init(args: Namespace) -> None:
                persist_config=not getattr(args, "no_config", False))
 
 
+def _status_index(vault: Path, snapshot: bool) -> tuple[dict | None, dict | None]:
+    if snapshot:
+        counts = index_snapshot(vault)
+        if counts is None:
+            return None, None
+        changed, fts_ok, file_count = 0, bool(counts["fts5"]), counts["files"]
+    else:
+        changed, fts_ok = update_index(vault)
+        # File coverage (audit finding #11): status used to report only
+        # memories/vectors, so 209/209 vectors read as "100%" even when half
+        # the vault's recallable notes were outside the index entirely.
+        file_count = len(indexed_files(vault))
+    index = {"path": str(index_db_for(vault)), "reindexed": changed, "fts5": fts_ok, "files": file_count}
+    try:
+        memories = counts["memories"] if snapshot else memory_count(vault)
+        embedded = counts["vectors"] if snapshot else vector_count(vault)
+        return index, {"count": memories, "vectors": embedded, "embedConfigured": embed_mod.configured()}
+    except Exception:  # noqa: BLE001 — status should never crash
+        return index, None
+
+
 def cmd_status(args: Namespace) -> None:
     vault = resolve_vault()
     data: dict = {"vault": str(vault), "vaultEnv": os.environ.get(VAULT_ENV, ""), "config": str(config_mod.default_path())}
@@ -266,31 +288,22 @@ def cmd_status(args: Namespace) -> None:
         print(f"config: {config_mod.default_path()}")
     try:
         ensure_vault(vault)
-        changed, fts_ok = update_index(vault)
+        index, memories = _status_index(vault, getattr(args, "snapshot", False))
         data["structure"] = "ok"
-        # File coverage (audit finding #11): status used to report only
-        # memories/vectors, so 209/209 vectors read as "100%" even when half
-        # the vault's recallable notes were outside the index entirely.
-        file_count = len(indexed_files(vault))
-        data["index"] = {
-            "path": str(index_db_for(vault)),
-            "reindexed": changed,
-            "fts5": fts_ok,
-            "files": file_count,
-        }
+        data["index"] = index
+        data["memories"] = memories
         if not getattr(args, "json", False):
             print("vault structure: ok")
-            print(f"index: {index_db_for(vault)} (re-indexed {changed} file(s), fts5={'yes' if fts_ok else 'no'}, files={file_count})")
-        try:
-            memories = memory_count(vault)
-            embedded = vector_count(vault)
-            data["memories"] = {"count": memories, "vectors": embedded, "embedConfigured": embed_mod.configured()}
-            if not getattr(args, "json", False):
-                print(f"memories: {memories} (vectors: {embedded}, embed configured: {'yes' if embed_mod.configured() else 'no'})")
-        except Exception:  # noqa: BLE001 — status should never crash
-            data["memories"] = None
-            if not getattr(args, "json", False):
+            if index is None:
+                print("index: unavailable")
+            else:
+                print(f"index: {index['path']} (re-indexed {index['reindexed']} file(s), "
+                      f"fts5={'yes' if index['fts5'] else 'no'}, files={index['files']})")
+            if memories is None:
                 print("memories: unavailable")
+            else:
+                print(f"memories: {memories['count']} (vectors: {memories['vectors']}, "
+                      f"embed configured: {'yes' if memories['embedConfigured'] else 'no'})")
         inbox = canonical_dir(vault) / "Agent提交区"
         # README.md documents the inbox and 前缀登记.md registers submission
         # prefixes; neither is a submission.
