@@ -79,7 +79,7 @@ if (existsSync(utilsPath)) {
 
   // agentName is in this list on purpose: it decides the submission prefix, so
   // silently dropping it would send every runtime back to a single `dsh-*`.
-  const expectedKeys = ['vaultPath', 'pythonPath', 'corePath', 'remoteEnabled', 'agentName', 'agentNameSource']
+  const expectedKeys = ['vaultPath', 'pythonPath', 'corePath', 'agentName', 'agentNameSource']
   for (const key of expectedKeys) {
     // Key POSITION, not substring: a read-side reference or a comment
     // mentioning the name would satisfy includes() while the write side

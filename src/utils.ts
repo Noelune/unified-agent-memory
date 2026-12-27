@@ -71,8 +71,7 @@ function isNoteName(doc: string): boolean {
  * Coerce a config/env value to a boolean.
  *
  * `Boolean(value)` is wrong here: cordis config and environment variables are
- * commonly strings, and `Boolean('false')` is `true` — so `remoteEnabled:
- * 'false'` would silently enable the remote index. Accept the spellings that
+ * commonly strings, and `Boolean('false')` is `true`. Accept the spellings that
  * actually appear in config files and env vars, and treat anything else as
  * "unset" rather than guessing.
  */
@@ -117,7 +116,6 @@ function toRecallMode(value: unknown, fallback: RecallMode): RecallMode {
 export const CORE_CONFIG_PATH = join(homedir(), '.unified-memory.yaml')
 
 type ResolvedConfig = PluginConfig & {
-  vaultFromFile?: boolean
   coreConfigPath?: string
 }
 
@@ -245,7 +243,6 @@ export function resolveConfig(
   )
   return {
     vaultPath,
-    ...(!override && fileVault ? { vaultFromFile: true } : {}),
     ...(custom ? { coreConfigPath: configPath } : {}),
     agentName,
     agentNameSource,
@@ -257,7 +254,6 @@ export function resolveConfig(
         env.UNIFIED_MEMORY_COREPATH ??
         join(HERE, '..', 'core'),
     ),
-    remoteEnabled: toBool(config.remoteEnabled ?? env.UNIFIED_MEMORY_REMOTE, false),
     catchupMode: resolveCatchupMode(config.catchupMode === undefined
       ? env.UNIFIED_MEMORY_CATCHUP_MODE : config.catchupMode),
     // Automatic recall (the merged discipline layer). Defaults mirror the
@@ -533,7 +529,7 @@ export function runCore(
     if (cfg.coreConfigPath && opts.env?.UNIFIED_MEMORY_CONFIG === undefined) {
       env.UNIFIED_MEMORY_CONFIG = cfg.coreConfigPath
     }
-    if (cfg.vaultPath && !cfg.vaultFromFile) env.UNIFIED_MEMORY_VAULT = cfg.vaultPath
+    if (cfg.vaultPath) env.UNIFIED_MEMORY_VAULT = cfg.vaultPath
     if (cfg.corePath) {
       const sep = process.platform === 'win32' ? ';' : ':'
       env.PYTHONPATH = [cfg.corePath, env.PYTHONPATH].filter(Boolean).join(sep)

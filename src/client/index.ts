@@ -19,7 +19,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { clearBridgeContext, setBridgeContext } from './agent-bridge.ts'
-import { MemoryOverlay, MemoryTrigger } from './Panel.tsx'
+import { MemoryOverlay, MemorySettings, MemoryTrigger } from './Panel.tsx'
 
 export const name = 'dsh-unified-agent-memory'
 
@@ -46,11 +46,15 @@ const TRIGGER_SLOT = 'sidebar.footer.action'
  */
 const OVERLAY_SLOT = 'shell.overlay'
 
+const SETTINGS_SLOT = 'settings.section'
+
 /** Registrant id within the footer slot; keeps the seat stable across reloads. */
 const SEAT_ID = 'dsh-unified-agent-memory'
 
 /** Distinct cell key in the overlay; a fresh id never replaces a shipped entry. */
 const OVERLAY_ID = 'dsh-unified-agent-memory-sheet'
+
+const SETTINGS_ID = 'dsh-unified-agent-memory-settings'
 
 /** Minimal shape of the client `slots` service used here. */
 interface SlotsService {
@@ -58,7 +62,7 @@ interface SlotsService {
   inject(name: string, callback: () => void | (() => void)): unknown
   /** Occupy a seat with a component; returns the disposer. */
   register(
-    entry: { name: string; id: string; order?: number },
+    entry: { name: string; id: string; order?: number; label?: string },
     component: unknown,
   ): () => void
 }
@@ -91,5 +95,10 @@ export function apply(ctx: Context): void {
   slots.inject(OVERLAY_SLOT, () => slots.register(
     { name: OVERLAY_SLOT, id: OVERLAY_ID },
     MemoryOverlay,
+  ))
+
+  slots.inject(SETTINGS_SLOT, () => slots.register(
+    { name: SETTINGS_SLOT, id: SETTINGS_ID, order: 35, label: '记忆系统' },
+    MemorySettings,
   ))
 }

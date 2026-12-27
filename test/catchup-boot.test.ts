@@ -19,7 +19,6 @@ function cfg(overrides: Partial<PluginConfig> = {}): PluginConfig {
     vaultPath: '/tmp/vault',
     pythonPath: 'python',
     corePath: '/tmp/core',
-    remoteEnabled: false,
     catchupMode: 'write',
     agentName: 'dsh-desktop',
     agentNameSource: 'profile',
@@ -43,6 +42,54 @@ describe('startMemoryCatchup', () => {
     await nextTick()
     expect(runner).toHaveBeenCalledTimes(1)
     expect(catchupSummary()).toBe('{"promote": true}')
+  })
+
+  it('keeps a catch-up child on the vault resolved before its config changes', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'um-catchup-pinned-'))
+    try {
+      const configPath = join(home, 'config.yaml')
+      const vaultA = join(home, 'vault-a')
+      const vaultB = join(home, 'vault-b')
+      writeFileSync(configPath, `vault: ${vaultA}\n`)
+      writeFileSync(join(home, 'vault_probe.py'), [
+        'from unified_memory.infra.config import resolve_vault',
+        'print(resolve_vault())',
+      ].join('\n'))
+      const core = await vi.importActual<typeof import('../src/utils.ts')>('../src/utils.ts')
+      const env = {
+        HOME: home,
+        USERPROFILE: home,
+        UNIFIED_MEMORY_CONFIG: configPath,
+        UNIFIED_MEMORY_VAULT: '',
+      }
+      const selected = core.resolveConfig({
+        pythonPath: process.platform === 'win32' ? 'python' : 'python3',
+      }, { env })
+      expect(selected.vaultPath).toBe(vaultA)
+      writeFileSync(configPath, `vault: ${vaultB}\n`)
+
+      let finish!: (value: Awaited<ReturnType<typeof core.runCore>>) => void
+      const completed = new Promise<Awaited<ReturnType<typeof core.runCore>>>((resolve) => {
+        finish = resolve
+      })
+      const runner = vi.fn(async (fixedCfg) => {
+        const result = await core.runCore(fixedCfg, [], {
+          module: 'vault_probe',
+          env: { ...env, PYTHONPATH: home },
+        })
+        finish(result)
+        return result
+      })
+      startMemoryCatchup(selected, runner)
+      await nextTick()
+      const result = await completed
+
+      expect(runner).toHaveBeenCalledTimes(1)
+      expect(result.ok, result.error).toBe(true)
+      expect(result.output.trim()).toBe(vaultA)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('parses real --json when a held conflict counts as a completed daily run', async () => {
@@ -83,6 +130,30 @@ describe('startMemoryCatchup', () => {
     } finally {
       rmSync(home, { recursive: true, force: true })
     }
+  })
+
+  it('keeps a structured report and retry status after a non-zero catch-up exit', async () => {
+    vi.mocked(runCore).mockResolvedValue({
+      ok: false,
+      output: JSON.stringify({
+        jobs: {
+          promote: { status: 'partial', stamped: false, archive_failed: ['source.md'] },
+          forget: { status: 'ran' },
+        },
+      }),
+      error: 'memory core failed (1): promote needs retry',
+    })
+    await withRunnerEnv({}, async () => {
+      startMemoryCatchup(cfg())
+      await nextTick()
+    })
+    expect(runCore).toHaveBeenCalledWith(
+      cfg(),
+      ['--json'],
+      expect.objectContaining({ module: 'unified_memory.catchup', keepOutputOnFailure: true }),
+    )
+    expect(catchupSummary()).toBe('promote partial · forget ran · retry yes')
+    expect(catchupState()).toMatchObject({ ran: true, failed: true })
   })
 
   it('never fires without a configured vault', async () => {

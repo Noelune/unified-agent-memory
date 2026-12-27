@@ -103,7 +103,10 @@ class MaintenanceScheduleTest(unittest.TestCase):
         with patch.dict(os.environ, {hookstate.STATE_ENV: str(hooks)}):
             queue = hookstate.queue_path(self.vault)
         queue.parent.mkdir(parents=True, exist_ok=True)
-        queue.write_text(json.dumps({"path": str(self.root / "missing.jsonl")}) + "\n", encoding="utf-8")
+        queue.write_text(json.dumps({
+            "path": str(self.root / "missing.jsonl"),
+            "vault_id": hookstate.vault_id(self.vault),
+        }) + "\n", encoding="utf-8")
         env_note = self.vault / "50-Agent-Context" / "常用路径与环境.md"
         env_note.write_text(env_note.read_text(encoding="utf-8")
                             + "- 默认端口为 7000（溯源：会话归档/2026-12-22.md）\n", encoding="utf-8", newline="\n")
