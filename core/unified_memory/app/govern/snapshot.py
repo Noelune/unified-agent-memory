@@ -3,8 +3,8 @@
 
 `review` reads every submission once. `write_pending_list` records the sha256
 of exactly those bytes, plus the sources that had a queued conflict, in a
-backward-compatible Markdown comment (``<!-- review-meta: {...} -->``); the
-visible lines and their old ``来源:`` fields stay untouched. `apply_pending`,
+Markdown comment (``review-meta`` or ``review-meta-v2``); the
+visible entries carry the facts and their ``来源:`` fields. `apply_pending`,
 `accept` and `auto_promote` re-check the inbox bytes under the vault lock, so a
 source edited, deleted or replaced by a same-name file after review can never
 be promoted from the old snapshot or archived with its new content.
@@ -20,8 +20,13 @@ from ...domain.policy import PENDING_FILE, SUBMISSION_DIR
 from ...infra.vault import canonical_dir, read_maybe, situation_dir
 
 META_PREFIX = "<!-- review-meta: "
+_META_V2_PREFIX = "<!-- review-meta-v2: "
 META_SUFFIX = " -->"
-_ENTRY_RE = re.compile(r"^- \[ \]\s*\d+\.\s+(分类:.*)$")
+_ENTRY_RE = re.compile(r"^- \[ \]\s*\d+\.\s+(v2 )?(分类:.*)$")
+_PENDING_ROW_RE = re.compile(r"^- \[ \]\s*\d+\.\s+(.+)$")
+_FIELD_RE = re.compile(r"｜(目标|来源|取代|溯源|内容):")
+_FIELD_MARKER_RE = re.compile(r"｜(分类|目标|来源|取代|溯源|内容):")
+_REQUIRED_FIELDS = frozenset(("分类", "目标", "来源", "内容"))
 
 
 def fingerprint_bytes(raw: bytes) -> str:
@@ -46,23 +51,26 @@ def source_fingerprint(vault: Path, name: str) -> str:
         return ""
 
 
-def encode_meta(fingerprints: dict, conflicted) -> str:
+def encode_meta(fingerprints: dict, conflicted, *, escaped: bool = False) -> str:
     payload = {
-        "version": 1,
+        "version": 2 if escaped else 1,
         "fingerprints": {str(k): str(v) for k, v in sorted(fingerprints.items())},
         "conflicted": sorted(str(v) for v in (conflicted or ())),
     }
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return META_PREFIX + body.replace("-->", "--\\u003e") + META_SUFFIX
+    # Older readers do not recognize v2 metadata and must reject before archive.
+    prefix = _META_V2_PREFIX if escaped else META_PREFIX
+    return prefix + body.replace("-->", "--\\u003e") + META_SUFFIX
 
 
 def parse_meta(text: str) -> tuple[bool, dict | None]:
     """(has_meta, meta). meta is None when the comment exists but is corrupt."""
     for raw in (text or "").splitlines():
         line = raw.strip()
-        if not (line.startswith(META_PREFIX) and line.endswith(META_SUFFIX)):
+        prefix = _META_V2_PREFIX if line.startswith(_META_V2_PREFIX) else META_PREFIX
+        if not (line.startswith(prefix) and line.endswith(META_SUFFIX)):
             continue
-        body = line[len(META_PREFIX):-len(META_SUFFIX)]
+        body = line[len(prefix):-len(META_SUFFIX)]
         try:
             data = json.loads(body)
         except (json.JSONDecodeError, TypeError):
@@ -82,21 +90,79 @@ def parse_meta(text: str) -> tuple[bool, dict | None]:
     return False, None
 
 
-def parse_entries(text: str) -> list[dict]:
+def encode_entry(entry: dict) -> str:
+    """Keep 内容 verbatim and tag rows unsafe for v1 readers as v2."""
+    fields = {"分类": entry["doc"], "目标": entry["target"], "来源": entry["source"]}
+    if entry.get("supersede"):
+        fields["取代"] = entry["supersede"]
+    if entry.get("溯源"):
+        fields["溯源"] = entry["溯源"]
+    prefix = ""
+    fact = str(entry["fact"])
+    if any("｜" in str(value) for value in fields.values()) or _FIELD_MARKER_RE.search(fact):
+        # Tag escaped rows so literal entities in older lists stay literal.
+        prefix = "v2 "
+        fields = {key: str(value).replace("&", "&amp;").replace("｜", "&#65372;")
+                  for key, value in fields.items()}
+    fields["内容"] = fact
+    return prefix + "｜".join(f"{key}:{value}" for key, value in fields.items())
+
+
+def _parse_entry_payload(payload: str, escaped: bool) -> tuple[dict, list[str]]:
+    fields: dict[str, str] = {}
+    errors: list[str] = []
+    current_key, start = "分类", len("分类:")
+    markers = list(_FIELD_RE.finditer(payload))
+    for marker in markers:
+        following = marker.group(1)
+        value = payload[start:marker.start()]
+        if escaped:
+            value = value.replace("&#65372;", "｜").replace("&amp;", "&")
+        if current_key in fields:
+            errors.append(f"duplicate field: {current_key}")
+        fields[current_key] = value
+        if following in fields:
+            errors.append(f"duplicate field: {following}")
+        current_key, start = following, marker.end()
+        if following == "内容":
+            fields["内容"] = payload[start:]
+            if not escaped and _FIELD_RE.search(payload[start:]):
+                errors.append("ambiguous v1 field marker after 内容")
+            break
+    else:
+        value = payload[start:]
+        if escaped:
+            value = value.replace("&#65372;", "｜").replace("&amp;", "&")
+        if current_key in fields:
+            errors.append(f"duplicate field: {current_key}")
+        fields[current_key] = value
+
+    missing = sorted(_REQUIRED_FIELDS - fields.keys())
+    if missing:
+        errors.append("missing fields: " + ", ".join(missing))
+    return fields, errors
+
+
+def _parse_entries_with_errors(text: str) -> tuple[list[dict], list[str]]:
     entries = []
-    for raw in (text or "").splitlines():
-        line = raw.strip()
+    errors: list[str] = []
+    for line_number, raw in enumerate((text or "").splitlines(), 1):
+        line = raw.lstrip()
+        if not _PENDING_ROW_RE.match(line):
+            continue
         m = _ENTRY_RE.match(line)
         if not m:
+            errors.append(f"pending row {line_number}: unparseable row: {line}")
             continue
-        fields: dict[str, str] = {}
-        payload = m.group(1)
-        markers = [(key, payload.find(key + ":")) for key in ("分类", "目标", "来源", "取代", "溯源", "内容")]
-        markers = [(key, pos) for key, pos in markers if pos >= 0]
-        for key, pos in markers:
-            end = min((other for _, other in markers if other > pos), default=len(payload))
-            fields[key] = payload[pos + len(key) + 1:end].rstrip("｜ ")
+        escaped, payload = m.groups()
+        fields, row_errors = _parse_entry_payload(payload, bool(escaped))
         entries.append(fields)
+        errors.extend(f"pending row {line_number}: {error}" for error in row_errors)
+    return entries, errors
+
+
+def parse_entries(text: str) -> list[dict]:
+    entries, _errors = _parse_entries_with_errors(text)
     return entries
 
 
@@ -120,8 +186,21 @@ def read_pending_snapshot(vault: Path) -> dict:
     path = situation_dir(vault) / PENDING_FILE
     exists = path.is_file()
     text = read_maybe(path)
-    entries = parse_entries(text)
+    entries, parse_errors = _parse_entries_with_errors(text)
     sources = parse_sources(text, entries)
     has_meta, meta = parse_meta(text)
+    row_versions = {
+        2 if match.group(1) else 1
+        for raw in text.splitlines()
+        if (match := _ENTRY_RE.match(raw.lstrip()))
+    }
+    meta_versions = {
+        2 if raw.strip().startswith(_META_V2_PREFIX) else 1
+        for raw in text.splitlines()
+        if raw.strip().startswith((META_PREFIX, _META_V2_PREFIX))
+    }
+    if len(meta_versions) > 1 or (row_versions and meta_versions and row_versions != meta_versions):
+        parse_errors.append("pending row and metadata versions disagree")
     return {"exists": exists, "text": text, "entries": entries,
-            "sources": sources, "has_meta": has_meta, "meta": meta}
+            "sources": sources, "has_meta": has_meta, "meta": meta,
+            "parse_errors": parse_errors}
