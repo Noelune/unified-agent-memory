@@ -50,6 +50,34 @@ class PromoterTest(unittest.TestCase):
         promoter.write_pending_list(self.vault, result)
         self.assertEqual(promoter.parse_pending_list(self.vault)[0]["内容"], fact)
 
+    def test_content_field_markers_use_v2_and_legacy_reader_refuses(self):
+        from unittest.mock import patch
+
+        from unified_memory.app.govern import snapshot as snapshot_mod
+
+        fact = "prefix｜取代:old｜溯源:origin｜内容:tail"
+        src = self.write_inbox("content-marker-20261227.md", [fact])
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+        pending_text = read_maybe(situation_dir(self.vault) / "待晋升.md")
+
+        self.assertIn("v2 分类:", pending_text)
+        self.assertIn("<!-- review-meta-v2: ", pending_text)
+        self.assertIn('"version":2', pending_text)
+        self.assertEqual(promoter.parse_pending_list(self.vault)[0]["内容"], fact)
+
+        with patch.object(snapshot_mod, "_parse_entries_with_errors", return_value=([], [])), \
+                patch.object(snapshot_mod, "parse_meta", return_value=(False, None)):
+            self.assertEqual(promoter.apply_pending(self.vault, verbose=False), 0)
+        self.assertTrue(src.is_file())
+        self.assertFalse((src.parent / "已处理" / src.name).exists())
+
+        self.assertEqual(promoter.apply_pending(self.vault, verbose=False), 1)
+        target_text = read_maybe(situation_dir(self.vault) / "未归类事实.md")
+        self.assertIn(fact, target_text)
+        self.assertFalse(src.exists())
+        self.assertTrue((src.parent / "已处理" / src.name).is_file())
+
     def test_pending_supersession_preserves_literal_field_boundaries(self):
         old = "模板内容:默认使用英文配置｜内容:原文 &amp;｜溯源:旧版｜"
         new = "模板内容:改为使用中文配置｜内容:中文版｜"
@@ -493,6 +521,113 @@ class PendingSnapshotSafetyTest(unittest.TestCase):
         result = promoter.review(self.vault, verbose=False)
         promoter.write_pending_list(self.vault, result)
         return result
+
+    def test_apply_pending_accepts_reordered_entry_fields(self):
+        src = self.write_inbox(self.A, ["环境路径是 C:/example/reordered"])
+        self.snapshot()
+        text = read_maybe(self.pending)
+        normal = f"｜目标:50-Agent-Context/常用路径与环境.md｜来源:{self.A}"
+        reordered = f"｜来源:{self.A}｜目标:50-Agent-Context/常用路径与环境.md"
+        self.assertIn(normal, text)
+        self.pending.write_text(text.replace(normal, reordered), encoding="utf-8")
+
+        entry, = promoter.parse_pending_list(self.vault)
+        self.assertEqual(entry["来源"], self.A)
+        self.assertEqual(entry["目标"], "50-Agent-Context/常用路径与环境.md")
+
+        n, _output = self.apply()
+
+        self.assertEqual(n, 1)
+        self.assertIn("环境路径是 C:/example/reordered", read_maybe(canonical_path(self.vault, "env")))
+        self.assertFalse(src.exists())
+        self.assertTrue((self.inbox / "已处理" / self.A).is_file())
+
+    def test_apply_pending_rejects_entry_source_mismatch_without_archiving(self):
+        from unified_memory.app.govern.snapshot import encode_meta, fingerprint_bytes
+
+        src = self.write_inbox(self.A, ["source mismatch payload"])
+        meta = encode_meta({self.A: fingerprint_bytes(src.read_bytes())}, set())
+        self.pending.write_text(
+            "# 待晋升清单\n\n"
+            f'<!-- sources: ["{self.A}"] -->\n'
+            f"{meta}\n\n"
+            "- [ ] 1. 分类:env｜目标:50-Agent-Context/常用路径与环境.md"
+            "｜来源:other-source.md｜内容:source mismatch payload\n",
+            encoding="utf-8",
+        )
+
+        n, _output = self.apply()
+
+        self.assertEqual(n, 0)
+        self.assertNotIn("source mismatch payload", read_maybe(canonical_path(self.vault, "env")))
+        self.assertTrue(src.is_file())
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+
+    def test_apply_pending_rejects_mixed_row_and_metadata_versions(self):
+        from unified_memory.app.govern.snapshot import encode_meta, fingerprint_bytes
+
+        src = self.write_inbox(self.A, ["mixed version payload"])
+        meta = encode_meta({self.A: fingerprint_bytes(src.read_bytes())}, set())
+        self.pending.write_text(
+            "# 待晋升清单\n\n"
+            f'<!-- sources: ["{self.A}"] -->\n'
+            f"{meta}\n\n"
+            "- [ ] 1. v2 分类:env｜目标:50-Agent-Context/常用路径与环境.md"
+            f"｜来源:{self.A}｜内容:mixed version payload\n",
+            encoding="utf-8",
+        )
+
+        n, _output = self.apply()
+
+        self.assertEqual(n, 0)
+        self.assertNotIn("mixed version payload", read_maybe(canonical_path(self.vault, "env")))
+        self.assertTrue(src.is_file())
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+
+    def test_apply_pending_rejects_ambiguous_v1_supersession(self):
+        from unified_memory.app.govern.snapshot import encode_meta, fingerprint_bytes
+
+        old = "old｜内容:literal"
+        self.seed_canonical("env", old)
+        src = self.write_inbox(self.A, ["new source payload"])
+        meta = encode_meta({self.A: fingerprint_bytes(src.read_bytes())}, set())
+        self.pending.write_text(
+            "# 待晋升清单\n\n"
+            f'<!-- sources: ["{self.A}"] -->\n'
+            f"{meta}\n\n"
+            f"- [ ] 1. 分类:env｜目标:50-Agent-Context/常用路径与环境.md｜来源:{self.A}"
+            "｜取代:old｜内容:literal｜内容:new\n",
+            encoding="utf-8",
+        )
+
+        n, _output = self.apply()
+
+        self.assertEqual(n, 0)
+        env_text = read_maybe(canonical_path(self.vault, "env"))
+        self.assertIn(old, promoter.active_fact_lines(env_text))
+        self.assertNotIn("literal｜内容:new", promoter.active_fact_lines(env_text))
+        self.assertNotIn(old, env_text.partition("## 已取代")[2])
+        self.assertTrue(src.is_file())
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
+
+    def test_apply_pending_rejects_unparseable_row_without_archiving(self):
+        from unified_memory.app.govern.snapshot import encode_meta, fingerprint_bytes
+
+        src = self.write_inbox(self.A, ["unparseable source payload"])
+        meta = encode_meta({self.A: fingerprint_bytes(src.read_bytes())}, set())
+        self.pending.write_text(
+            "# 待晋升清单\n\n"
+            f'<!-- sources: ["{self.A}"] -->\n'
+            f"{meta}\n\n"
+            "- [ ] 1. not a parseable pending row\n",
+            encoding="utf-8",
+        )
+
+        n, _output = self.apply()
+
+        self.assertEqual(n, 0)
+        self.assertTrue(src.is_file())
+        self.assertFalse((self.inbox / "已处理" / self.A).exists())
 
     def apply(self):
         import io

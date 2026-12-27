@@ -351,6 +351,19 @@ def _run_claims(
     }
 
 
+def _validated_snapshot_parts(
+    snap: dict,
+) -> tuple[list[dict], set[str], dict, set[str]] | None:
+    entries, sources, meta = snap["entries"], snap["sources"], snap["meta"]
+    if snap.get("parse_errors") or not snap["has_meta"] or meta is None:
+        return None
+    entry_sources = {str(e.get("来源", "") or "").strip() for e in entries}
+    entry_sources.discard("")
+    if sources and not entry_sources.issubset(sources):
+        return None
+    return entries, sources, meta, entry_sources
+
+
 def _apply_snapshot(vault: Path, snap: dict) -> dict:
     """Execute one already-read pending snapshot under the vault lock."""
     outcome = {
@@ -372,13 +385,13 @@ def _apply_snapshot(vault: Path, snap: dict) -> dict:
     if not snap["exists"] or (not entries and not sources and not snap["has_meta"] and not recovered):
         outcome["empty"] = True
         return outcome
-    if not snap["has_meta"] or meta is None:
+    validated = _validated_snapshot_parts(snap)
+    if validated is None:
         outcome["invalid"] = True
         outcome["rejected"] = True
         return outcome
+    entries, sources, meta, entry_sources = validated
     fps = meta["fingerprints"]
-    entry_sources = {str(e.get("来源", "") or "").strip() for e in entries}
-    entry_sources.discard("")
     all_sources = ((set(sources) | entry_sources) - {""}) - fully_recovered
     valid, stale = _validate_sources(vault, all_sources, fps)
     outcome["stale"] = sorted(stale)
