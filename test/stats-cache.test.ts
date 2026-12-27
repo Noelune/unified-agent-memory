@@ -156,12 +156,14 @@ describe('status stats cache', () => {
     const warm = await call(routes, STATS_PATH)
     expect((warm.json.stats as Record<string, number>).memories).toBe(5)
     expect(vi.mocked(runCore)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(runCore).mock.calls[0][1]).toEqual(['status', '--json', '--snapshot'])
 
     now.mockReturnValue(1_000_000 + 31_000)
     wait = true
     const pending = Array.from({ length: 8 }, () => call(routes, STATS_PATH))
     await Promise.resolve()
     expect(vi.mocked(runCore)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(runCore).mock.calls[1][1]).toEqual(['status', '--json', '--snapshot'])
     deferred!(statusEnvelope(5, 0))
     const responses = await Promise.all(pending)
     for (const resp of responses) {

@@ -63,7 +63,7 @@ from .maintain import (
     prune_query_cache,
     vacuum_index,
 )
-from .readonly import ReadonlyForgetStats, index_state, open_readonly
+from .readonly import ReadonlyForgetStats, index_snapshot, index_state, open_readonly
 
 __all__ = [
     "SCHEMA_VERSION", "get_conn", "index_db_for",
@@ -78,5 +78,5 @@ __all__ = [
     "audit_entry_hash", "audit_rows", "audit_verify", "record_audit",
     "index_counts", "orphan_index_report", "prune_access_log",
     "prune_query_cache", "vacuum_index",
-    "ReadonlyForgetStats", "index_state", "open_readonly",
+    "ReadonlyForgetStats", "index_snapshot", "index_state", "open_readonly",
 ]

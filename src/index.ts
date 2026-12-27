@@ -146,15 +146,6 @@ interface StatusRoute {
 /**
  * How long a stats reading is reused before the core is asked again.
  *
- * The browser half polls `/status` every 10 seconds for as long as the sidebar
- * trigger is mounted — which is always, in the desktop app. Each poll used to
- * spawn `python -m unified_memory.memory status --json`, i.e. a fresh
- * interpreter (interpreters, imports, an SQLite open) every ten seconds,
- * forever, on an idle machine. The counts it returns change when facts are
- * promoted and at no other time, so a short TTL removes almost all of that
- * cost while keeping the panel honest: 30s is longer than a poll and far
- * shorter than a user's patience for a stale number.
- *
  * A failed read is NOT cached: the next poll retries, so a core that was
  * starting up when the panel opened is picked up within one interval.
  */
@@ -236,7 +227,7 @@ export function _resetStatsCacheForTesting(): void {
 
 async function readStatsUncached(cfg: PluginConfig): Promise<StatusStats | null> {
   try {
-    const r = await runCore(cfg, ['status', '--json'])
+    const r = await runCore(cfg, ['status', '--json', '--snapshot'])
     if (!r.ok) return null
 
     const data = (JSON.parse(r.output) as { data?: Record<string, unknown> }).data

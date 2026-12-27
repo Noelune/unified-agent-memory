@@ -50,6 +50,24 @@ def index_state(vault: Path) -> str:
     return "readable"
 
 
+def index_snapshot(vault: Path) -> dict | None:
+    conn = open_readonly(vault)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            """SELECT (SELECT COUNT(*) FROM docs) AS files,
+                      (SELECT COUNT(*) FROM memories) AS memories,
+                      (SELECT COUNT(*) FROM embeddings) AS vectors,
+                      EXISTS(SELECT 1 FROM pragma_module_list WHERE name = 'fts5') AS fts5"""
+        ).fetchone()
+        return dict(row)
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
 class ReadonlyForgetStats:
     """``forget_stats`` over one read-only connection for a whole scan."""
 

@@ -482,7 +482,7 @@ export interface MemoryButtonProps {
 export function MemoryTrigger(props: MemoryButtonProps) {
   const wide = props.wide === true
   const open = useMemoryOpen()
-  const { data } = useMemoryState()
+  const { data } = usePanelState().status
   const progress = useUpdateProgress()
   const notice = updateNotice(data?.latestVersion, data?.updateAvailable)
   const badge = updateBadge(notice, progress)

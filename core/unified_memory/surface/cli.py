@@ -129,6 +129,7 @@ def _add_system_parsers(sub: argparse._SubParsersAction) -> None:
     p_submit.set_defaults(fn=cmd_submit)
 
     p_status = sub.add_parser("status", help="show configuration and index health")
+    p_status.add_argument("--snapshot", action="store_true", help="read the existing index without scanning notes or rebuilding it")
     p_status.add_argument("--json", action="store_true", help="emit a machine-readable JSON envelope")
     p_status.set_defaults(fn=cmd_status)
 

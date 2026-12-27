@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased] — 面板 R2 优化
+
+### Performance
+
+- 修复面板关闭后仍持续轮询的问题；状态查询改为复用既有索引结果，避免缓存过期时逐篇读盘。
+
+### Verification
+
+- Vitest：47 个测试文件、977 项通过。
+- Python core：849 项通过、2 项跳过；setup tests：111 项通过。
+- Node tests：31 项通过；`typecheck`、build、JS/Python drift checks 均通过。
+
 ## [0.16.1] — 2026-12-24 — 适配 DSH 0.4.0-alpha.1
 
 ### Changed
