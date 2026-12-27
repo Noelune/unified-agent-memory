@@ -77,6 +77,9 @@ import { DISMISS_PATH, handleDismiss, parseDismissBody } from './route-dismiss.t
 import { STATS_PATH, buildStatsArgs, shapeStatsResult } from './route-stats.ts'
 import { UPDATE_PATH, applyUpdate } from './route-update.ts'
 import type { PluginManagerLike } from './route-update.ts'
+import {
+  SETTINGS_PATH, applySettingsPatch, buildSettingsPayload, parseSettingsBody,
+} from './route-settings.ts'
 import { startUpgradeReconcile, upgradeInfo } from './upgrade-boot.ts'
 import { catchupState, startMemoryCatchup } from './catchup-boot.ts'
 import type { PluginConfig } from './types.ts'
@@ -785,6 +788,65 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           sendJson(res, 200, await handleDoctor(cfg))
         } catch {
           sendJson(res, 500, { ok: false, status: 'unavailable', issues: [], counts: null })
+        }
+      })()
+    },
+  })
+  let settingsSaving = false
+  let settingsConfig = config
+  registerRoute({
+    kind: 'exact',
+    auth: 'anonymous',
+    path: SETTINGS_PATH,
+    handler(req, res) {
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        if (!guard(req, res, ['GET', 'HEAD'])) return
+        sendJson(res, 200, buildSettingsPayload(settingsConfig, { profile: hostProfile }))
+        return
+      }
+      if (!guardWrite(req, res, ['PUT'])) return
+      return (async () => {
+        let raw: string
+        try {
+          raw = await readBody(req, 16_384)
+        } catch {
+          sendJson(res, 413, { ok: false, error: 'body too large' })
+          return
+        }
+        const body = parseSettingsBody(raw)
+        if ('error' in body) {
+          sendJson(res, 400, body)
+          return
+        }
+        if (settingsSaving) {
+          sendJson(res, 409, { ok: false, error: '设置正在保存，请稍后重试' })
+          return
+        }
+        const patch = applySettingsPatch(settingsConfig, body)
+        if (!patch.ok) {
+          sendJson(res, 400, patch)
+          return
+        }
+        const nextEffective = resolveConfig(patch.config, { profile: hostProfile })
+        if (nextEffective.catchupMode === 'write' && resolveConfig(settingsConfig, { profile: hostProfile }).catchupMode !== 'write' && !body.confirmWrite) {
+          sendJson(res, 409, { ok: false, error: '请确认生命周期写入模式', field: 'catchupMode' })
+          return
+        }
+        const fiber = (ctx as unknown as { fiber?: { update?: (next: Record<string, unknown>) => unknown } }).fiber
+        if (!fiber || typeof fiber.update !== 'function') {
+          sendJson(res, 409, { ok: false, error: '宿主不支持插件配置写入' })
+          return
+        }
+        try {
+          settingsSaving = true
+          await Promise.resolve(fiber.update(patch.config))
+          settingsConfig = patch.config
+          clearStatsCache()
+          sendJson(res, 200, buildSettingsPayload(patch.config, { profile: hostProfile }))
+        } catch {
+          sendJson(res, 409, { ok: false, error: '宿主配置写入失败' })
+        } finally {
+          settingsSaving = false
         }
       })()
     },
