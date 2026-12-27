@@ -33,7 +33,7 @@ vi.mock('../src/utils.ts', async (importOriginal) => ({
 
 import { runCore } from '../src/utils.ts'
 
-const cfg: PluginConfig = { vaultPath: 'C:/tmp/vault', pythonPath: 'python', remoteEnabled: false }
+const cfg: PluginConfig = { vaultPath: 'C:/tmp/vault', pythonPath: 'python' }
 
 describe('DECIDE_PATH', () => {
   it('is the documented endpoint', () => {

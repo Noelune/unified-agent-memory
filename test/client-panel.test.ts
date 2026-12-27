@@ -65,6 +65,8 @@ describe('client panel rebuild', () => {
     const entry = read('src/client/index.ts')
     expect(entry).toContain("'shell.overlay'")
     expect(entry).toContain("'sidebar.footer.action'")
+    expect(entry).toContain("'settings.section'")
+    expect(entry).toContain("label: '记忆系统'")
     // The overlay layer is click-through, so the sheet's own cell must opt back
     // into pointer events or every click falls through to the app underneath.
     const css = read('src/client/styles.ts')
@@ -72,18 +74,25 @@ describe('client panel rebuild', () => {
       /pointer-events:\s*auto/,
     )
   })
+
+  it('does not document the retired remoteEnabled field in current docs', () => {
+    for (const path of ['docs/DESKTOP.md', 'docs/JSON-CONTRACT.md']) {
+      expect(read(path)).not.toContain('remoteEnabled')
+    }
+  })
 })
 
-// ── The badge: "可更新", and the click that installs ────────────────
+// ── The badge: "可更新", and the click that opens the panel ─────────
 //
 // No renderer here either, so what is pinned is the wiring that a component
-// test would otherwise catch: the label is drawn from `updateBadge`, the click
-// runs the install exactly when the badge says it installs, and the sheet's
-// progress is visible because the click also opens it.
+// test would otherwise catch: the label is drawn from `updateBadge`, while the
+// footer click only opens/closes the panel. Installation belongs to the explicit
+// action in the panel header.
 describe('sidebar update badge', () => {
   const panel = read('src/client/Panel.tsx')
   /** Strip comments: a mention in prose must not satisfy a wiring assertion. */
   const code = panel.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
+  const trigger = code.slice(code.indexOf('export function MemoryTrigger'))
 
   it('labels the trigger from updateBadge instead of the 6px dot alone', () => {
     expect(code).toContain('updateBadge(notice, progress)')
@@ -91,20 +100,23 @@ describe('sidebar update badge', () => {
     expect(code).toContain('dsh-memory-badge')
   })
 
-  it('runs the install on click, and only when the badge offers one', () => {
-    // The trap this guards: a badge that says "可更新" and only opens the panel
-    // is a lie in the shape of a button.
-    expect(code).toContain('if (badge.installs)')
-    expect(code).toContain('runUpdate()')
-    const click = /onClick:\s*function\s*\(\)\s*\{([\s\S]*?)\n    \}/.exec(code)?.[1] ?? ''
+  it('only opens or closes the panel from the footer trigger', () => {
+    const click = /onClick:\s*function\s*\(\)\s*\{([\s\S]*?)\n    \}/.exec(trigger)?.[1] ?? ''
     expect(click, 'click handler must be readable').not.toBe('')
     expect(click).toContain('setOpen(true)')
+    expect(click).toContain('setOpen(false)')
+    expect(click).not.toContain('runUpdate()')
   })
 
   it('prints the install phase under the console, not just the offer', () => {
     // "有新版本" left on screen after a failed install is the panel contradicting
     // what the user just watched happen.
     expect(code).toContain('updateLine(notice, progress)')
+  })
+
+  it('uses the phase-aware badge for the sidebar dot', () => {
+    expect(trigger).toContain('hasUpdate: badge.installs')
+    expect(trigger).not.toContain('hasUpdate: data?.updateAvailable === true')
   })
 
   it('styles the badge, and only widens the trigger in the row seat', () => {
@@ -114,5 +126,26 @@ describe('sidebar update badge', () => {
     expect(css).toMatch(/\.dsh-memory-badge\s*\{/)
     expect(css).toMatch(/\.dsh-memory-trigger\[data-wide="row"\]\s*\{[^}]*width:\s*auto/)
     expect(code).toContain('wide && badge.label !== null')
+  })
+})
+
+describe('conflict decisions', () => {
+  it('requires an explicit confirmation before writing a ruling', () => {
+    const console = read('src/client/Console.tsx')
+    expect(console).toContain('function ConflictConfirm')
+    expect(console).toContain("role: 'dialog'")
+    expect(console).toContain('这会移除当前记忆并写入来提交')
+    expect(console).toContain('onClick: function () { askRule(it.key, c.value) }')
+  })
+})
+
+describe('panel action states', () => {
+  it('offers a settings retry and guards save completion after unmount', () => {
+    const panel = read('src/client/Panel.tsx')
+    expect(panel).toContain('function retryLoad()')
+    expect(panel).toContain('onClick: retryLoad')
+    expect(panel).toContain('savingRef.current')
+    expect(panel).toContain('if (!aliveRef.current) return')
+    expect(panel).toContain('暂无可编辑的设置。')
   })
 })

@@ -20,7 +20,6 @@ export interface StatusPayload {
   vaultPath?: string
   pythonPath?: string
   corePath?: string
-  remoteEnabled?: boolean
   version?: string
   latestVersion?: string | null
   updateAvailable?: boolean | null
@@ -74,6 +73,29 @@ export interface SearchHit {
   doc: string
   title: string
   snippet: string
+}
+
+export interface ConflictSideDetail {
+  text?: string
+  recorded?: string
+  source?: string
+}
+
+export interface ConflictDetail {
+  doc?: string
+  new?: ConflictSideDetail
+  old?: ConflictSideDetail
+  change?: { prefix?: string; new?: string; old?: string; suffix?: string } | null
+  advice?: { choice?: string; why?: string } | null
+}
+
+export interface ConflictItem {
+  key: string
+  new: string
+  old: string
+  source: string
+  doc: string
+  detail?: ConflictDetail | null
 }
 
 /** One row of a governance view. */
@@ -171,4 +193,125 @@ export interface DoctorPayload {
   status: 'ok' | 'loading' | 'unavailable'
   issues: DoctorIssue[]
   counts: DoctorCounts | null
+}
+
+export const PANEL_TABS = ['inbox', 'search', 'health', 'stats'] as const
+
+export type PanelTab = (typeof PANEL_TABS)[number]
+
+export type ReadPhase = 'idle' | 'loading' | 'success' | 'empty' | 'error'
+
+export interface PanelError {
+  code: string
+  message: string
+  retryable: boolean
+}
+
+export interface ReadState<T> {
+  phase: ReadPhase
+  data: T | null
+  error: PanelError | null
+  requestedAt: number | null
+  receivedAt: number | null
+}
+
+export type MutationPhase = 'idle' | 'submitting' | 'succeeded' | 'failed'
+
+export interface MutationState {
+  phase: MutationPhase
+  error: PanelError | null
+  startedAt: number | null
+  finishedAt: number | null
+}
+
+export interface SearchPanelState {
+  draftQuery: string
+  submittedQuery: string
+  hybrid: boolean
+  results: ReadState<SearchHit[]>
+}
+
+export interface ConflictPanelState {
+  list: ReadState<ConflictItem[]>
+  decisions: Record<string, MutationState>
+}
+
+export type UpdatePhase = 'idle' | 'running' | 'installed' | 'current' | 'failed'
+
+export interface UpdateProgress {
+  phase: UpdatePhase
+  version: string | null
+  reason: string | null
+}
+
+export type RepairPhase =
+  | 'sending'
+  | 'sent'
+  | 'running'
+  | 'verifying'
+  | 'failed'
+  | 'mismatch'
+
+export interface RepairEntry {
+  phase: RepairPhase
+  startedAt: number
+  sessionId: string | null
+  note?: string
+  brief?: string
+}
+
+export interface PanelState {
+  shell: {
+    open: boolean
+    activeTab: PanelTab
+  }
+  status: ReadState<StatusPayload>
+  update: UpdateProgress
+  search: SearchPanelState
+  conflicts: ConflictPanelState
+  previews: Partial<Record<PreviewView, ReadState<PreviewData>>>
+  stats: ReadState<StatsData>
+  doctor: ReadState<DoctorPayload>
+  repairs: Record<string, RepairEntry>
+}
+
+export function createReadState<T>(): ReadState<T> {
+  return {
+    phase: 'idle',
+    data: null,
+    error: null,
+    requestedAt: null,
+    receivedAt: null,
+  }
+}
+
+export function createMutationState(): MutationState {
+  return {
+    phase: 'idle',
+    error: null,
+    startedAt: null,
+    finishedAt: null,
+  }
+}
+
+export function createPanelState(): PanelState {
+  return {
+    shell: { open: false, activeTab: 'inbox' },
+    status: createReadState<StatusPayload>(),
+    update: { phase: 'idle', version: null, reason: null },
+    search: {
+      draftQuery: '',
+      submittedQuery: '',
+      hybrid: false,
+      results: createReadState<SearchHit[]>(),
+    },
+    conflicts: {
+      list: createReadState<ConflictItem[]>(),
+      decisions: {},
+    },
+    previews: {},
+    stats: createReadState<StatsData>(),
+    doctor: createReadState<DoctorPayload>(),
+    repairs: {},
+  }
 }

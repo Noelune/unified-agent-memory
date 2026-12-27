@@ -50,6 +50,8 @@ import {
   healthSummary,
   highlightParts,
   openFailureText,
+  panelTabs,
+  panelSummary,
   searchFailureText,
   splitHealth,
   statKpis,
@@ -58,7 +60,7 @@ import {
   updateLine,
   updateNotice,
 } from '../src/client/view.ts'
-import type { PreviewData } from '../src/client/types.ts'
+import type { ConflictItem, DoctorPayload, ReadState, StatsData, StatusPayload } from '../src/client/types.ts'
 
 const CONSOLE = readFileSync(new URL('../src/client/Console.tsx', import.meta.url), 'utf8')
 const STYLES = readFileSync(new URL('../src/client/styles.ts', import.meta.url), 'utf8')
@@ -191,9 +193,11 @@ describe('console structure', () => {
     expect(CONSOLE_CODE).not.toMatch(/usePreview\(\s*'pending'\s*\)/)
     expect(CONSOLE_CODE).not.toMatch(/\bdismissItem\(/)
     expect(CONSOLE_CODE).not.toMatch(/\bacceptItem\(/)
-    // The health pane's conflict count is its own read; the figures' feed stays
-    // the single `useStats()` call (asserted below).
-    expect(CONSOLE_CODE).toMatch(/usePreview\(\s*'conflicts'\s*\)/)
+    // Health receives the same conflict feed as inbox; a second `usePreview`
+    // read would duplicate the request and let the badge disagree with health.
+    expect(CONSOLE_CODE).not.toMatch(/usePreview\(\s*'conflicts'\s*\)/)
+    expect((CONSOLE_CODE.match(/=\s*useConflicts\(\)/g) ?? []).length).toBe(1)
+    expect(CONSOLE_CODE).toMatch(/h\(HealthTab, \{ status: props\.status, conflicts: props\.conflicts \}\)/)
   })
 
   it('imports react api from deps only', () => {
@@ -328,6 +332,19 @@ describe('wiring: the search pane opens what it found', () => {
   })
 })
 
+describe('local async callbacks respect component lifetime', () => {
+  it('guards inbox, document, and clipboard callbacks after unmount', () => {
+    for (const name of ['InboxTab', 'SearchTab', 'CopyBrief']) {
+      const start = CONSOLE_CODE.indexOf(`function ${name}`)
+      const end = CONSOLE_CODE.indexOf('\nfunction ', start + 1)
+      const body = CONSOLE_CODE.slice(start, end < 0 ? CONSOLE_CODE.length : end)
+      expect(body, `${name} must be present`).toContain('const aliveRef = useRef(true)')
+      expect(body, `${name} must close its liveness guard`).toContain('aliveRef.current = false')
+      expect(body, `${name} must check liveness before applying async state`).toMatch(/if \(!?aliveRef\.current/)
+    }
+  })
+})
+
 describe('wiring: the stats pane answers before it draws', () => {
   function statsBody(): string {
     const at = CONSOLE_CODE.indexOf('function StatsTab(')
@@ -352,7 +369,8 @@ describe('wiring: the stats pane answers before it draws', () => {
   it('offers a retry when the feed failed, and says so while loading', () => {
     const body = statsBody()
     expect(body).toMatch(/props\.stats\.reload/)
-    expect(body).toMatch(/正在读取统计数据/)
+    expect(body).toMatch(/props\.stats\.status === 'loading'[\s\S]*h\(Skeleton, null\)/)
+    expect(body).not.toContain('正在读取统计数据')
   })
 })
 
@@ -367,6 +385,20 @@ describe('wiring: the health pane states a verdict', () => {
     const body = healthBody()
     expect(body).toMatch(/healthSummary\(rows\)/)
     expect(body).toMatch(/data-tone/)
+  })
+
+  it('uses the shared conflict feed and prevents duplicate doctor reloads', () => {
+    const body = healthBody()
+    expect(body).toMatch(/conflicts\.items === null \? null : conflicts\.items\.length/)
+    expect(body).toMatch(/disabled: doctor\.status === 'loading'/)
+  })
+
+  it('makes a failed repair retry send again instead of only clearing the card', () => {
+    const start = CONSOLE_CODE.indexOf("if (e.phase === 'failed')")
+    const end = CONSOLE_CODE.indexOf("if (e.phase === 'mismatch')", start)
+    const failed = CONSOLE_CODE.slice(start, end)
+    expect(failed).toMatch(/props\.repair\.send\(props\.finding\)/)
+    expect(failed).not.toMatch(/props\.repair\.clear\(code\)/)
   })
 
   it('splits counts from configuration instead of listing eight equal rows', () => {
@@ -385,7 +417,8 @@ describe('wiring: the pending count rides the queue it counts', () => {
     // travels as a view.ts constant: a second tab-id literal in the component is
     // banned by the test above ("the tab ids should be declared once, in view.ts").
     expect(CONSOLE_TABS).toContain(BADGE_TAB)
-    expect(CONSOLE_CODE).toMatch(/t\s*===\s*BADGE_TAB[\s\S]{0,160}dsh-memory-pill/)
+    expect(panelTabs(3).find((tab) => tab.id === BADGE_TAB)?.badge).toBe(3)
+    expect(CONSOLE_CODE).toMatch(/tab\.badge !== null && tab\.badge > 0[\s\S]{0,120}dsh-memory-pill/)
   })
 
   it('spells out the subject for a reader who arrives at the badge cold', () => {
@@ -484,7 +517,7 @@ describe('the pane asks one question', () => {
 
     const body = inboxBody()
     expect(body).toMatch(/CONFLICT_CHOICES/)
-    expect(body).toMatch(/rule\(it\.key, c\.value\)/)
+    expect(body).toMatch(/askRule\(it\.key, c\.value\)/)
   })
 
   it('names the question a scan source queued, not the machine', () => {
@@ -1498,11 +1531,11 @@ describe('wiring: MemorySheet renders the Console', () => {
 
 describe('wiring: the four tabs come from CONSOLE_TABS', () => {
   it('derives the tab strip from the constant instead of four literals', () => {
-    // The mutation to catch: replacing `CONSOLE_TABS.map(...)` with four
+    // The mutation to catch: replacing `panelTabs(...)` with four
     // hand-written buttons. That would still render four tabs and still pass
     // the value test on CONSOLE_TABS itself — the array would simply stop
     // driving anything.
-    expect(CONSOLE_CODE).toMatch(/CONSOLE_TABS\.map\(/)
+    expect(CONSOLE_CODE).toMatch(/panelTabs\(props\.waiting\)\.map\(/)
   })
 
   it('does not hardcode the tab list a second time', () => {
@@ -2088,3 +2121,64 @@ describe('contrast: light theme is covered, not just dark', () => {
   })
 })
 
+
+describe('panelSummary', () => {
+  function state<T>(phase: ReadState<T>['phase'], data: T | null): ReadState<T> {
+    return { phase, data, error: null, requestedAt: null, receivedAt: null }
+  }
+
+  const status: StatusPayload = {
+    index: { ok: true },
+    stats: { memories: 42, vectors: 39, pending: 3 },
+    recall: { mode: 'auto' },
+  }
+  const stats: StatsData = {
+    daily: [], access: [], types: [], importance: [], top: [],
+    span: { start: null, end: null },
+    totals: { memories: 42, vectors: 39, accesses: 128, inbox: 3 },
+  }
+  const conflict: ConflictItem = {
+    key: 'k', new: 'new', old: 'old', source: 'agent', doc: 'note.md',
+  }
+  const doctor: DoctorPayload = {
+    status: 'ok',
+    issues: [{ severity: 'warn', code: 'duplicate', message: 'duplicate', hint: 'fix' }],
+    counts: null,
+  }
+
+  it('prioritizes real conflict, library, health, and stats readings', () => {
+    const items = panelSummary({
+      status: state('success', status),
+      conflicts: state('success', [conflict]),
+      stats: state('success', stats),
+      doctor: state('success', doctor),
+    })
+    expect(items.map((item) => item.key)).toEqual(['attention', 'library', 'health', 'activity'])
+    expect(items[0].value).toBe('1 条')
+    expect(items[1].value).toBe('42')
+    expect(items[2].value).toBe('需处理')
+    expect(items[3].value).toBe('128')
+  })
+
+  it('keeps unread routes visibly unknown instead of inventing zeroes', () => {
+    const items = panelSummary({
+      status: state('loading', null),
+      conflicts: state('loading', null),
+      stats: state('idle', null),
+      doctor: state('idle', null),
+    })
+    expect(items.map((item) => item.value)).toEqual(['读取中', '读取中', '读取中', '读取中'])
+  })
+
+  it('does not show a stale status snapshot after the status read fails', () => {
+    const items = panelSummary({
+      status: state('error', status),
+      conflicts: state('idle', null),
+      stats: state('idle', null),
+      doctor: state('idle', null),
+    })
+    expect(items[1].value).toBe('不可用')
+    expect(items[1].value).not.toBe('42')
+    expect(items[2].value).toBe('不可用')
+  })
+})

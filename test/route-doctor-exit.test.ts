@@ -43,7 +43,7 @@ afterAll(() => {
 })
 
 function cfg(): PluginConfig {
-  return { pythonPath: 'python', corePath, vaultPath: '' } as unknown as PluginConfig
+  return { pythonPath: process.env.UAM_TEST_PYTHON ?? 'python', corePath, vaultPath: '' } as unknown as PluginConfig
 }
 
 describe('runCore keepOutputOnFailure', () => {

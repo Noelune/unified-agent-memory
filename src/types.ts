@@ -16,8 +16,6 @@ export interface PluginConfig {
   pythonPath: string
   /** Path to core/ directory for PYTHONPATH augmentation. */
   corePath: string
-  /** Whether the remote index server is enabled. */
-  remoteEnabled: boolean
   /** Lifecycle catchup mode; `check` makes DSH catchup read-only. */
   catchupMode: 'write' | 'check' | 'invalid'
   /**

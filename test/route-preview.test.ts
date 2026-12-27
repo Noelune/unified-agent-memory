@@ -12,7 +12,7 @@ import { runCore } from '../src/utils.ts'
 
 const cfg = {
   vaultPath: 'C:/tmp/vault', pythonPath: 'python',
-  corePath: 'C:/tmp/core', remoteEnabled: false,
+  corePath: 'C:/tmp/core',
 }
 
 describe('buildPreviewArgs', () => {

@@ -29,21 +29,22 @@
  * @module src/client/Console
  */
 
-import { h, useState } from '../deps.ts'
-import type { SearchHit, StatsPayload } from './types.ts'
+import { h, useEffect, useRef, useState } from '../deps.ts'
+import type { HTMLAttributes } from '../deps.ts'
+import type { SearchHit } from './types.ts'
 import {
-  decideConflict, loadDoc,
-  useConflicts, useDoctor, usePreview, useRepair, useSearch, useStats,
+  decideConflict, loadDoc, setActiveTab, setSearchDraft, setSearchHybrid, usePanelState,
+  useConflicts, useDoctor, useRepair, useSearch, useStats,
 } from './store.ts'
 import type { RepairApi, RepairEntry } from './store.ts'
 import {
   BreakdownDonut, CalendarHeatmap, GrowthChart, TopBars,
 } from './Figures.tsx'
 import {
-  BADGE_TAB, COMMAND_NOTE, CONFLICT_ADVICE_LABEL, CONFLICT_CHOICES, CONFLICT_EMPTY,
+  COMMAND_NOTE, CONFLICT_ADVICE_LABEL, CONFLICT_CHOICES, CONFLICT_EMPTY,
   CONFLICT_INCOMING_LABEL, CONFLICT_LEAD, CONFLICT_NOW_LABEL, CONFLICT_RULES_NOTE,
   conflictSourceHint,
-  CONSOLE_TABS, SEVERITY_LABEL, TAB_LABEL,
+  CONSOLE_TABS, panelTabs, SEVERITY_LABEL, TAB_LABEL,
   conflictSides, decideOutcomeText, decideReasonText,
   healthFindings, healthRows, healthSummary, highlightParts,
   issueTitle, openFailureText, rowFindings, searchFailureText, splitHealth, statKpis,
@@ -96,7 +97,7 @@ const TAB_PANE: Record<TabId, PaneOf> = {
   inbox: function InboxPane(props) { return h(InboxTab, { conflicts: props.conflicts }) },
   search: function SearchPane() { return h(SearchTab, null) },
   health: function HealthPane(props) {
-    return h(HealthTab, { status: props.status, stats: props.stats })
+    return h(HealthTab, { status: props.status, conflicts: props.conflicts })
   },
   stats: function StatsPane(props) {
     return h(StatsTab, { stats: props.stats })
@@ -137,10 +138,11 @@ type Child = ReturnType<typeof h> | string | number | boolean | null | undefined
 
 // ── Primitives ──────────────────────────────────────────────────────
 
-/** Tab strip. The open-question count rides on `BADGE_TAB` only — see view.ts. */
+/** Tab strip. The open-question count is supplied by `panelTabs` — see view.ts. */
 function TabBar(props: { active: TabId; onPick: (t: TabId) => void; waiting: number }): Child {
   return h('div', { className: 'dsh-memory-tabs' },
-    ...CONSOLE_TABS.map(function (t: TabId) {
+    ...panelTabs(props.waiting).map(function (tab) {
+      const t = tab.id
       return h('button', {
         key: t,
         type: 'button',
@@ -156,7 +158,7 @@ function TabBar(props: { active: TabId; onPick: (t: TabId) => void; waiting: num
         // queue — so the digit and the list it counts are one thing. `title`
         // still spells the subject out for a reader who arrives at the badge
         // cold, because 「需要你裁决」 says who decides but not what.
-        t === BADGE_TAB && props.waiting > 0
+        tab.badge !== null && tab.badge > 0
           ? h('span', { className: 'dsh-memory-pill', title: String(props.waiting) + ' 条需要你裁决' },
               String(props.waiting))
           : null,
@@ -307,9 +309,17 @@ function factLine(side: ConflictSide): Child {
 
 function InboxTab(props: { conflicts: ConflictsFeed }): Child {
   const conflicts = props.conflicts
+  const aliveRef = useRef(true)
   const [refusal, setRefusal] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [ruling, setRuling] = useState<string | null>(null)
+  const decisions = usePanelState().conflicts.decisions
+  const ruling = Object.keys(decisions).find(function (key) { return decisions[key].phase === 'submitting' })
+  const [confirming, setConfirming] = useState<{ key: string; choice: string } | null>(null)
+
+  useEffect(function () {
+    aliveRef.current = true
+    return function () { aliveRef.current = false }
+  }, [])
 
   const rows = conflicts.items ?? []
 
@@ -320,19 +330,23 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
   }
 
   function rule(key: string, choice: string): void {
-    setRuling(key)
+    if (ruling) return
     setRefusal(null)
     setNotice(null)
     decideConflict(key, choice).then(function (r) {
-      setRuling(null)
+      if (!aliveRef.current) return
       if (!r.ok) {
         setRefusal(decideReasonText(r.reason))
-        conflicts.reload()
+        if (r.reason === 'not-found') conflicts.reload()
         return
       }
       done(decideOutcomeText({ applied: r.applied, target: r.target, choice }))
       conflicts.reload()
     })
+  }
+
+  function askRule(key: string, choice: string): void {
+    setConfirming({ key, choice })
   }
 
   // Three states drawn from the same `null`, kept apart on purpose: still
@@ -397,16 +411,75 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
                       key: c.value,
                       type: 'button',
                       className: suggested ? 'dsh-memory-action dsh-memory-action-suggested' : 'dsh-memory-action',
-                      disabled: busy,
+                  disabled: Boolean(ruling),
                       title: c.hint,
-                      onClick: function () { rule(it.key, c.value) },
+                        onClick: function () { askRule(it.key, c.value) },
                     }, busy ? '处理中…' : (suggested ? c.label + '（Agent 建议）' : c.label))
                   }),
                 ),
+                confirming?.key === it.key
+                  ? h(ConflictConfirm, {
+                      choice: confirming.choice,
+                      doc: sides.doc,
+                      onCancel: function () { setConfirming(null) },
+                      onConfirm: function () {
+                        const choice = confirming.choice
+                        setConfirming(null)
+                        rule(it.key, choice)
+                      },
+                    })
+                  : null,
                 h('div', { className: 'dsh-memory-rulenote' }, CONFLICT_RULES_NOTE),
               )
             })),
         ),
+  )
+}
+
+function ConflictConfirm(props: {
+  choice: string
+  doc: string
+  onCancel: () => void
+  onConfirm: () => void
+}): Child {
+  const cancelRef = useRef<HTMLButtonElement | null>(null)
+  const choice = CONFLICT_CHOICES.find(function (item) { return item.value === props.choice })
+  useEffect(function () {
+    cancelRef.current?.focus()
+  }, [])
+  const dialogProps: HTMLAttributes<HTMLDivElement> = {
+    className: 'dsh-memory-confirm',
+    role: 'dialog',
+    'aria-label': '确认裁决',
+    onKeyDown: function (event) {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      props.onCancel()
+    },
+  }
+  return h('div', dialogProps,
+    h('p', { className: 'dsh-memory-confirm-target' }, '确认对「' + props.doc + '」执行“' + (choice?.label ?? props.choice) + '”？'),
+    h('p', { className: 'dsh-memory-confirm-note' },
+      props.choice === '用新'
+        ? '这会移除当前记忆并写入来提交，不能在面板内撤回。'
+        : props.choice === '保留旧'
+          ? '当前记忆会保留，来提交会被标记为不采用。'
+          : '当前记忆和来提交都会保留，之后可能同时参与召回。',
+    ),
+    h('div', { className: 'dsh-memory-confirm-row' },
+      h('button', {
+        ref: cancelRef,
+        type: 'button',
+        className: 'dsh-memory-act',
+        onClick: props.onCancel,
+      }, '取消'),
+      h('button', {
+        type: 'button',
+        className: 'dsh-memory-act dsh-memory-act-primary',
+        onClick: props.onConfirm,
+      }, '确认' + (choice?.label ?? '裁决')),
+    ),
   )
 }
 
@@ -426,33 +499,47 @@ function InboxTab(props: { conflicts: ConflictsFeed }): Child {
  * not re-hit the core.
  */
 function SearchTab(): Child {
-  const [query, setQuery] = useState('')
-  const [hybrid, setHybrid] = useState(false)
+  const { draftQuery: query, hybrid, submittedQuery } = usePanelState().search
+  const aliveRef = useRef(true)
+  const docRequest = useRef(0)
   const [openName, setOpenName] = useState<string | null>(null)
   const [docs, setDocs] = useState<Record<string, { body: string | null; path: string | null }>>({})
   const [docError, setDocError] = useState<string | null>(null)
   const [docBusy, setDocBusy] = useState(false)
   const search = useSearch()
 
+  useEffect(function () {
+    aliveRef.current = true
+    return function () {
+      aliveRef.current = false
+      docRequest.current += 1
+    }
+  }, [])
+
   function submit(): void {
     const q = query.trim()
-    if (q) search.run(q, hybrid)
+    if (!q) return
+    docRequest.current += 1
+    setOpenName(null)
+    setDocBusy(false)
+    setDocError(null)
+    search.run(q, hybrid)
   }
 
   function toggle(name: string): void {
+    const request = ++docRequest.current
+    setDocBusy(false)
     if (openName === name) { setOpenName(null); return }
     setOpenName(name)
     setDocError(null)
-    if (docs[name] !== undefined) return
+    if (Object.hasOwn(docs, name)) return
     setDocBusy(true)
     loadDoc(name).then(function (r) {
+      if (!aliveRef.current || request !== docRequest.current) return
       setDocBusy(false)
       if (!r.ok) { setDocError(openFailureText(r.reason)); return }
       setDocs(function (prev) {
-        const next: Record<string, { body: string | null; path: string | null }> = {}
-        for (const k of Object.keys(prev)) next[k] = prev[k]
-        next[name] = { body: r.body, path: r.path }
-        return next
+        return { ...prev, [name]: { body: r.body, path: r.path } }
       })
     })
   }
@@ -466,7 +553,7 @@ function SearchTab(): Child {
         placeholder: '搜索记忆库…',
         'aria-label': '搜索记忆库',
         onInput: function (e: { target?: { value?: string } }) {
-          setQuery(String(e.target?.value ?? ''))
+          setSearchDraft(String(e.target?.value ?? ''))
         },
         onKeyDown: function (e: { key?: string }) { if (e.key === 'Enter') submit() },
       }),
@@ -475,7 +562,7 @@ function SearchTab(): Child {
         className: 'dsh-memory-toggle',
         'data-on': hybrid ? 'true' : 'false',
         'aria-pressed': hybrid ? 'true' : 'false',
-        onClick: function () { setHybrid(!hybrid) },
+        onClick: function () { setSearchHybrid(!hybrid) },
       }, 'hybrid'),
     ),
     h('div', { className: 'dsh-memory-card dsh-memory-card-lead' },
@@ -484,7 +571,9 @@ function SearchTab(): Child {
         h('b', null, hybrid ? 'hybrid' : 'local'),
         h('span', { className: 'dsh-memory-cardcount' },
           String(search.results.length) + ' hits')),
-      search.busy
+      !submittedQuery
+        ? h(Empty, { title: '输入关键词，按回车搜索' })
+        : search.busy
         ? h(Skeleton, null)
         : search.error
           ? h(Failure, {
@@ -496,11 +585,11 @@ function SearchTab(): Child {
             : h('div', { className: 'dsh-memory-rows' },
                 ...search.results.map(function (r: SearchHit) {
                   const open = openName === r.doc
-                  const doc = docs[r.doc]
+                const doc = Object.hasOwn(docs, r.doc) ? docs[r.doc] : undefined
                   return h(Hit, {
                     key: r.doc,
                     hit: r,
-                    query: query.trim(),
+                  query: submittedQuery,
                     open,
                     loading: open && docBusy && doc === undefined,
                     body: doc?.body ?? null,
@@ -528,18 +617,18 @@ function SearchTab(): Child {
  *   - the config rows (index / recall / prefix / version) as label→value pairs,
  *     which is what they are.
  *
- * The conflict count is a second read (`conflicts` view) fired when this pane
- * mounts — not on every panel open, since it costs a core call and the answer
- * only matters to someone already asking about health. `null` means "could not
- * be read", which renders as "—" and is deliberately not 0.
+ * The conflict count comes from the console root's shared `useConflicts()` feed,
+ * so the badge, inbox rows and this health metric cannot disagree or duplicate
+ * the same route request. `null` means "could not be read", which renders as
+ * "—" and is deliberately not 0.
  */
-function HealthTab(props: { status: ConsoleStatus | null; stats: StatsPayload }): Child {
-  const conflicts = usePreview('conflicts')
+function HealthTab(props: { status: ConsoleStatus | null; conflicts: ConflictsFeed }): Child {
+  const conflicts = props.conflicts
   const doctor = useDoctor()
   const rows = healthRows({
     stats: props.status?.stats ?? null,
     indexOk: props.status?.index?.ok ?? null,
-    conflicts: conflicts.data && conflicts.data.status === 'ok' ? conflicts.data.count : null,
+    conflicts: conflicts.items === null ? null : conflicts.items.length,
     recallMode: props.status?.recall?.mode ?? null,
     agentName: props.status?.agentName ?? null,
     agentSource: props.status?.agentSource ?? null,
@@ -596,6 +685,7 @@ function HealthTab(props: { status: ConsoleStatus | null; stats: StatsPayload })
         type: 'button',
         className: 'dsh-memory-health-retry',
         title: '重新跑一次体检',
+        disabled: doctor.status === 'loading',
         onClick: doctor.reload,
       }, doctor.status === 'loading' ? '体检中…' : '重新体检'),
     ),
@@ -644,8 +734,15 @@ function HealthTab(props: { status: ConsoleStatus | null; stats: StatsPayload })
     h('div', { className: 'dsh-memory-card' },
       h('div', { className: 'dsh-memory-cardhead' },
         '运行与配置',
-        conflicts.busy ? h('span', { className: 'dsh-memory-cardcount' }, '读取中…') : null,
+        conflicts.busy
+          ? h('span', { className: 'dsh-memory-cardcount' }, '读取中…')
+          : conflicts.error
+            ? h('span', { className: 'dsh-memory-cardcount' }, '读取失败')
+            : null,
       ),
+      conflicts.error
+        ? h(Failure, { text: '冲突队列读不到，无法确认待裁决数量', onRetry: conflicts.reload })
+        : null,
       h('div', { className: 'dsh-memory-rows' },
         ...groups.settings.map(function (r) {
           return h('div', {
@@ -740,7 +837,12 @@ function FindingCard(props: { finding: HealthFinding; repair: RepairApi }): Chil
  * rather than to a button that silently does nothing.
  */
 function CopyBrief(props: { text: string }): Child {
+  const aliveRef = useRef(true)
   const [state, setState] = useState<'idle' | 'done' | 'manual'>('idle')
+  useEffect(function () {
+    aliveRef.current = true
+    return function () { aliveRef.current = false }
+  }, [])
   if (state === 'manual') return h('pre', { className: 'dsh-memory-brief' }, props.text)
 
   // Built through a local on purpose. `Child` is a union that includes
@@ -755,8 +857,8 @@ function CopyBrief(props: { text: string }): Child {
       const clip = typeof navigator === 'undefined' ? undefined : navigator.clipboard
       if (!clip || typeof clip.writeText !== 'function') { setState('manual'); return }
       clip.writeText(props.text).then(
-        function () { setState('done') },
-        function () { setState('manual') },
+        function () { if (aliveRef.current) setState('done') },
+        function () { if (aliveRef.current) setState('manual') },
       )
     },
   }, state === 'done' ? '已复制' : '复制任务包')
@@ -785,7 +887,7 @@ function RepairStatus(props: { entry: RepairEntry; finding: HealthFinding; repai
       h('button', {
         type: 'button',
         className: 'dsh-memory-act',
-        onClick: function () { props.repair.clear(code) },
+        onClick: function () { props.repair.send(props.finding) },
       }, '重试'),
       // The last thing that still works when the host cannot be driven from
       // here — and the only thing that works at all for a finding whose fix is
@@ -842,12 +944,12 @@ function StatsTab(props: { stats: StatsFeed }): Child {
 
   if (!data) {
     return h('div', { className: 'dsh-memory-pane' },
-      h(Failure, {
-        text: props.stats.status === 'loading'
-          ? '正在读取统计数据…'
-          : '统计数据读取失败，记忆核心暂不可用',
-        onRetry: props.stats.status === 'error' ? props.stats.reload : undefined,
-      }),
+      props.stats.status === 'loading'
+        ? h(Skeleton, null)
+        : h(Failure, {
+            text: '统计数据读取失败，记忆核心暂不可用',
+            onRetry: props.stats.status === 'error' ? props.stats.reload : undefined,
+          }),
     )
   }
 
@@ -875,7 +977,8 @@ function StatsTab(props: { stats: StatsFeed }): Child {
 
 /** The four-pane console. Every pane reads the payload the caller already holds. */
 export function Console(props: { status?: ConsoleStatus | null }): Child {
-  const [active, setActive] = useState<TabId>(CONSOLE_TABS[0])
+  const panel = usePanelState()
+  const active = panel.shell.activeTab
   const status = props.status ?? null
   const stats = useStats()
   const conflicts = useConflicts()
@@ -883,7 +986,7 @@ export function Console(props: { status?: ConsoleStatus | null }): Child {
   const Pane = TAB_PANE[active]
 
   return h('div', { className: 'dsh-memory-console' },
-    h(TabBar, { active, onPick: setActive, waiting }),
+    h(TabBar, { active, onPick: setActiveTab, waiting }),
     h(Pane, { status, stats, conflicts }),
   )
 }

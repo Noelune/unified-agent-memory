@@ -33,7 +33,6 @@ function cfg(overrides: Partial<PluginConfig> = {}): PluginConfig {
     vaultPath: '',
     pythonPath: 'python',
     corePath: '',
-    remoteEnabled: false,
     agentName: 'dsh-desktop',
     ...overrides,
   }

@@ -44,7 +44,7 @@ test('client factory exports the Cordis plugin shape, not just side effects', ()
 })
 
 test('client half mounts through the slots service, not the global DOM', () => {
-  // The two seats the plugin occupies. Renaming either id in
+  // The slots the plugin occupies. Renaming any id in
   // src/client/index.ts without updating the contract drops the UI silently.
   assert.match(client, /sidebar\.footer\.action/)
   assert.match(client, /shell\.overlay/)
@@ -54,7 +54,7 @@ test('client half mounts through the slots service, not the global DOM', () => {
 
 // ── Client bundle: executed, not just pattern-matched ──────────────
 
-test('client bundle runs in a ModuleLoader harness and mounts both slots', async () => {
+test('client bundle runs in a ModuleLoader harness and mounts all slots', async () => {
   // Pattern-matching the bundle proves it *contains* the right strings; this
   // proves the harness can actually evaluate it and that `apply()` reaches the
   // `slots` service. A DSH update that changes the client-plugin contract
@@ -101,9 +101,15 @@ test('client bundle runs in a ModuleLoader harness and mounts both slots', async
   }
   mod.apply({ slots })
 
-  assert.deepEqual(mounted.map((m) => m.slot), ['sidebar.footer.action', 'shell.overlay'])
+  assert.deepEqual(mounted.map((m) => m.slot), [
+    'sidebar.footer.action', 'shell.overlay', 'settings.section',
+  ])
   assert.deepEqual(mounted.map((m) => m.id),
-    ['dsh-unified-agent-memory', 'dsh-unified-agent-memory-sheet'])
+    [
+      'dsh-unified-agent-memory',
+      'dsh-unified-agent-memory-sheet',
+      'dsh-unified-agent-memory-settings',
+    ])
   for (const seat of mounted) {
     assert.equal(seat.name, seat.slot, 'register() must target the slot it was injected into')
     assert.equal(typeof seat.component, 'function', `${seat.slot} needs a React component`)

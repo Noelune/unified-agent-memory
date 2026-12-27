@@ -546,9 +546,7 @@ else:
 | `conflicts` | 该提交里有事实与记忆冲突。**不晋升、也不归档**：冲突需要人先裁决，把文件移进 `已处理/` 会让「等你裁决」和「已处理」看起来一样。冲突条目此时已进入 §5.3.2 的队列，所以什么都没丢 |
 | `changed` | 审核读取源之后、加锁写入之前文件被编辑/替换（指纹不再匹配）：不晋升旧内容、不归档，保留源文件供重新审核 |
 
-> 待晋升清单（`情境信息/待晋升.md`）在原有 `<!-- sources: [...] -->` 与可见行之外，附带一行 `<!-- review-meta: {...} -->`：记录审核时实际读取字节的 sha256 与 `conflicted_sources`。`apply_pending` 在锁内按指纹核对源文件、排除过期条目与归档资格，并对仍有未裁决冲突的源保留归档；无元数据的旧清单或损坏的元数据仍可读取/预览，但执行会拒绝并提示重新审核。
->
-> 清单行以 `｜内容:` 后的全部文本为事实。此前的字段若含 `｜`，该行以 `v2 分类:` 开头，前置字段中的 `&`、`｜` 分别写作 `&amp;`、`&#65372;`。含此类行的清单使用 `review-meta-v2` 代替 `review-meta`，让不能读取这些行的旧版拒绝执行。旧清单若在被取代的文本中含 `｜内容:` 等歧义分隔符，请重新运行 `--review`。
+> 待晋升清单（`情境信息/待晋升.md`）在原有 `<!-- sources: [...] -->` 与可见行之外，附带一行 `<!-- review-meta: {...} -->`：记录审核时实际读取字节的 sha256 与 `conflicted_sources`。`apply_pending` 在锁内按指纹核对源文件、排除过期条目与归档资格，并对仍有未裁决冲突的源保留归档；旧清单或损坏的元数据仍可读取/预览，但执行会拒绝并提示重新审核。
 
 ### 5.3.2 `memory decide <key> <choice> --json` — 对一条冲突下判断
 
@@ -759,7 +757,6 @@ else:
 | `vaultPath` | string | 未配置时为 `"(not set)"` |
 | `pythonPath` | string | 解释器路径 |
 | `corePath` | string | 核心包路径 |
-| `remoteEnabled` | boolean | 是否启用远端索引 |
 | `agentName` | string | 本运行时的提交前缀；同机多端共用一个 vault 时以此区分 |
 | `agentSource` | `"config"\|"env"\|"profile"\|"fallback"` | 前缀来源。`profile` 来自宿主的 `profileContext`（手工启动时也可由 `DSH_PROFILE` 环境变量提供）；`fallback` 表示宿主没有发布 profile、也没配 `agentName`，两端会写成同一个前缀——属可见的告警状态 |
 | `recall` | `{"mode":"auto"\|"always"\|"off","limit":number,"maxChars":number,"minQueryChars":number,"timeoutMs":number,"instructions":boolean}` | `agent/pre-step` 自动召回的**生效值**（不是默认值）。发布它的理由：`off`、没命中话题、core 坏掉，从外部看都是「这一轮没有召回」，只有把模式发出来才能区分 |

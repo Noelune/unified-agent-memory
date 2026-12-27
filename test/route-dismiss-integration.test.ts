@@ -77,7 +77,7 @@ describe('POST /dismiss against the real Python core', () => {
     vault = mkdtempSync(join(tmpdir(), 'dsh-dismiss-argv-'))
     inbox = join(vault, '50-Agent-Context', 'Agent提交区')
     mkdirSync(inbox, { recursive: true })
-    cfg = { vaultPath: vault, pythonPath, corePath: CORE_PATH, remoteEnabled: false }
+    cfg = { vaultPath: vault, pythonPath, corePath: CORE_PATH }
   })
 
   afterAll(() => {
