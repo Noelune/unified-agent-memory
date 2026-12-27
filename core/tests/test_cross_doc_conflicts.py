@@ -50,6 +50,32 @@ class CrossDocConflictTests(unittest.TestCase):
             )
         )
 
+    def test_final_lexical_search_failure_blocks_promotion(self) -> None:
+        from unittest.mock import patch
+
+        rules = canonical_path(self.vault, "rules")
+        rules.write_text(read_maybe(rules) + "\n" + OLD_LINE, encoding="utf-8")
+        fact = "同步端口为 9443"
+        source = "tester-20260101-01.md"
+        _submit(self.vault, source, fact)
+        failure = OSError("lexical search unavailable")
+        with patch("unified_memory.app.govern.review.lexical_search", side_effect=failure) as search:
+            try:
+                result = promoter.review(self.vault, verbose=False)
+            except RuntimeError as error:
+                self.assertIs(error.__cause__, failure)
+            else:
+                promoter.write_pending_list(self.vault, result)
+                promoter.apply_pending(self.vault, verbose=False)
+
+        search.assert_called()
+        self.assertEqual(read_conflicts(self.vault), [])
+        self.assertFalse(
+            fact in read_maybe(canonical_path(self.vault, "env")),
+            f"Promoted {fact} despite failed cross-document search",
+        )
+        self.assertTrue((canonical_dir(self.vault) / "Agent提交区" / source).exists())
+
     def test_same_sentence_in_another_note_is_not_a_conflict(self) -> None:
         rules = canonical_path(self.vault, "rules")
         rules.write_text(
@@ -191,6 +217,232 @@ class GovernanceFailureRecoveryTests(unittest.TestCase):
         again = decide_mod.decide(self.vault, entry, "用新")
         self.assertFalse(again["ok"])
         self.assertEqual(again["reason"], "not-found")
+
+    def _record_only_notes(self):
+        return {
+            path: path.read_bytes() if path.exists() else None
+            for path in (self.rules, self.env)
+        }
+
+    def _seed_record_only(self):
+        from unified_memory.domain.conflict import entry_key
+
+        entry = self._seed_rules_and_queue()
+        self.source = canonical_dir(self.vault) / "Agent提交区" / entry["来源"]
+        self.submitted = self.source.read_bytes()
+        return entry_key(entry), self._record_only_notes()
+
+    def _decide_by_key(self, key, choice):
+        import json
+        from unified_memory.app.govern.commands import cmd_decide
+
+        return json.loads(cmd_decide(str(self.vault), key, choice, as_json=True))["data"]
+
+    def _interrupt_record_only(self, operation):
+        from unittest.mock import patch
+        from unified_memory.app.govern import decide as decide_mod
+
+        key, notes = self._seed_record_only()
+        original = getattr(decide_mod, operation)
+
+        def interrupt_after_write(*args, **kwargs):
+            original(*args, **kwargs)
+            raise OSError(f"interrupted after {operation}")
+
+        with patch.object(decide_mod, operation, side_effect=interrupt_after_write):
+            with self.assertRaisesRegex(OSError, f"interrupted after {operation}"):
+                self._decide_by_key(key, "保留旧")
+
+        log = read_maybe(situation_dir(self.vault) / "事实冲突已裁决.md")
+        self.assertEqual(log.count("｜裁决：保留旧｜"), 1)
+        self.assertEqual(self._record_only_notes(), notes)
+        return key, notes
+
+    def _assert_record_only_effects(self, choice, stage):
+        from unified_memory.infra.store import audit_rows
+
+        log = read_maybe(situation_dir(self.vault) / "事实冲突已裁决.md")
+        logged = stage != "prepared"
+        self.assertEqual(log.count("｜裁决："), int(logged))
+        self.assertEqual(log.count(f"｜裁决：{choice}｜"), int(logged))
+        self.assertEqual(len(read_conflicts(self.vault)), int(stage in ("prepared", "logged")))
+        archive = self.source.parent / "已处理"
+        copies = list(archive.glob(f"{self.source.stem}*.md"))
+        if stage in ("archived", "audited"):
+            self.assertFalse(self.source.exists())
+            self.assertEqual(copies, [archive / self.source.name])
+            self.assertEqual(copies[0].read_bytes(), self.submitted)
+        else:
+            self.assertEqual(copies, [])
+            self.assertEqual(self.source.read_bytes(), self.submitted)
+        actions = [row["action"] for row in audit_rows(self.vault) if row["action"].startswith("decide:")]
+        self.assertEqual(actions, [f"decide:{choice}"] if stage == "audited" else [])
+
+    def _assert_record_only_resumes(self, key, notes, choice="保留旧"):
+        from unified_memory.app.govern import decision_tx
+
+        result = self._decide_by_key(key, choice)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["applied"])
+        self._assert_record_only_effects(choice, "audited")
+        self.assertFalse(decision_tx.record_path(self.vault, key).exists())
+        self.assertEqual(self._record_only_notes(), notes)
+
+        duplicate = self._decide_by_key(key, choice)
+        self.assertFalse(duplicate["ok"], duplicate)
+        self.assertEqual(duplicate["reason"], "not-found")
+        self._assert_record_only_effects(choice, "audited")
+        self.assertFalse(decision_tx.record_path(self.vault, key).exists())
+        self.assertEqual(self._record_only_notes(), notes)
+
+    def test_record_only_does_not_match_old_value_prefix(self):
+        from unified_memory.app.govern.queue import record_adjudication
+        from unified_memory.domain.conflict import entry_key
+
+        entry = self._seed_rules_and_queue()
+        previous = {**entry, "旧": entry["旧"] + "0"}
+        record_adjudication(self.vault, previous, "保留旧")
+
+        result = self._decide_by_key(entry_key(entry), "保留旧")
+        self.assertTrue(result["ok"], result)
+        log = read_maybe(situation_dir(self.vault) / "事实冲突已裁决.md")
+        rulings = [line.partition("｜裁决：")[2] for line in log.splitlines() if "｜裁决：" in line]
+        self.assertEqual(rulings, [
+            f"保留旧｜新：{entry['新']}｜旧：{previous['旧']}",
+            f"保留旧｜新：{entry['新']}｜旧：{entry['旧']}",
+        ])
+
+    def test_record_only_resumes_after_adjudication_write(self):
+        key, notes = self._interrupt_record_only("record_adjudication")
+        self.assertEqual(len(read_conflicts(self.vault)), 1)
+        self._assert_record_only_resumes(key, notes)
+
+    def test_record_only_resumes_by_key_after_dequeue(self):
+        key, notes = self._interrupt_record_only("remove_conflict")
+        self.assertEqual(read_conflicts(self.vault), [])
+        self._assert_record_only_resumes(key, notes)
+
+    def test_record_only_resumes_after_archive(self):
+        key, notes = self._interrupt_record_only("archive_settled_source")
+        self._assert_record_only_effects("保留旧", "archived")
+        self._assert_record_only_resumes(key, notes)
+
+    def test_record_only_resumes_after_audit(self):
+        key, notes = self._interrupt_record_only("_record_decision_audit")
+        self._assert_record_only_effects("保留旧", "audited")
+        self._assert_record_only_resumes(key, notes)
+
+    def _check_record_only_stage_save(self, stage, timing):
+        from unittest.mock import patch
+        from unified_memory.app.govern import decision_tx
+
+        key, notes = self._seed_record_only()
+        stages = ("prepared", "logged", "dequeued", "archived", "audited")
+        save = decision_tx.save_decision
+        message = f"interrupted {timing} saving {stage}"
+
+        def interrupt_save(vault, tx):
+            if tx["stage"] != stage:
+                return save(vault, tx)
+            if timing == "after":
+                save(vault, tx)
+            raise OSError(message)
+
+        with patch.object(decision_tx, "save_decision", side_effect=interrupt_save):
+            with self.assertRaisesRegex(OSError, message):
+                self._decide_by_key(key, "跳过")
+
+        saved_index = stages.index(stage) - int(timing == "before")
+        pending = decision_tx.load_decision(self.vault, key)
+        if saved_index < 0:
+            self.assertFalse(decision_tx.record_path(self.vault, key).exists())
+        else:
+            self.assertIsNotNone(pending)
+            self.assertEqual(pending["stage"], stages[saved_index])
+            self.assertEqual(pending["choice"], "跳过")
+        self.assertEqual(self._record_only_notes(), notes)
+        self._assert_record_only_effects("跳过", stage)
+        self._assert_record_only_resumes(key, notes, "跳过")
+
+    def test_record_only_before_prepared_save(self):
+        self._check_record_only_stage_save("prepared", "before")
+
+    def test_record_only_after_prepared_save(self):
+        self._check_record_only_stage_save("prepared", "after")
+
+    def test_record_only_before_logged_save(self):
+        self._check_record_only_stage_save("logged", "before")
+
+    def test_record_only_after_logged_save(self):
+        self._check_record_only_stage_save("logged", "after")
+
+    def test_record_only_before_dequeued_save(self):
+        self._check_record_only_stage_save("dequeued", "before")
+
+    def test_record_only_after_dequeued_save(self):
+        self._check_record_only_stage_save("dequeued", "after")
+
+    def test_record_only_before_archived_save(self):
+        self._check_record_only_stage_save("archived", "before")
+
+    def test_record_only_after_archived_save(self):
+        self._check_record_only_stage_save("archived", "after")
+
+    def test_record_only_before_audited_save(self):
+        self._check_record_only_stage_save("audited", "before")
+
+    def test_record_only_after_audited_save(self):
+        self._check_record_only_stage_save("audited", "after")
+
+    def test_pending_record_only_blocks_replace_before_dequeue(self):
+        from unified_memory.app.govern import decision_tx
+
+        key, notes = self._interrupt_record_only("record_adjudication")
+        pending = decision_tx.load_decision(self.vault, key)
+        queued = read_conflicts(self.vault)
+        log_path = situation_dir(self.vault) / "事实冲突已裁决.md"
+        log_before = log_path.read_bytes()
+
+        refused = self._decide_by_key(key, "用新")
+        self.assertFalse(refused["ok"], refused)
+        self.assertEqual(refused["reason"], "in-progress")
+        self.assertIsNotNone(pending)
+        self.assertEqual(decision_tx.load_decision(self.vault, key), pending)
+        self.assertEqual(read_conflicts(self.vault), queued)
+        self.assertEqual(log_path.read_bytes(), log_before)
+        self.assertEqual(self._record_only_notes(), notes)
+        self._assert_record_only_resumes(key, notes)
+
+    def test_pending_replace_blocks_record_only_before_dequeue(self):
+        from unittest.mock import patch
+        from unified_memory.app.govern import decide as decide_mod, decision_tx
+
+        entry = self._seed_rules_and_queue()
+        key = decision_tx.key_for(entry)
+        with patch.object(decide_mod, "remove_conflict", side_effect=OSError("dequeue interrupted")):
+            with self.assertRaisesRegex(OSError, "dequeue interrupted"):
+                decide_mod.decide(self.vault, entry, "用新")
+
+        pending = decision_tx.load_decision(self.vault, key)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["stage"], "carriers")
+        self.assertEqual(read_conflicts(self.vault), [entry])
+        log_path = situation_dir(self.vault) / "事实冲突已裁决.md"
+        log = read_maybe(log_path)
+        self.assertEqual(log.count("裁决：用新"), 1)
+
+        blocked = decide_mod.decide(self.vault, entry, "保留旧")
+        self.assertEqual(blocked["reason"], "in-progress", blocked)
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(read_maybe(log_path), log)
+        self.assertEqual(read_conflicts(self.vault), [entry])
+        self.assertEqual(decision_tx.load_decision(self.vault, key), pending)
+
+        retry = decide_mod.decide(self.vault, entry, "用新")
+        self.assertTrue(retry["ok"], retry)
+        self.assertEqual(read_conflicts(self.vault), [])
+        self.assertIsNone(decision_tx.load_decision(self.vault, key))
+        self.assertEqual(read_maybe(log_path), log)
 
     def test_propagation_ledger_failure_resumes_and_completes(self):
         from unittest.mock import patch

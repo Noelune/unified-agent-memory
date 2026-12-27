@@ -10,6 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import p3_support as s  # noqa: E402
+from unified_memory.infra import hookstate
 
 from unified_memory.app.lifecycle import maintenance  # noqa: E402
 from unified_memory.infra.schedule import read_schedule_state  # noqa: E402
@@ -43,7 +44,10 @@ class MaintenanceJobsTest(unittest.TestCase):
                         + "- 默认端口为 7000（溯源：会话归档/2026-12-22.md）\n", encoding="utf-8", newline="\n")
 
     def add_hook_entry(self):
-        (self.root.path / "hook" / "queue.jsonl").write_text(
+        with mock.patch.dict("os.environ", {hookstate.STATE_ENV: str(self.root.path / "hook")}):
+            queue = hookstate.queue_path(self.root.vault)
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text(
             json.dumps({"path": str(self.root.path / "tmp" / "t.jsonl"), "agent": "claude"}) + "\n",
             encoding="utf-8", newline="\n")
 

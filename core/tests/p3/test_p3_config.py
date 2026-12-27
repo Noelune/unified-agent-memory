@@ -2,6 +2,7 @@
 """P3: explicit config path (--config > UNIFIED_MEMORY_CONFIG > ~/.unified-memory.yaml)."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -26,6 +27,31 @@ class ConfigPrecedenceTest(unittest.TestCase):
         self.b = self.root.path / "b.yaml"
         self.a.write_text("vault: C:/vault-a\n", encoding="utf-8")
         self.b.write_text("vault: C:/vault-b\n", encoding="utf-8")
+
+    def test_shared_vault_selection(self):
+        fixture = Path(__file__).resolve().parents[3] / "test" / "vault-selection.cases.json"
+        for index, case in enumerate(json.loads(fixture.read_text(encoding="utf-8"))):
+            with self.subTest(case=case["name"]):
+                infra_config.CONFIG_PATH = self.root.path / f"default-{index}.yaml"
+                if "base" in case:
+                    infra_config.CONFIG_PATH.write_text(case["base"], encoding="utf-8")
+                s.os.environ.pop(infra_config.CONFIG_ENV, None)
+                s.os.environ.pop("UNIFIED_MEMORY_VAULT", None)
+                if "custom" in case:
+                    custom = self.root.path / f"custom-{index}.yaml"
+                    s.os.environ[infra_config.CONFIG_ENV] = str(custom)
+                    if case["custom"] is not None:
+                        custom.write_text(case["custom"], encoding="utf-8")
+                if "explicit" in case:
+                    s.os.environ["UNIFIED_MEMORY_VAULT"] = case["explicit"]
+                expected = case["expected"]
+                if expected is None:
+                    with self.assertRaises(infra_config.ConfigError) as raised:
+                        infra_config.resolve_vault()
+                    self.assertNotIn("PRIVATE_CONFIG_TEXT", str(raised.exception))
+                else:
+                    target = Path(expected) if expected else infra_config.DEFAULT_VAULT
+                    self.assertEqual(infra_config.resolve_vault(), target)
 
     def test_default_path_still_works_without_flags(self):
         infra_config.CONFIG_PATH = self.a

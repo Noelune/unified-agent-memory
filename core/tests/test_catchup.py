@@ -1,16 +1,23 @@
 # -*- coding: utf-8 -*-
 import datetime as dt
+import io
+import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 from unified_memory.infra.store import update_index
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory import catchup, forgetter, promoter
-from unified_memory.infra.schedule import read_schedule_state
+from unified_memory.app.govern import promote as promote_mod
+from unified_memory.infra import config, hookstate
+from unified_memory.infra.schedule import mark_schedule_run, read_schedule_state
 from unified_memory.infra.vault import canonical_dir, canonical_path, read_maybe
 
 WEDNESDAY = dt.datetime(2026, 10, 28, 12, 0)  # after both anchors this week
@@ -73,11 +80,19 @@ class RunTest(unittest.TestCase):
 
     def test_run_fires_exactly_the_overdue_jobs(self):
         called = []
-        with patch.object(promoter, "auto_promote", side_effect=lambda v: called.append("promote")), \
+
+        def promote(vault):
+            called.append("promote")
+            return promote_mod.auto_promote_outcome(vault)
+
+        with patch.object(promoter, "auto_promote_outcome", side_effect=promote), \
                 patch.object(forgetter, "demote", side_effect=lambda v, dry_run: called.append(("forget", dry_run))):
             report = catchup.run(self.vault, now=WEDNESDAY)
         self.assertEqual(called, ["promote", ("forget", False)])
         self.assertEqual(report["jobs"]["promote"]["status"], "ran")
+        self.assertEqual(report["jobs"]["promote"]["promoted"], 0)
+        self.assertEqual(report["jobs"]["promote"]["duplicates"], 0)
+        self.assertIs(report["jobs"]["promote"]["stamped"], True)
         self.assertEqual(report["jobs"]["forget"]["status"], "ran")
         state = read_schedule_state(self.vault)
         self.assertEqual(state["last_promote"], "2026-10-28")
@@ -85,18 +100,22 @@ class RunTest(unittest.TestCase):
 
     def test_run_skips_satisfied_jobs(self):
         catchup.run(self.vault, now=WEDNESDAY)
-        with patch.object(promoter, "auto_promote", side_effect=AssertionError("must not fire")):
+        with patch.object(promoter, "auto_promote_outcome") as promote:
             report = catchup.run(self.vault, now=WEDNESDAY)
+        promote.assert_not_called()
         self.assertEqual(report["jobs"]["promote"]["status"], "skipped")
         self.assertEqual(report["jobs"]["forget"]["status"], "skipped")
 
     def test_a_failing_job_does_not_cost_the_other(self):
-        with patch.object(promoter, "auto_promote", side_effect=RuntimeError("boom")), \
-                patch.object(forgetter, "demote", side_effect=lambda v, dry_run: "ok"):
+        with patch.object(promoter, "auto_promote_outcome", side_effect=RuntimeError("boom")), \
+                patch.object(forgetter, "demote") as forget:
             report = catchup.run(self.vault, now=WEDNESDAY)
         self.assertEqual(report["jobs"]["promote"]["status"], "failed")
         self.assertIn("boom", report["jobs"]["promote"]["detail"])
         self.assertEqual(report["jobs"]["forget"]["status"], "ran")
+        forget.assert_called_once_with(self.vault, dry_run=False)
+        self.assertTrue(catchup.due(self.vault, now=WEDNESDAY)["promote"])
+        self.assertEqual(read_schedule_state(self.vault)["last_forget"], "2026-10-28")
 
     def test_end_to_end_promotion_stamps_the_state(self):
         inbox = canonical_dir(self.vault) / "Agent提交区" / "dsh-20261028-120000-01.md"
@@ -105,6 +124,216 @@ class RunTest(unittest.TestCase):
         self.assertEqual(report["jobs"]["promote"]["status"], "ran")
         self.assertIn("staging server runs on 127.0.0.1:8080", read_maybe(canonical_path(self.vault, "env")))
         self.assertEqual(read_schedule_state(self.vault)["last_promote"], "2026-10-28")
+
+class PromoteOutcomeTest(unittest.TestCase):
+    def setUp(self):
+        self.vault = make_scratch_vault()
+        self.addCleanup(destroy_scratch, self.vault)
+        self.enterContext(patch.dict(os.environ, {"UNIFIED_MEMORY_CATCHUP_MODE": "write"}))
+        self.enterContext(patch.object(catchup.digest_mod, "digest_enabled", return_value=False))
+        self.enterContext(patch.object(catchup, "run", partial(catchup.run, now=WEDNESDAY)))
+        mark_schedule_run(self.vault, "promote", day="2026-10-27")
+        mark_schedule_run(self.vault, "drift", day="2026-10-28")
+        self.source = canonical_dir(self.vault) / "Agent提交区" / "tester-20261028-01.md"
+        self.source.write_text("- 环境路径是 C:/example/old-path\n", encoding="utf-8")
+        self.env = canonical_path(self.vault, "env")
+
+    def _edit_after_review(self):
+        review = promote_mod.review
+
+        def review_then_edit(vault, **kwargs):
+            result = review(vault, **kwargs)
+            self.source.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+            return result
+
+        return patch.object(promote_mod, "review", side_effect=review_then_edit)
+
+    def _run_json(self, *, retry):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = catchup.main(["--vault", str(self.vault), "--json"])
+        with self.subTest(check="exit code"):
+            if retry:
+                self.assertNotEqual(code, 0)
+            else:
+                self.assertEqual(code, 0)
+        due = catchup.due(self.vault, now=WEDNESDAY)
+        with self.subTest(check="schedule"):
+            self.assertEqual(due["last_promote"], "2026-10-27" if retry else "2026-10-28")
+            self.assertEqual(due["promote"], retry)
+            self.assertFalse(due["forget"])
+        stdout = output.getvalue()
+        self.assertTrue(stdout.lstrip().startswith("{"), stdout)
+        self.assertNotIn("C:/example/", stdout)
+        job = json.loads(stdout)["jobs"]["promote"]
+        if job["status"] == "failed":
+            self.assertTrue(retry)
+            self.assertFalse(job.get("stamped"))
+        else:
+            self.assertIs(job["stamped"], not retry)
+        return job
+
+    def test_cross_doc_search_failure_retries_after_recovery(self):
+        archived = self.source.parent / "已处理" / self.source.name
+        with patch(
+            "unified_memory.app.govern.review.lexical_search",
+            side_effect=[OSError("index unavailable"), []],
+        ) as search:
+            job = self._run_json(retry=True)
+            self.assertEqual(job["status"], "failed")
+            self.assertIn("lexical_search", job["detail"])
+            self.assertNotIn("old-path", read_maybe(self.env))
+            self.assertTrue(self.source.is_file())
+            self.assertFalse(archived.exists())
+
+            rerun = self._run_json(retry=False)
+            self.assertEqual(search.call_count, 2)
+        self.assertEqual(rerun["promoted"], 1)
+        self.assertEqual(read_maybe(self.env).count("old-path"), 1)
+        self.assertTrue(archived.is_file())
+
+    def test_all_rejected_retries_the_edited_source_same_day(self):
+        with self._edit_after_review():
+            job = self._run_json(retry=True)
+        self.assertEqual(job["status"], "partial")
+        self.assertIs(job["rejected"], True)
+        self.assertEqual(job["changed"], [self.source.name])
+        self.assertEqual(job["promoted"], 0)
+        self.assertTrue(self.source.is_file())
+        self.assertEqual(self._run_json(retry=False)["promoted"], 1)
+        self.assertNotIn("old-path", read_maybe(self.env))
+        self.assertEqual(read_maybe(self.env).count("new-path"), 1)
+
+    def test_archive_failure_retries_without_promoting_twice(self):
+        with patch.object(promote_mod.source_tx, "archive_claim", side_effect=PermissionError("busy")):
+            job = self._run_json(retry=True)
+        self.assertEqual(job["status"], "partial")
+        self.assertIs(job["rejected"], False)
+        self.assertEqual(job["archive_failed"], [self.source.name])
+        self.assertEqual(job["promoted"], 1)
+        self.assertTrue(self.source.is_file())
+        self.assertEqual(read_maybe(self.env).count("old-path"), 1)
+        rerun = self._run_json(retry=False)
+        self.assertEqual(rerun["promoted"], 0)
+        self.assertEqual(rerun["archive_failed"], [])
+        self.assertEqual(rerun["archived"], [self.source.name])
+        self.assertTrue((self.source.parent / "已处理" / self.source.name).is_file())
+        self.assertEqual(read_maybe(self.env).count("old-path"), 1)
+
+    def test_one_changed_source_is_partial_but_stamped(self):
+        good = self.source.with_name("tester-20261028-02.md")
+        good.write_text("- 备份目录是 C:/example/backups\n", encoding="utf-8")
+        with self._edit_after_review():
+            job = self._run_json(retry=False)
+        self.assertEqual(job["status"], "partial")
+        self.assertIs(job["rejected"], False)
+        self.assertEqual(job["promoted"], 1)
+        self.assertEqual(job["archived"], [good.name])
+        self.assertEqual(job["changed"], [self.source.name])
+        self.assertTrue(self.source.is_file())
+
+class QueueSwitchTest(unittest.TestCase):
+    def setUp(self):
+        self.vault = make_scratch_vault()
+        self.addCleanup(destroy_scratch, self.vault)
+        temporary = tempfile.TemporaryDirectory(prefix="um-catchup-queue-")
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name)
+        self.disabled = self.state / "disabled.yaml"
+        self.disabled.write_text("digest.enabled: false\n", encoding="utf-8")
+        self.enabled = self.state / "enabled.yaml"
+        self.enabled.write_text("digest.enabled: true\n", encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {
+            "UNIFIED_MEMORY_HOOK_STATE": str(self.state),
+            "UNIFIED_MEMORY_CONFIG": str(self.enabled),
+            "UNIFIED_MEMORY_CATCHUP_MODE": "write",
+        }))
+        self.enterContext(patch.object(config, "_explicit_config", None))
+        transcript = self.state / "session.jsonl"
+        transcript.write_text(
+            '{"type":"user","message":{"content":[{"type":"text","text":"决定把缓存目录迁到 D 盘"}]}}\n',
+            encoding="utf-8",
+        )
+        entry = {"ts": "2026-10-31T12:00:00", "source": "clear", "path": str(transcript), "session_id": "s1"}
+        queue = hookstate.queue_path(self.vault)
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+        hookstate.done_path(self.vault).write_text("previous-session.jsonl\n", encoding="utf-8")
+        self.enterContext(patch("unified_memory.infra.providers.embed.configured", return_value=True))
+        digest = catchup.digest_mod
+        self.extract = self.enterContext(patch.object(digest, "chat_extract_facts", return_value=["缓存目录已迁移到 D 盘"]))
+        self.read_queue = self.enterContext(patch.object(digest, "_queue_units", wraps=digest._queue_units))
+        self.consume = self.enterContext(patch.object(digest, "digest", wraps=digest.digest))
+        self.enterContext(patch.object(catchup, "ensure_backfilled", return_value=None))
+        self.promote = self.enterContext(patch.object(promoter, "auto_promote_outcome",
+                                                      wraps=promoter.auto_promote_outcome))
+        self.forget = self.enterContext(patch.object(forgetter, "demote"))
+        mark_schedule_run(self.vault, "drift")
+
+    def _invoke(self, *args):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(catchup.main(["--vault", str(self.vault), "--json", *args]), 0)
+        self.assertTrue(output.getvalue().lstrip().startswith("{"), output.getvalue())
+        return json.loads(output.getvalue())
+
+    def _queue_state(self):
+        inbox = canonical_dir(self.vault) / "Agent提交区"
+        paths = [hookstate.queue_path(self.vault), hookstate.done_path(self.vault), *inbox.rglob("*")]
+        return {path: path.read_bytes() if path.is_file() else None for path in paths}
+
+    def _assert_disabled(self, *args):
+        for job in ("promote", "forget"):
+            mark_schedule_run(self.vault, job)
+        before = self._queue_state()
+        report = self._invoke(*args)
+        self.promote.assert_not_called()
+        self.forget.assert_not_called()
+        self.assertEqual(report["drift"]["status"], "skipped")
+        with self.subTest(check="digest, queue reads, model calls"):
+            self.assertEqual((self.consume.call_count, self.read_queue.call_count, self.extract.call_count), (0, 0, 0))
+        with self.subTest(check="unchanged files"):
+            self.assertEqual(self._queue_state(), before)
+        with self.subTest(check="skip reason"):
+            self.assertEqual(report["queue"].get("status"), "skipped")
+            self.assertIn("disabled", report["queue"]["detail"])
+
+    def test_disabled_explicit_config_overrides_enabled_environment(self):
+        self._assert_disabled("--config", str(self.disabled))
+
+    def test_disabled_environment_config(self):
+        os.environ["UNIFIED_MEMORY_CONFIG"] = str(self.disabled)
+        self._assert_disabled()
+
+    def test_disabled_queue_does_not_block_due_jobs(self):
+        report = self._invoke("--config", str(self.disabled))
+        self.promote.assert_called_once_with(self.vault)
+        self.forget.assert_called_once_with(self.vault, dry_run=False)
+        for job in ("promote", "forget"):
+            self.assertEqual(report["jobs"][job]["status"], "ran")
+        self.consume.assert_not_called()
+
+    def test_explicitly_enabled_queue_consumes_once(self):
+        report = self._invoke()
+        self.consume.assert_called_once_with(self.vault, source="queue")
+        self.extract.assert_called_once()
+        self.assertEqual(report["queue"]["written"], 1)
+
+    def test_check_is_read_only_with_pending_queue(self):
+        before = self._queue_state()
+        schedule = read_schedule_state(self.vault)
+        for selected in (self.enabled, self.disabled):
+            with self.subTest(config=selected.name):
+                report = self._invoke("--check", "--config", str(selected))
+                self.assertTrue(report["promote"] and report["forget"])
+                self.promote.assert_not_called()
+                self.forget.assert_not_called()
+                self.consume.assert_not_called()
+                self.read_queue.assert_not_called()
+                self.extract.assert_not_called()
+                self.assertEqual(self._queue_state(), before)
+                self.assertEqual(read_schedule_state(self.vault), schedule)
+
 
 class ForgetterStampTest(unittest.TestCase):
     def setUp(self):
