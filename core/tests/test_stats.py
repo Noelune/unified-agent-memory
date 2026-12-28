@@ -5,11 +5,14 @@ import sys
 import unittest
 import unittest.mock
 import tempfile
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from unified_memory.infra.store import get_conn, index_db_for
+from unified_memory.infra.store import stats_queries
 from test_common import _GUARD_INDEX_DB, assert_guard_intact  # arms the isolation guard
 from unified_memory import memory as mem_mod
 from unified_memory.app.query import stats as stats_mod
@@ -59,6 +62,93 @@ class _ScratchIndexTest(unittest.TestCase):
         )
         assert_guard_intact()
         self.tmp.cleanup()
+
+
+class DayPrefixTest(unittest.TestCase):
+    def _read(self, query, stamps):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE memories (created_at TEXT, status TEXT)")
+            conn.execute("CREATE TABLE access_log (at TEXT)")
+            conn.executemany("INSERT INTO memories VALUES (?, 'active')", [(stamp,) for stamp in stamps])
+            conn.execute("INSERT INTO memories VALUES ('inactive', 'superseded')")
+            conn.executemany("INSERT INTO access_log VALUES (?)", [(stamp,) for stamp in stamps])
+            with patch.object(stats_queries, "get_conn", return_value=conn):
+                return query(Path("unused"))
+
+    def test_only_span_endpoints_are_parsed(self):
+        stamps = [None, "", "2026-02-27T23:30:00-05:00", "2026-02-27not-a-time",
+                  "2026-02-30", "2026-02-30T12:00:00", "2026-03-01T00:10:00+14:00"]
+        for query in (stats_queries.stats_daily_created, stats_queries.stats_access_per_day):
+            with self.subTest(query=query.__name__):
+                self.assertEqual(self._read(query, stamps),
+                                 {"2026-02-27": 2, "2026-02-30": 2, "2026-03-01": 1})
+                self.assertEqual(self._read(query, ["2026-02-2\0extra", "2026-02-2\0other"]),
+                                 {"2026-02-2\0": 2})
+        for query in (stats_mod.daily_counts, stats_mod.access_counts):
+            with self.subTest(query=query.__name__):
+                self.assertEqual(self._read(query, stamps), [
+                    {"date": "2026-02-27", "count": 2},
+                    {"date": "2026-02-28", "count": 0},
+                    {"date": "2026-03-01", "count": 1},
+                ])
+                self.assertEqual(self._read(query, [None, ""]), [])
+
+    def test_invalid_minimum_maximum_or_only_day_raises(self):
+        for query in (stats_mod.daily_counts, stats_mod.access_counts):
+            for invalid in (["2026-00-00", "2026-01-01"], ["2026-01-01", "2026-99-99"],
+                            ["bad"], ["\0bad", "2026-01-01"]):
+                with self.subTest(query=query.__name__, invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        self._read(query, invalid)
+
+
+class StatsQueryCostTest(_ScratchIndexTest):
+    scratch_dir = "stats-query-cost-index"
+
+    def test_same_day_returns_one_sql_row_per_query(self):
+        with closing(get_conn(self.vault)) as conn:
+            conn.execute("DELETE FROM memories")
+            conn.executemany(
+                "INSERT INTO memories (id, doc, line, created_at) VALUES (?, 'doc', 'line', ?)",
+                ((str(index), f"2026-12-27T23:30:00.{index:04d}-05:00") for index in range(10000)),
+            )
+            conn.execute("INSERT INTO access_log (memory_id, at) SELECT id, created_at FROM memories")
+            conn.commit()
+
+        def count_row(cursor, values):
+            nonlocal fetched
+            fetched += 1
+            return sqlite3.Row(cursor, values)
+
+        for query in (stats_queries.stats_daily_created, stats_queries.stats_access_per_day):
+            with self.subTest(query=query.__name__), closing(get_conn(self.vault)) as conn:
+                fetched = 0
+                conn.row_factory = count_row
+                with patch.object(stats_queries, "get_conn", return_value=conn):
+                    self.assertEqual(query(self.vault), {"2026-12-27": 10000})
+                self.assertEqual(fetched, 1)
+
+    def test_build_owns_one_connection_even_on_invalid_day(self):
+        opened = []
+
+        def track_open(vault):
+            opened.append(get_conn(vault))
+            return opened[-1]
+
+        with patch.object(stats_queries, "get_conn", side_effect=track_open):
+            stats_mod.build(self.vault)
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened[0].execute("SELECT 1")
+            with closing(get_conn(self.vault)) as conn:
+                conn.execute("INSERT INTO access_log (memory_id, at) VALUES ('m1', 'bad')")
+                conn.commit()
+            with self.assertRaises(ValueError):
+                stats_mod.build(self.vault)
+            self.assertEqual(len(opened), 2)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened[1].execute("SELECT 1")
 
 
 class DailyCountsTest(_ScratchIndexTest):

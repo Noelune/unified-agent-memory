@@ -72,7 +72,7 @@ const INDEX = readFileSync(new URL('../src/client/index.ts', import.meta.url), '
  * Why this exists: the "wiring" assertions below are source-string checks, and
  * a bare `expect(src).toContain('useSearch')` is satisfied by a *mention* in a
  * comment just as well as by a real call. The header comment of `Console.tsx`
- * literally lists `useSearch` / `usePreview(…)` / `dismissItem`, so the three
+ * literally lists `useSearch` / `useConflicts(…)` / `dismissItem`, so the three
  * hook assertions could never go red — deleting the call, and even the import,
  * left them green (verified by mutation). Asserting against the comment-stripped
  * source is what makes "the call is wired" mean "there is code, not prose".
@@ -117,11 +117,6 @@ function stripComments(src: string): string {
 }
 
 const CONSOLE_CODE = stripComments(CONSOLE)
-
-/** Build a PreviewData with the fields the display logic reads. */
-function preview(over: Partial<PreviewData>): PreviewData {
-  return { view: 'pending', status: 'ok', count: 0, items: [], ...over }
-}
 
 // ── Structure ──────────────────────────────────────────────────────
 
@@ -188,14 +183,9 @@ describe('console structure', () => {
     expect(CONSOLE_CODE).toMatch(/useConflicts\(\)/)
     expect(CONSOLE_CODE).toMatch(/\bdecideConflict\(/)
     expect(CONSOLE_CODE).toMatch(/conflicts:\s*props\.conflicts|\{\s*conflicts\s*\}/)
-    // None of the retired wiring may come back: a `usePreview('pending')` here
-    // would put somebody else's queue on the page that answers "what needs me".
-    expect(CONSOLE_CODE).not.toMatch(/usePreview\(\s*'pending'\s*\)/)
     expect(CONSOLE_CODE).not.toMatch(/\bdismissItem\(/)
     expect(CONSOLE_CODE).not.toMatch(/\bacceptItem\(/)
-    // Health receives the same conflict feed as inbox; a second `usePreview`
-    // read would duplicate the request and let the badge disagree with health.
-    expect(CONSOLE_CODE).not.toMatch(/usePreview\(\s*'conflicts'\s*\)/)
+    expect(CONSOLE_CODE).not.toMatch(/\bloadConflicts\s*\(/)
     expect((CONSOLE_CODE.match(/=\s*useConflicts\(\)/g) ?? []).length).toBe(1)
     expect(CONSOLE_CODE).toMatch(/h\(HealthTab, \{ status: props\.status, conflicts: props\.conflicts \}\)/)
   })
@@ -310,7 +300,7 @@ describe('wiring: the search pane opens what it found', () => {
     const searchBody = bodyFrom('function SearchTab(', '// ── Health')
     expect(searchBody, 'SearchTab was not found').not.toBe('')
     expect(searchBody).toMatch(/\bloadDoc\(/)
-    expect(searchBody).not.toMatch(/\bloadNote\(/)
+    expect(searchBody).not.toMatch(/\/note\b/)
   })
 
   it('gives every hit a toggle, so a result is openable', () => {
@@ -480,7 +470,6 @@ describe('the pane asks one question', () => {
     const body = inboxBody()
     expect(body).not.toContain('收录')
     expect(body).not.toContain('不采纳')
-    expect(body).not.toMatch(/usePreview\(\s*'pending'\s*\)/)
     expect(body).not.toMatch(/\bacceptItem\(|\bdismissItem\(/)
     // Backlog is a health number and 健康 already reports it; a copy here would
     // split one signal across two pages and make neither the obvious place.

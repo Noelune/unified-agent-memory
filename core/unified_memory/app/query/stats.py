@@ -17,19 +17,17 @@ from pathlib import Path
 
 from ...domain.markdown import redact
 from ...domain.policy import NON_SUBMISSION_FILES
-from ...infra.store import (
+from ...infra.store.stats_queries import (
+    StatsSource,
     stats_access_per_day,
     stats_daily_created,
     stats_importance_counts,
     stats_scalar,
+    stats_session,
     stats_top_accessed,
     stats_type_counts,
 )
 from .preview import INBOX_REL
-
-
-def _day(value: str | None) -> str:
-    return (value or "")[:10]
 
 
 def _span(days: list[str]) -> list[str]:
@@ -46,23 +44,23 @@ def _span(days: list[str]) -> list[str]:
     return out
 
 
-def daily_counts(vault: Path) -> list[dict]:
+def daily_counts(vault: StatsSource) -> list[dict]:
     """Memories created per day, zero-filled across the full span."""
     seen = stats_daily_created(vault)
     return [{"date": d, "count": seen.get(d, 0)} for d in _span(list(seen))]
 
 
-def type_counts(vault: Path) -> list[dict]:
+def type_counts(vault: StatsSource) -> list[dict]:
     """Active memories per type, most common first."""
     return stats_type_counts(vault)
 
 
-def importance_counts(vault: Path) -> list[dict]:
+def importance_counts(vault: StatsSource) -> list[dict]:
     """Active memories per importance band, highest band first."""
     return stats_importance_counts(vault)
 
 
-def top_accessed(vault: Path, limit: int = 20) -> list[dict]:
+def top_accessed(vault: StatsSource, limit: int = 20) -> list[dict]:
     """The most-recalled memories. Rows nobody ever recalled are excluded.
 
     ``label`` is vault content and is redacted; the record carries
@@ -76,7 +74,7 @@ def top_accessed(vault: Path, limit: int = 20) -> list[dict]:
     ]
 
 
-def access_counts(vault: Path) -> list[dict]:
+def access_counts(vault: StatsSource) -> list[dict]:
     """Recall events per day, zero-filled across the full span."""
     seen = stats_access_per_day(vault)
     return [{"date": d, "count": seen.get(d, 0)} for d in _span(list(seen))]
@@ -84,11 +82,13 @@ def access_counts(vault: Path) -> list[dict]:
 
 def build(vault: Path) -> dict:
     """Every aggregate the console draws. One round trip, all read-only."""
-    daily = daily_counts(vault)
-    access = access_counts(vault)
-    types = type_counts(vault)
-    importance = importance_counts(vault)
-    top = top_accessed(vault)
+    with stats_session(vault) as session:
+        daily = daily_counts(session)
+        access = access_counts(session)
+        types = type_counts(session)
+        importance = importance_counts(session)
+        top = top_accessed(session)
+        vectors = _scalar(session, "SELECT COUNT(*) AS n FROM embeddings")
 
     all_days = [d["date"] for d in daily] + [d["date"] for d in access]
     span = {"start": min(all_days) if all_days else None,
@@ -96,7 +96,7 @@ def build(vault: Path) -> dict:
 
     totals = {
         "memories": sum(t["count"] for t in types),
-        "vectors": _scalar(vault, "SELECT COUNT(*) AS n FROM embeddings"),
+        "vectors": vectors,
         "accesses": sum(a["count"] for a in access),
         "inbox": _inbox_count(vault),
     }
@@ -104,7 +104,7 @@ def build(vault: Path) -> dict:
             "importance": importance, "top": top, "span": span, "totals": totals}
 
 
-def _scalar(vault: Path, sql: str) -> int:
+def _scalar(vault: StatsSource, sql: str) -> int:
     """One-column count of a query this module owns (executed in the store).
 
     No exception is swallowed. The previous ``except Exception: return 0``

@@ -40,6 +40,7 @@ import type { RepairApi, RepairEntry } from './store.ts'
 import {
   BreakdownDonut, CalendarHeatmap, GrowthChart, TopBars,
 } from './Figures.tsx'
+import type { FigureProps } from './Figures.tsx'
 import {
   COMMAND_NOTE, CONFLICT_ADVICE_LABEL, CONFLICT_CHOICES, CONFLICT_EMPTY,
   CONFLICT_INCOMING_LABEL, CONFLICT_LEAD, CONFLICT_NOW_LABEL, CONFLICT_RULES_NOTE,
@@ -934,9 +935,6 @@ function RepairStatus(props: { entry: RepairEntry; finding: HealthFinding; repai
  * summary strip leads; the two figures that carry the most signal (growth over
  * time, what gets re-read) follow; the composition donut and the access calendar
  * — both useful, both the least actionable — sit behind one disclosure.
- *
- * Nothing is removed: every figure is still rendered and still degrades on its
- * own. The disclosure only decides what costs a scroll.
  */
 function StatsTab(props: { stats: StatsFeed }): Child {
   const data = props.stats.data
@@ -963,13 +961,26 @@ function StatsTab(props: { stats: StatsFeed }): Child {
       })),
     h(GrowthChart, { status: props.stats.status, data: data }),
     h(TopBars, { status: props.stats.status, data: data }),
-    h('details', { className: 'dsh-memory-more' },
-      h('summary', { className: 'dsh-memory-more-summary' }, '更多：构成与访问热力图'),
-      h('div', { className: 'dsh-memory-more-body' },
-        h(BreakdownDonut, { status: props.stats.status, data: data }),
-        h(CalendarHeatmap, { status: props.stats.status, data: data }),
-      ),
-    ),
+    h(MoreFigures, { status: props.stats.status, data }),
+  )
+}
+
+function MoreFigures(props: FigureProps): Child {
+  const [expanded, setExpanded] = useState(false)
+  const detailsProps: HTMLAttributes<HTMLDetailsElement> = {
+    className: 'dsh-memory-more',
+    onToggle: function (event) {
+      setExpanded(event.currentTarget.open)
+    },
+  }
+  return h('details', detailsProps,
+    h('summary', { className: 'dsh-memory-more-summary' }, '更多：构成与访问热力图'),
+    expanded
+      ? h('div', { className: 'dsh-memory-more-body' },
+          h(BreakdownDonut, { status: props.status, data: props.data }),
+          h(CalendarHeatmap, { status: props.status, data: props.data }),
+        )
+      : null,
   )
 }
 

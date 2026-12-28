@@ -18,11 +18,11 @@ import type { RepairEnv } from '../repair-prompt.ts'
 import { runningOf, sendBrief, sessionsOf } from './agent-bridge.ts'
 import { IDLE_UPDATE } from './view.ts'
 import type { HealthFinding } from './view.ts'
-import { createMutationState, createPanelState, createReadState } from './types.ts'
+import { createMutationState, createPanelState } from './types.ts'
 import type {
   ConflictDetail, ConflictItem, ConflictSideDetail, PanelError,
   DoctorCounts, DoctorIssue, DoctorPayload, PanelState, PanelTab,
-  PreviewData, PreviewView, ReadState, SearchHit, StatsData, StatsPayload, StatusPayload,
+  ReadState, SearchHit, StatsData, StatsPayload, StatusPayload,
   UpdateProgress,
 } from './types.ts'
 
@@ -37,7 +37,6 @@ export const POLL_INTERVAL_MS = 10000
 export const BASE_URL = '/api/dsh-unified-agent-memory'
 export const SEARCH_URL = `${BASE_URL}/search`
 export const PREVIEW_URL = `${BASE_URL}/preview`
-export const NOTE_URL = `${BASE_URL}/note`
 /** One canonical note's body, by file name — the search pane's open action. */
 export const DOC_URL = `${BASE_URL}/doc`
 export const DECIDE_URL = `${BASE_URL}/decide`
@@ -89,6 +88,10 @@ function setPanel(next: PanelState): void {
 
 function panelError(code: string, message: string, retryable = true): PanelError {
   return { code, message, retryable }
+}
+
+function hasSuccessfulRead(state: ReadState<unknown>): boolean {
+  return state.phase === 'success' || state.phase === 'empty'
 }
 
 function setStatus(next: ReadState<StatusPayload>): void {
@@ -273,43 +276,6 @@ function setSearchError(message: string): void {
         error: panelError('search-unavailable', message),
         receivedAt: Date.now(),
       },
-    },
-  })
-}
-
-function setPreviewLoading(view: PreviewView): void {
-  const previous = panel.previews[view] ?? createReadState<PreviewData>()
-  setPanel({
-    ...panel,
-    previews: {
-      ...panel.previews,
-      [view]: {
-        ...previous,
-        phase: 'loading',
-        data: null,
-        error: null,
-        requestedAt: Date.now(),
-        receivedAt: null,
-      },
-    },
-  })
-}
-
-function setPreviewData(view: PreviewView, data: PreviewData | null): void {
-  const previous = panel.previews[view] ?? createReadState<PreviewData>()
-  setPanel({
-    ...panel,
-    previews: {
-      ...panel.previews,
-      [view]: data
-        ? { ...previous, phase: 'success', data, error: null, receivedAt: Date.now() }
-        : {
-            ...previous,
-            phase: 'error',
-            data: null,
-            error: panelError('preview-unavailable', '队列暂不可用'),
-            receivedAt: Date.now(),
-          },
     },
   })
 }
@@ -574,60 +540,6 @@ export function isCurrentSearch(seq: SearchSeq, mine: number): boolean {
 }
 
 /**
- * Race harness for the search guard.
- *
- * This is the ONE place the sequence guard lives. `useSearch.run` calls it
- * rather than re-implementing the check, so there is a single implementation to
- * test — a mutation here is a mutation in production, not in a test-only copy.
- *
- * Every query goes out immediately (`fire`, never awaited — exactly like the
- * hook, which does not await `runSearch` either), and a settling response is
- * dropped unless its token is still the newest. `newest()` exposes what the
- * hook would have in state afterwards.
- *
- * Awaiting every request would deadlock this: the point of the scenario is that
- * the OLDEST request settles LAST, so "all settled" never arrives.
- */
-export function runSearchSequence(
-  queries: readonly (readonly [string, boolean])[],
-  apply: (hits: SearchHit[]) => void = () => {},
-  fail: (error: unknown) => void = () => {},
-): {
-  settled: SearchHit[][]
-  newest: () => SearchHit[]
-  one: (i: number) => Promise<void>
-  all: () => Promise<void>
-} {
-  const seq: SearchSeq = { current: 0 }
-  const settled: SearchHit[][] = []
-  let live: SearchHit[] = []
-  const pending = queries.map(async function (q, i) {
-    const mine = nextSeq(seq)
-    // `runSearch` rejects on failure precisely so this branch exists: a failed
-    // run must reach `fail` (the hook's `setError(true)`), not be mistaken for
-    // "found nothing". The seq guard applies here too — a stale failure must
-    // not flip the error flag for a newer run that is about to succeed.
-    let hits: SearchHit[]
-    try {
-      hits = await runSearch(q[0], q[1])
-    } catch (error) {
-      if (isCurrentSearch(seq, mine)) fail(error)
-      return
-    }
-    if (!isCurrentSearch(seq, mine)) return
-    live = hits
-    settled[i] = hits
-    apply(hits)
-  })
-  return {
-    settled,
-    newest: function () { return live },
-    one: function (i) { return pending[i].then(function () {}) },
-    all: function () { return Promise.all(pending).then(function () {}) },
-  }
-}
-
-/**
  * The body of `useSearch.run`, lifted out of the hook so the production path is
  * directly testable (there is no renderer in this repo, so the hook itself
  * cannot be mounted).
@@ -705,149 +617,21 @@ export function useSearch(): {
   }
 }
 
-// ── Preview ────────────────────────────────────────────────────────
-
-/**
- * Load one governance view. Returns null when the host cannot answer.
- *
- * A view that is not implemented yet still answers `ok:true` with
- * `status:"unsupported"` — that travels through untouched, because the panel
- * must render it differently from a view that is implemented and empty.
- */
-export async function loadPreview(
-  view: PreviewView, limit: number = PREVIEW_LIMIT,
-): Promise<PreviewData | null> {
-  try {
-    const url = `${PREVIEW_URL}?view=${encodeURIComponent(view)}&limit=${limit}`
-    const r = await fetch(url, { cache: 'no-store' })
-    if (!r.ok) return null
-    const body = (await r.json()) as Partial<PreviewData> & { ok?: boolean }
-    if (body.ok !== true) return null
-    if (!Array.isArray(body.items)) return null
-    return {
-      view: String(body.view ?? view),
-      status: String(body.status ?? 'ok'),
-      count: Number(body.count ?? 0),
-      items: body.items,
-    }
-  } catch {
-    return null
-  }
-}
-
-/**
- * The liveness token an in-flight preview load checks before it setStates.
- *
- * React's effect cleanup flips this on unmount and on every dependency change,
- * so a response that lands after either is discarded instead of writing to a
- * component that has moved on. Kept as a plain object because a bare boolean
- * cannot be flipped by the effect's cleanup closure.
- */
-export interface PreviewGate {
-  alive: boolean
+export interface RequestGate<Payload> {
+  resolve: (payload: Payload) => void
+  reject: () => void
   dispose: () => void
 }
 
-/** Open a gate for one effect run. */
-export function newPreviewGate(): PreviewGate {
-  const gate: PreviewGate = {
-    alive: true,
-    dispose: function () { gate.alive = false },
-  }
-  return gate
-}
-
-/** True when a settling preview load may still touch state. */
-export function canApplyPreview(gate: PreviewGate): boolean {
-  return gate.alive
-}
-
-/**
- * Identity of one effect run: it changes iff the load must be re-fired.
- *
- * This is the `[view, nonce]` dependency array expressed as a value, so the
- * "which changes refetch" decision is testable without a renderer.
- */
-export function previewEffectKey(view: PreviewView, nonce: number): string {
-  return `${view}#${nonce}`
-}
-
-/**
- * Preview state for the inbox pane. Loads once on activation; `reload` re-reads.
- *
- * `busy` starts true because the effect's first act is to load, so the pane
- * renders its spinner on mount instead of a flash of "nothing here".
- */
-export function usePreview(view: PreviewView): {
-  data: PreviewData | null
-  busy: boolean
-  reload: () => void
-} {
-  const snapshot = usePanelState()
-  const [nonce, setNonce] = useState(0)
-  const gateRef = useRef<PreviewGate | null>(null)
-
-  useEffect(function () {
-    const gate = newPreviewGate()
-    gateRef.current = gate
-    setPreviewLoading(view)
-    loadPreview(view)
-      .then(function (d) { if (canApplyPreview(gate)) setPreviewData(view, d) })
-      .catch(function () { if (canApplyPreview(gate)) setPreviewData(view, null) })
-    return function () {
-      gate.dispose()
-      if (gateRef.current === gate) gateRef.current = null
-    }
-  }, [view, nonce])
-
-  const state = snapshot.previews[view]
+export function newRequestGate<Payload>(
+  commit: (payload: Payload) => void,
+  fallback: NoInfer<() => Payload>,
+): RequestGate<Payload> {
+  let alive = true
   return {
-    data: state?.data ?? null,
-    busy: !state || state.phase === 'idle' || state.phase === 'loading',
-    reload: function () {
-      if (panel.previews[view]?.phase === 'loading') return
-      gateRef.current?.dispose()
-      setPreviewLoading(view)
-      setNonce(function (n) { return n + 1 })
-    },
-  }
-}
-
-/**
- * Read one submission's body, by file name.
- *
- * `/note` is the only read that carries a whole record rather than a list row,
- * which is what makes the inbox usable: a queue of file names is a list of
- * things you cannot judge, and judging is the entire task. The body is vault
- * text written by another agent, so it is returned as a string to be rendered
- * as text — never parsed, never treated as markup.
- *
- * The core refuses a name it does not accept (`invalid-name`) differently from
- * an item that is gone (`not-found`); both travel in `reason` instead of
- * collapsing into "no body".
- */
-export async function loadNote(
-  name: string,
-): Promise<{ ok: boolean; body: string | null; reason: string | null }> {
-  try {
-    const url = `${NOTE_URL}?name=${encodeURIComponent(name)}`
-    const r = await fetch(url, { cache: 'no-store' })
-    if (!r.ok) return { ok: false, body: null, reason: 'unavailable' }
-    const body = (await r.json()) as { ok?: boolean; body?: unknown; reason?: unknown } | null
-    if (!body || body.ok !== true) {
-      return {
-        ok: false,
-        body: null,
-        reason: typeof body?.reason === 'string' ? body.reason : 'unavailable',
-      }
-    }
-    return {
-      ok: true,
-      body: typeof body.body === 'string' ? body.body : null,
-      reason: null,
-    }
-  } catch {
-    return { ok: false, body: null, reason: 'unavailable' }
+    resolve: function (payload) { if (alive) commit(payload) },
+    reject: function () { if (alive) commit(fallback()) },
+    dispose: function () { alive = false },
   }
 }
 
@@ -856,7 +640,7 @@ export async function loadNote(
 /**
  * Read one canonical note, by the file name a search hit reported.
  *
- * This is NOT `loadNote`: `/note` reads the submission inbox and refuses a
+ * The submission inbox route reads a different namespace and refuses a
  * canonical note, which is right for the queue and useless for a search result.
  * `/doc` wraps the core's `show`, which is the reader for `50-Agent-Context`.
  *
@@ -1028,7 +812,7 @@ export async function decideConflict(
   }
 }
 
-/** Conflict-queue state for the 「需要你裁决」 block. Loads on mount; `reload` re-reads. */
+/** Conflict-queue state for the 「需要你裁决」 block. Reuses successful reads on mount; `reload` re-reads. */
 export function useConflicts(): {
   items: ConflictItem[] | null
   busy: boolean
@@ -1037,15 +821,14 @@ export function useConflicts(): {
 } {
   const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
-  const gateRef = useRef<PreviewGate | null>(null)
+  const gateRef = useRef<RequestGate<ConflictItem[] | null> | null>(null)
 
   useEffect(function () {
-    const gate = newPreviewGate()
+    if (nonce === 0 && hasSuccessfulRead(panel.conflicts.list)) return
+    const gate = newRequestGate(setConflictsData, () => null)
     gateRef.current = gate
-    setConflictsLoading()
-    loadConflicts()
-      .then(function (rows) { if (canApplyPreview(gate)) setConflictsData(rows) })
-      .catch(function () { if (canApplyPreview(gate)) setConflictsData(null) })
+    if (nonce === 0) setConflictsLoading()
+    loadConflicts().then(gate.resolve).catch(gate.reject)
     return function () {
       gate.dispose()
       if (gateRef.current === gate) gateRef.current = null
@@ -1185,31 +968,13 @@ export async function loadStats(): Promise<StatsPayload> {
   }
 }
 
-/**
- * Liveness token for one stats load. Same contract as `PreviewGate`: a response
- * that lands after the effect's cleanup must not setState on a dead component.
- */
-export interface StatsGate {
-  alive: boolean
-  dispose: () => void
-}
-
-/** Open a gate for one effect run. */
-export function newStatsGate(): StatsGate {
-  const gate: StatsGate = {
-    alive: true,
-    dispose: function () { gate.alive = false },
-  }
-  return gate
-}
-
 /** Identity of one stats effect run: it changes iff the load must re-fire. */
 export function statsEffectKey(nonce: number): number {
   return nonce
 }
 
 /**
- * Stats state for the console figures. Loads on mount; `reload` re-reads.
+ * Stats state for the console figures. Reuses successful reads on mount; `reload` re-reads.
  *
  * `loading` is the mount state, so the pane renders its skeleton instead of
  * flashing "no data" before the first response.
@@ -1221,15 +986,14 @@ export function useStats(): {
 } {
   const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
-  const gateRef = useRef<StatsGate | null>(null)
+  const gateRef = useRef<RequestGate<StatsPayload> | null>(null)
 
   useEffect(function () {
-    const gate = newStatsGate()
+    if (nonce === 0 && hasSuccessfulRead(panel.stats)) return
+    const gate = newRequestGate(setStatsPayload, () => ({ status: 'error', data: null }))
     gateRef.current = gate
-    setStatsLoading()
-    loadStats()
-      .then(function (p) { if (canApplyPreview(gate)) setStatsPayload(p) })
-      .catch(function () { if (canApplyPreview(gate)) setStatsPayload({ status: 'error', data: null }) })
+    if (nonce === 0) setStatsLoading()
+    loadStats().then(gate.resolve).catch(gate.reject)
     return function () {
       gate.dispose()
       if (gateRef.current === gate) gateRef.current = null
@@ -1254,20 +1018,6 @@ export function useStats(): {
 }
 
 // ── Doctor: the findings the health verdict is based on ─────────────
-
-/** Gate for one doctor load. Same lifecycle contract as `StatsGate`. */
-export interface DoctorGate {
-  alive: boolean
-  dispose: () => void
-}
-
-export function newDoctorGate(): DoctorGate {
-  const gate: DoctorGate = {
-    alive: true,
-    dispose: function () { gate.alive = false },
-  }
-  return gate
-}
 
 function doctorUnavailable(): DoctorPayload {
   return { status: 'unavailable', issues: [], counts: null }
@@ -1346,15 +1096,13 @@ export function useDoctor(): {
 } {
   const snapshot = usePanelState()
   const [nonce, setNonce] = useState(0)
-  const gateRef = useRef<DoctorGate | null>(null)
+  const gateRef = useRef<RequestGate<DoctorPayload> | null>(null)
 
   useEffect(function () {
-    const gate = newDoctorGate()
+    const gate = newRequestGate(setDoctorPayload, doctorUnavailable)
     gateRef.current = gate
-    setDoctorLoading()
-    loadDoctor()
-      .then(function (p) { if (canApplyPreview(gate)) setDoctorPayload(p) })
-      .catch(function () { if (canApplyPreview(gate)) setDoctorPayload(doctorUnavailable()) })
+    if (nonce === 0) setDoctorLoading()
+    loadDoctor().then(gate.resolve).catch(gate.reject)
     return function () {
       gate.dispose()
       if (gateRef.current === gate) gateRef.current = null

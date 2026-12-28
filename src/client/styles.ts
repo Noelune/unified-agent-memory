@@ -760,8 +760,7 @@ export const PANEL_CSS = `
 /* ── Stats disclosure ───────────────────────────────────────────────
    Composition and the access calendar are real information and the least
    actionable part of the pane, so they cost one click instead of a scroll.
-   A native <details>, because a disclosure needs no client state and the
-   collapsed pane must not run a mount effect to learn it is hidden. */
+   The collapsed pane must not run a mount effect to learn it is hidden. */
 .dsh-memory-more {
   background: var(--dsw-alias-bg-layer-1);
   border: 1px solid var(--dsw-alias-border-l1);
