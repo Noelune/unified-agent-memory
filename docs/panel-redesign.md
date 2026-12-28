@@ -84,8 +84,9 @@
 
 - 宿主入口为 `settings.section`，id 是 `dsh-unified-agent-memory-settings`。面板里的“设置”复用 `MemorySettingsSection`；两处都经 `src/client/settings.ts` 请求同一路由。
 - `GET /api/dsh-unified-agent-memory/settings` 经 `buildSettingsPayload` 返回有效值 `value`、来源 `source`、是否覆盖 `overridden` 及删除覆盖后的 `fallback`。下表各行均优先使用宿主插件配置；回退列按从左到右的顺序读取。
-- `PUT` 只提交改动的 `values`、要删除覆盖的 `reset` 和风险确认 `confirmWrite`。`src/index.ts` 先校验、合并，再调用 `ctx.fiber.update`；宿主负责持久化及重新应用。缺少写入能力、写入失败或已有保存进行中时不能报告成功。插件不写环境变量、原 YAML、浏览器存储或第二份配置文件。
-- “恢复自动值”是待保存的删除操作，不是写空字符串。若直接选择或恢复后将从非写入模式切到 `write`，须再次确认；编辑草稿会撤销此前确认。保存成功说明配置更新调用已返回，不证明子进程已启动、生命周期任务已完成或宿主已重启。
+- `PUT /settings` 只提交改动的 `values`、要删除覆盖的 `reset` 和风险确认 `confirmWrite`。`src/index.ts` 通过 `ctx.get('configEditor')` 获取宿主编辑器，以 `ctx.fiber.entry` 为目标调用 `configEditor.edit(entry, change)`。编辑器、`edit` 或条目不可用时返回 HTTP 409，不回退到直接更新 fiber，也不另写配置文件。
+- `change` 基于宿主传入的最新 `current` 校验并合并改动，保留未修改的配置。“恢复自动值”删除覆盖，不写空字符串。若设置或恢复后将从非写入模式切到 `write`，须按 `current` 的有效值重新检查确认；编辑草稿会撤销此前确认。
+- 同一时间只允许一次保存。只有宿主实际调用 `change` 且 `edit` 成功返回，插件才更新本地快照、清除缓存并报告成功。持久化和重新应用由宿主负责；PUT 成功本身不能证明配置已落盘或运行行为已改变。
 
 ### 4.2 全部 11 项
 
@@ -108,8 +109,14 @@
 ### 4.3 已验证到哪一层
 
 1. **配置模型已验证。** `test/route-settings.test.ts` 的 4 个用例覆盖来源与回退、类型与范围校验、删除覆盖及保留无关配置、非法请求体。全字段用例执行 `applySettingsPatch → buildSettingsPayload → resolveConfig`，逐项断言 11 个有效值、来源为“宿主配置”且 `overridden=true`。模型样例仅测解析，不是可执行路径或推荐配置。
-2. **表单回读已抽测。** Chromium 中修改首个数字字段 `recallLimit` 为 9，保存后重新加载测试页并挂载，读回 9。测试使用内存配置和项目的配置模型，不调用真实 `fiber.update`。
-3. **宿主生效仍需复验。** 使用隔离 profile，先记录原覆盖项。保存后检查 PUT 响应与重新 GET 的值、来源和覆盖标记，再重新加载插件或重启 DSH，按表中观察点核对实际行为。验证召回参数时先打开召回；不要用同一组 `recall=off` 样例判断其余参数。最后恢复原覆盖或删除测试覆盖，再次读取确认回退。
+2. **表单回读已抽测。** Chromium 中将 `recallLimit` 改为 9，保存后重新加载测试页并挂载，读回 9。该测试使用内存配置；`test/plugin.test.ts` 使用模拟编辑器验证 PUT 契约。两者都没有写入真实宿主的 profile。
+
+**`PUT /settings` 尚未在真实 DSH 宿主验证。** 验收时按以下步骤区分接口回读、磁盘持久化和运行时生效：
+
+1. 启动隔离的 DSH profile，连接可丢弃的测试库。对照该 profile 的 patch 文件和 `GET /settings`，记录待测项原先是否有覆盖、覆盖值、有效值及来源。
+2. 选择与原值不同的合法值（如 `recallLimit=9`），通过表单保存并检查 `PUT /settings` 响应。核对该 profile 的 patch 文件中目标插件条目只改了预期字段，再独立请求 `GET /settings`，检查 `value`、`source` 和 `overridden`。不能只凭 PUT 响应或同进程 GET 判定已持久化。
+3. 重新加载插件或重启 DSH，再次 GET 并按 §4.2 的观察点核对实际行为。验证 `recallLimit` 时须开启召回，检查搜索条数上限，而非要求恰好命中 9 条。
+4. 无论验收是否通过，都要恢复原覆盖：原有覆盖写回原值，原无覆盖则通过 `reset` 删除测试覆盖。复查 patch 文件及 GET 的值、来源和覆盖标记，必要时重载以恢复原运行状态。
 
 `remoteEnabled` 不在允许列表内；`hybrid` 是查询参数。身份来源、版本、索引、统计、待晋升量与体检结果均为只读事实。
 
