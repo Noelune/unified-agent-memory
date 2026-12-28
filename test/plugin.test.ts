@@ -524,6 +524,17 @@ describe('host plugin contract', () => {
     await Promise.resolve()
     expect(edit).toHaveBeenCalledTimes(1)
 
+    for (const [input, error] of [
+      [{ confirmWrite: null, reset: null, values: null }, 'values 必须是对象'],
+      [{ confirmWrite: null, reset: null }, 'reset 必须是字段名数组'],
+      [{ confirmWrite: null }, 'confirmWrite 必须是布尔值'],
+    ] as const) {
+      const invalid = capture()
+      await route.handler(settingsReq(input), invalid.res)
+      expect(invalid.out.code).toBe(400)
+      expect(JSON.parse(invalid.out.body)).toEqual({ ok: false, error })
+    }
+
     const second = capture()
     await route.handler(settingsReq({ values: { recallLimit: 10 } }), second.res)
     expect(second.out.code).toBe(409)

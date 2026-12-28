@@ -207,66 +207,74 @@ export function resolveCatchupMode(value: unknown): CatchupMode {
   return value === 'check' ? 'check' : 'invalid'
 }
 
-export function resolveConfig(
-  config: Record<string, unknown> = {},
-  opts: ResolveOptions = {},
-): ResolvedConfig {
+export function createConfigResolver(opts: ResolveOptions = {}) {
   const env = opts.env ?? process.env
   const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
   const custom = env.UNIFIED_MEMORY_CONFIG?.trim()
   const configPath = custom
     ? custom.replace(/^~(?=[/\\]|$)/, () => home)
     : join(home, '.unified-memory.yaml')
-  const fileVault = readCoreConfigVault(configPath, Boolean(custom))
-  const override = config.vaultPath || env.UNIFIED_MEMORY_VAULT
-  const vaultPath = String(override || fileVault)
-  // The agent name is the submission file prefix, i.e. the attribution of every
-  // fact this runtime writes. Several DSH runtimes can share one vault (desktop,
-  // web, tui, headless…), so the name follows the host's profile instead of
-  // collapsing them all into "dsh".
-  //
-  // The host profile is the real source; `env.DSH_PROFILE` is kept only as a
-  // manual escape hatch for launching by hand (`DSH_PROFILE=web dsh`), because
-  // the host itself never sets it in this process.
-  const profile = opts.profile || env.DSH_PROFILE || ''
-  const agentNameSource: PluginConfig['agentNameSource'] = config.agentName
-    ? 'config'
-    : env.UNIFIED_MEMORY_AGENT
-      ? 'env'
-      : profile
-        ? 'profile'
-        : 'fallback'
-  const agentName = String(
-    config.agentName ||
-      env.UNIFIED_MEMORY_AGENT ||
-      (profile ? `dsh-${profile}` : 'dsh'),
-  )
-  return {
-    vaultPath,
-    ...(custom ? { coreConfigPath: configPath } : {}),
-    agentName,
-    agentNameSource,
-    pythonPath: String(
-      config.pythonPath ?? env.UNIFIED_MEMORY_PYTHON ?? 'python',
-    ),
-    corePath: String(
-      config.corePath ??
-        env.UNIFIED_MEMORY_COREPATH ??
-        join(HERE, '..', 'core'),
-    ),
-    catchupMode: resolveCatchupMode(config.catchupMode === undefined
-      ? env.UNIFIED_MEMORY_CATCHUP_MODE : config.catchupMode),
-    // Automatic recall (the merged discipline layer). Defaults mirror the
-    // standalone plugin so an existing user's behaviour does not change when
-    // they drop the second package: sensitive-topic gate, 5 entries, 1600
-    // chars, 6-character floor, 8s cap, instructions once per session.
-    recall: toRecallMode(config.recall ?? env.UNIFIED_MEMORY_RECALL, 'auto'),
-    recallLimit: toInt(config.recallLimit, 5, 1, 20),
-    recallMaxChars: toInt(config.recallMaxChars, 1600, 200, 20_000),
-    recallMinQueryChars: toInt(config.recallMinQueryChars, 6, 0, 200),
-    recallTimeoutMs: toInt(config.recallTimeoutMs, 8000, 1000, 60_000),
-    recallInstructions: toBool(config.recallInstructions, true),
+  let fileVault: string | undefined
+
+  return (config: Record<string, unknown> = {}): ResolvedConfig => {
+    if (fileVault === undefined) fileVault = readCoreConfigVault(configPath, Boolean(custom))
+    const override = config.vaultPath || env.UNIFIED_MEMORY_VAULT
+    const vaultPath = String(override || fileVault)
+    // The agent name is the submission file prefix, i.e. the attribution of every
+    // fact this runtime writes. Several DSH runtimes can share one vault (desktop,
+    // web, tui, headless…), so the name follows the host's profile instead of
+    // collapsing them all into "dsh".
+    //
+    // The host profile is the real source; `env.DSH_PROFILE` is kept only as a
+    // manual escape hatch for launching by hand (`DSH_PROFILE=web dsh`), because
+    // the host itself never sets it in this process.
+    const profile = opts.profile || env.DSH_PROFILE || ''
+    const agentNameSource: PluginConfig['agentNameSource'] = config.agentName
+      ? 'config'
+      : env.UNIFIED_MEMORY_AGENT
+        ? 'env'
+        : profile
+          ? 'profile'
+          : 'fallback'
+    const agentName = String(
+      config.agentName ||
+        env.UNIFIED_MEMORY_AGENT ||
+        (profile ? `dsh-${profile}` : 'dsh'),
+    )
+    return {
+      vaultPath,
+      ...(custom ? { coreConfigPath: configPath } : {}),
+      agentName,
+      agentNameSource,
+      pythonPath: String(
+        config.pythonPath ?? env.UNIFIED_MEMORY_PYTHON ?? 'python',
+      ),
+      corePath: String(
+        config.corePath ??
+          env.UNIFIED_MEMORY_COREPATH ??
+          join(HERE, '..', 'core'),
+      ),
+      catchupMode: resolveCatchupMode(config.catchupMode === undefined
+        ? env.UNIFIED_MEMORY_CATCHUP_MODE : config.catchupMode),
+      // Automatic recall (the merged discipline layer). Defaults mirror the
+      // standalone plugin so an existing user's behaviour does not change when
+      // they drop the second package: sensitive-topic gate, 5 entries, 1600
+      // chars, 6-character floor, 8s cap, instructions once per session.
+      recall: toRecallMode(config.recall ?? env.UNIFIED_MEMORY_RECALL, 'auto'),
+      recallLimit: toInt(config.recallLimit, 5, 1, 20),
+      recallMaxChars: toInt(config.recallMaxChars, 1600, 200, 20_000),
+      recallMinQueryChars: toInt(config.recallMinQueryChars, 6, 0, 200),
+      recallTimeoutMs: toInt(config.recallTimeoutMs, 8000, 1000, 60_000),
+      recallInstructions: toBool(config.recallInstructions, true),
+    }
   }
+}
+
+export function resolveConfig(
+  config: Record<string, unknown> = {},
+  opts: ResolveOptions = {},
+): ResolvedConfig {
+  return createConfigResolver(opts)(config)
 }
 
 /**

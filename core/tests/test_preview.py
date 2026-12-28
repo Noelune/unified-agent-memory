@@ -274,6 +274,32 @@ class PreviewViewTest(unittest.TestCase):
             data = preview.build(self.vault, view, 10)
             self.assertEqual(data["status"], "ok", view)
 
+    def test_conflicts_skip_index_refresh_and_keep_queue_content(self):
+        from unified_memory.app.govern.queue import append_conflict
+
+        append_conflict(self.vault, "new fact", "old fact", "agent", "note.md")
+        calls = []
+        original_update_index = preview.store_update_index
+
+        def counted_update_index(vault):
+            calls.append(vault)
+
+        preview.store_update_index = counted_update_index
+        try:
+            data = preview.build(self.vault, "conflicts", 10)
+        finally:
+            preview.store_update_index = original_update_index
+
+        self.assertEqual(calls, [])
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["count"], 1)
+        item = data["items"][0]
+        self.assertEqual(item["new"], "new fact")
+        self.assertEqual(item["old"], "old fact")
+        self.assertEqual(item["source"], "agent")
+        self.assertEqual(item["doc"], "note.md")
+
+
 class PreviewEnvelopeTest(unittest.TestCase):
     def test_items_carry_untrusted_flag(self):
         # build() is exercised through the CLI in test_json_output; here we

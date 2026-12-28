@@ -1,7 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as fs from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   applySettingsPatch, buildSettingsPayload, parseSettingsBody,
 } from '../src/route-settings.ts'
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) }
+})
 
 const env = {
   UNIFIED_MEMORY_VAULT: 'C:/automatic-vault',
@@ -92,16 +101,92 @@ describe('settings route model', () => {
     }
   })
 
+  it('parses and applies all three settings inputs together', () => {
+    const input = { values: { recallLimit: 8 }, reset: ['recall'], confirmWrite: true }
+    const body = parseSettingsBody(JSON.stringify(input))
+    expect(body).toEqual(input)
+    if ('error' in body) throw new Error(body.error)
+    expect(applySettingsPatch({ recall: 'off' }, body)).toEqual({ ok: true, config: input.values })
+  })
+
+  it.each([
+    [{ values: [] }, 'values 必须是对象'],
+    [{ reset: [1] }, 'reset 必须是字段名数组'],
+    [{ confirmWrite: 'true' }, 'confirmWrite 必须是布尔值'],
+  ] as const)('returns the same structural error at both entry points (#%#)', (input, error) => {
+    const failure = { ok: false, error }
+    expect(parseSettingsBody(JSON.stringify(input))).toStrictEqual(failure)
+    expect(applySettingsPatch({}, input as never)).toStrictEqual(failure)
+  })
+
   it('rejects malformed request bodies before applying a patch', () => {
     expect(parseSettingsBody('{')).toMatchObject({ ok: false })
-    expect(parseSettingsBody('{"values":[]}')).toMatchObject({ ok: false })
-    expect(parseSettingsBody('{"reset":[1]}')).toMatchObject({ ok: false })
     expect(parseSettingsBody('{"unexpected":true}')).toMatchObject({ ok: false, field: 'unexpected' })
-    expect(parseSettingsBody('{"confirmWrite":"true"}')).toMatchObject({ ok: false })
     expect(applySettingsPatch({}, { unexpected: true } as never)).toMatchObject({ ok: false, field: 'unexpected' })
-    expect(applySettingsPatch({}, { confirmWrite: 'true' as never })).toMatchObject({ ok: false })
     expect(parseSettingsBody('{"values":{"recall":"off"}}')).toEqual({
       values: { recall: 'off' }, reset: undefined, confirmWrite: false,
     })
+  })
+})
+
+describe('settings snapshot config reads', () => {
+  function readCount(home: string, env: Record<string, string | undefined>) {
+    const readFile = vi.mocked(fs.readFileSync)
+    readFile.mockClear()
+    try {
+      const payload = buildSettingsPayload(
+        { recallLimit: 8 },
+        { env: { HOME: home, USERPROFILE: home, ...env }, profile: 'desktop' },
+      )
+      const reads = readFile.mock.calls.filter(([path]) => String(path).startsWith(home)).length
+      return { payload, reads }
+    } finally {
+      readFile.mockClear()
+    }
+  }
+
+  function field(payload: ReturnType<typeof buildSettingsPayload>, key: string) {
+    return payload.fields.find((item) => item.key === key)!
+  }
+
+  it('counts reads and preserves environment override fallback', () => {
+    const home = mkdtempSync(join(tmpdir(), 'uam-settings-env-'))
+    try {
+      const result = readCount(home, { UNIFIED_MEMORY_VAULT: '/env/path' })
+      expect(result.reads).toBe(1)
+      expect(field(result.payload, 'vaultPath')).toMatchObject({
+        value: '/env/path', fallback: '/env/path',
+      })
+      expect(field(result.payload, 'recallLimit')).toMatchObject({ value: 8, fallback: 5 })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('counts reads and preserves explicit config fallback', () => {
+    const home = mkdtempSync(join(tmpdir(), 'uam-settings-file-'))
+    try {
+      const configPath = join(home, 'config.yaml')
+      writeFileSync(configPath, 'vault: "/file/path"\n')
+      const result = readCount(home, { UNIFIED_MEMORY_CONFIG: configPath })
+      expect(result.reads).toBe(1)
+      expect(field(result.payload, 'vaultPath')).toMatchObject({
+        value: '/file/path', fallback: '/file/path',
+      })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('counts reads and preserves damaged default config fallback', () => {
+    const home = mkdtempSync(join(tmpdir(), 'uam-settings-damaged-'))
+    try {
+      writeFileSync(join(home, '.unified-memory.yaml'), 'not valid: config: content\n')
+      const result = readCount(home, {})
+      expect(result.reads).toBe(1)
+      expect(field(result.payload, 'vaultPath')).toMatchObject({ value: '', fallback: '' })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })

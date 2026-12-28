@@ -395,7 +395,7 @@ KNOWN_NON_MEMORY_DIRS = frozenset({
 })
 
 
-def unindexed_notes(vault: Path) -> dict:
+def unindexed_notes(vault: Path, *, indexed_paths: list[Path] | None = None) -> dict:
     """Vault notes that no index surface covers (a genuine blind spot).
 
     Blind-spot tripwire (audit finding #11): doctor used to self-check with
@@ -413,7 +413,9 @@ def unindexed_notes(vault: Path) -> dict:
     ctx = canonical_dir(vault)
     if not ctx.is_dir():
         return {"count": 0, "files": []}
-    indexed: set[str] = {str(p) for p in indexed_files(vault)}
+    indexed: set[str] = {
+        str(p) for p in (indexed_files(vault) if indexed_paths is None else indexed_paths)
+    }
     unindexed: list[str] = []
     for p in sorted(vault.rglob("*.md")):
         if not p.is_file() or str(p) in indexed:

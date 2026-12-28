@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """preview — read-only governance views over the shared memory.
 
-Four views, all strictly read-only (no writes, no index mutation beyond the
-self-healing update_index call every command performs):
+Four views, all strictly read-only. Non-conflict views perform the self-healing
+index update; the conflicts view reads its queue directly:
 
   pending     inbox files awaiting promotion (Agent提交区)
   conflicts   conflicts queued for a human ruling (情境信息/事实冲突待裁决.md)
@@ -60,7 +60,8 @@ def build(vault: Path, view: str, limit: int = 20) -> dict:
         raise SystemExit("preview needs a vault")
     if view not in VIEWS:
         raise SystemExit(f"unknown view {view!r} — choose from {', '.join(VIEWS)}")
-    store_update_index(vault)  # self-healing derived db, same as every command
+    if view != "conflicts":
+        store_update_index(vault)  # self-healing derived db for indexed views
     builders = {
         "pending": _pending,
         "conflicts": _conflicts,
