@@ -25,6 +25,8 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from .. import write_guard
+
 from ...domain.markdown import cjk_tokens
 
 SCHEMA_VERSION = "11"
@@ -148,6 +150,12 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     _ensure_core(conn)
     _ensure_derived(conn)
     _ensure_indexes(conn)
+    if _read_version(conn) <= _TARGET and not conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='audit_event_once'"
+    ).fetchone():
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_activity_receipts(conn)
 
 
 def _read_version(conn: sqlite3.Connection) -> int:
@@ -297,6 +305,25 @@ def _migrate_to_v6(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE audit ADD COLUMN prev_hash TEXT")
     if "entry_hash" not in columns:
         conn.execute("ALTER TABLE audit ADD COLUMN entry_hash TEXT")
+
+
+def _ensure_activity_receipts(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(audit)")}
+    additions = {
+        "batch_id": "ALTER TABLE audit ADD COLUMN batch_id TEXT",
+        "event_id": "ALTER TABLE audit ADD COLUMN event_id TEXT",
+        "operation_id": "ALTER TABLE audit ADD COLUMN operation_id TEXT",
+        "attempt_id": "ALTER TABLE audit ADD COLUMN attempt_id TEXT",
+        "scope_id": "ALTER TABLE audit ADD COLUMN scope_id TEXT",
+        "object_id": "ALTER TABLE audit ADD COLUMN object_id TEXT",
+        "occurred_at": "ALTER TABLE audit ADD COLUMN occurred_at TEXT",
+        "outcome": "ALTER TABLE audit ADD COLUMN outcome TEXT",
+        "reason_code": "ALTER TABLE audit ADD COLUMN reason_code TEXT",
+    }
+    for name, statement in additions.items():
+        if name not in columns:
+            conn.execute(statement)
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS audit_event_once ON audit(scope_id, event_id) WHERE event_id IS NOT NULL")
 
 
 def _migrate_to_v7(conn: sqlite3.Connection) -> None:
@@ -475,6 +502,7 @@ def get_conn(vault: Path, index_db: Path | None = None) -> sqlite3.Connection:
     passes the runtime's configured base here; everything else resolves
     through ``index_db_for``).
     """
+    write_guard.check(vault, "index")
     db_path = index_db_for(vault, index_db)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=5.0)

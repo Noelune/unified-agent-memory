@@ -82,6 +82,8 @@ def _core_job(python: str, core: Path, vault: Path, config: Path | None,
     runtime_code = core / "releases" / json.loads((core / "runtime.json").read_text(encoding="utf-8"))["current"] / "code" \
         if (core / "runtime.json").is_file() else core
     env_extra = {"PYTHONPATH": str(runtime_code), "UNIFIED_MEMORY_VAULT": str(vault)}
+    if job in ('archive-handoff', 'archive-digest'):
+        env_extra['UNIFIED_MEMORY_CUTOVER_CAPTURE'] = '1'
     return _run(argv, _env(env_extra), timeout, plain=job == "repair")
 
 
@@ -203,8 +205,19 @@ def run_cutover_pass(vault: Path, *, python: str, core: Path, config: Path | Non
         return {"ok": False, "error": "schedule-state-untrusted"}
     ext = external_python or python
     duties = {"openclaw_pull": _external(openclaw_pull, ["--pull"], ext, 180)}
-    core_results = {job: _core_job(python, core, vault, config, job) for job in
-                    ("archive-handoff", "archive-digest", "queue-digest", "promote", "repair", "backfill")}
+    handoff = _core_job(python, core, vault, config, 'archive-handoff')
+    core_results = {'archive-handoff': handoff}
+    combined = (handoff.get('report') or {}).get('data', {}).get('reconciled') is True
+    for job in ('archive-digest', 'queue-digest'):
+        if combined or not handoff.get('ok'):
+            core_results[job] = {'ok': bool(handoff.get('ok')), 'skipped': True}
+        else:
+            core_results[job] = _core_job(python, core, vault, config, job)
+    ready = all(result.get('ok') for result in core_results.values())
+    core_results['promote'] = _core_job(python, core, vault, config, 'promote') if ready else {
+        'ok': False, 'error': 'capture-receipt-pending'}
+    for job in ('repair', 'backfill'):
+        core_results[job] = _core_job(python, core, vault, config, job)
     # Keep weekly forgetting even when Monday's gateway was offline. The cron
     # used to run at 03:00 Monday, so Monday itself is the anchor here.
     anchor = (today - dt.timedelta(days=today.weekday())).isoformat()

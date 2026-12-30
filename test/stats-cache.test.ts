@@ -1,6 +1,6 @@
 /**
  * Regression tests for the /status stats cache: concurrent in-flight
- * coalescing, per-config cache keys, failure retry, and write invalidation.
+ * coalescing, per-config cache keys, failure retry, and refused writes.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
@@ -206,56 +206,19 @@ describe('status stats cache', () => {
   })
 
   it.each([
-    ['dismiss', DISMISS_PATH, { name: 'x.md' }, {
-      ok: true, command: 'dismiss',
-      data: { ok: true, name: 'x.md', movedTo: '已处理/x.md', reason: null },
-    }],
-    ['accept', ACCEPT_PATH, { name: 'x.md' }, {
-      ok: true, command: 'accept',
-      data: { ok: true, name: 'x.md', reason: null, promoted: 1, duplicates: 0, conflicts: 0 },
-    }],
-    ['decide', DECIDE_PATH, { key: 'k1', choice: '用新' }, {
-      ok: true, command: 'decide',
-      data: { ok: true, key: 'k1', choice: '用新', reason: null, applied: true, target: '常用路径与环境.md' },
-    }],
-  ])('%s success invalidates the cached /status reading', async (_label, path, body, writeEnvelope) => {
-    let pending = 1
-    vi.mocked(runCore).mockImplementation((_cfg: unknown, args: string[]) => {
-      if (args[0] === 'status') return Promise.resolve(statusEnvelope(5, pending)) as never
-      pending = 0
-      return Promise.resolve({ ok: true, output: JSON.stringify(writeEnvelope) }) as never
-    })
+    [DISMISS_PATH, { name: 'x.md' }],
+    [ACCEPT_PATH, { name: 'x.md' }],
+    [DECIDE_PATH, { key: 'k1', choice: '用新' }],
+  ] as const)('refusing POST %s leaves the shared status snapshot intact', async (path, body) => {
+    vi.mocked(runCore).mockResolvedValue(statusEnvelope(5, 1))
     const routes = boot()
     const first = await call(routes, STATS_PATH)
-    expect((first.json.stats as Record<string, number>).pending).toBe(1)
-    const written = await call(routes, path, { method: 'POST', body: JSON.stringify(body) })
-    expect(written.json.ok).toBe(true)
-    const second = await call(routes, STATS_PATH)
-    expect((second.json.stats as Record<string, number>).pending).toBe(0)
-    const statusCalls = vi.mocked(runCore).mock.calls.filter((c) => c[1]?.[0] === 'status')
-    expect(statusCalls).toHaveLength(2)
-  })
-
-  it('a refused write does not invalidate the cache', async () => {
-    vi.mocked(runCore).mockImplementation((_cfg: unknown, args: string[]) => {
-      if (args[0] === 'status') return Promise.resolve(statusEnvelope(5, 1)) as never
-      return Promise.resolve({
-        ok: true,
-        output: JSON.stringify({
-          ok: false, command: 'dismiss',
-          data: { ok: false, name: 'ghost.md', movedTo: null, reason: 'not-found' },
-        }),
-      }) as never
-    })
-    const routes = boot()
-    await call(routes, STATS_PATH)
-    const refused = await call(routes, DISMISS_PATH, {
-      method: 'POST', body: JSON.stringify({ name: 'ghost.md' }),
-    })
+    expect(first.json.stats).toMatchObject({ pending: 1 })
+    const refused = await call(routes, path, { method: 'POST', body: JSON.stringify(body) })
+    expect(refused.code).toBe(405)
     expect(refused.json.ok).toBe(false)
     const second = await call(routes, STATS_PATH)
-    expect((second.json.stats as Record<string, number>).pending).toBe(1)
-    const statusCalls = vi.mocked(runCore).mock.calls.filter((c) => c[1]?.[0] === 'status')
-    expect(statusCalls).toHaveLength(1)
+    expect(second.json.stats).toEqual(first.json.stats)
+    expect(runCore).toHaveBeenCalledTimes(1)
   })
 })

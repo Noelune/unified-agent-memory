@@ -12,11 +12,14 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { NUMBER_LIMITS } from './settings-validation.ts'
+import type { NumberLimits } from './settings-validation.ts'
 import type { PluginConfig, CoreResult, RecallMode } from './types.ts'
 
 // ── Paths and constants ──────────────────────────────────────────────
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+export const DEFAULT_CORE_PATH = join(HERE, '..', 'core')
 
 /** Max bytes the core subprocess can buffer (1 MB). */
 export const MAX_OUTPUT = 1024 * 1024
@@ -96,7 +99,7 @@ function toBool(value: unknown, fallback: boolean): boolean {
  * rejected before coercion — otherwise "not set" would silently become the
  * minimum instead of the documented default.
  */
-function toInt(value: unknown, fallback: number, min: number, max: number): number {
+function toInt(value: unknown, { fallback, min, max }: NumberLimits): number {
   if (value === undefined || value === null || value === '') return fallback
   const n = Number(value)
   if (!Number.isFinite(n)) return fallback
@@ -252,7 +255,7 @@ export function createConfigResolver(opts: ResolveOptions = {}) {
       corePath: String(
         config.corePath ??
           env.UNIFIED_MEMORY_COREPATH ??
-          join(HERE, '..', 'core'),
+          DEFAULT_CORE_PATH,
       ),
       catchupMode: resolveCatchupMode(config.catchupMode === undefined
         ? env.UNIFIED_MEMORY_CATCHUP_MODE : config.catchupMode),
@@ -261,10 +264,10 @@ export function createConfigResolver(opts: ResolveOptions = {}) {
       // they drop the second package: sensitive-topic gate, 5 entries, 1600
       // chars, 6-character floor, 8s cap, instructions once per session.
       recall: toRecallMode(config.recall ?? env.UNIFIED_MEMORY_RECALL, 'auto'),
-      recallLimit: toInt(config.recallLimit, 5, 1, 20),
-      recallMaxChars: toInt(config.recallMaxChars, 1600, 200, 20_000),
-      recallMinQueryChars: toInt(config.recallMinQueryChars, 6, 0, 200),
-      recallTimeoutMs: toInt(config.recallTimeoutMs, 8000, 1000, 60_000),
+      recallLimit: toInt(config.recallLimit, NUMBER_LIMITS.recallLimit),
+      recallMaxChars: toInt(config.recallMaxChars, NUMBER_LIMITS.recallMaxChars),
+      recallMinQueryChars: toInt(config.recallMinQueryChars, NUMBER_LIMITS.recallMinQueryChars),
+      recallTimeoutMs: toInt(config.recallTimeoutMs, NUMBER_LIMITS.recallTimeoutMs),
       recallInstructions: toBool(config.recallInstructions, true),
     }
   }
@@ -486,6 +489,7 @@ export const DEPLOY_TASKBOOK = join(HERE, '..', 'docs', 'AGENT-DEPLOY.md')
 
 /** Per-invocation overrides for `runCore`. */
 export interface RunCoreOptions {
+  onSpawn?: () => void
   /** Wall-clock cap. Defaults to `TIMEOUT_MS`. */
   timeoutMs?: number
   /**
@@ -593,6 +597,7 @@ export function runCore(
 
     // Unref so the child doesn't keep the process alive if the parent exits
     // before the subprocess finishes (edge case during harness shutdown).
+    if (opts.onSpawn) child.once('spawn', opts.onSpawn)
     child.unref()
   })
 }

@@ -213,6 +213,63 @@ class VaultQueueIsolationTest(unittest.TestCase):
 
 
 class DigestQueueTest(unittest.TestCase):
+    def test_unread_input_is_not_a_successful_empty_extraction(self):
+        transcript = self._transcript()
+        self._seed_queue(transcript)
+        transcript.write_text('{broken json\n', encoding='utf-8')
+        with patch.object(digest_mod.embed, 'configured', return_value=True), \
+                patch.object(digest_mod, 'chat_extract_facts', return_value=[]) as extract:
+            unread = digest_mod.digest(self.vault, source='queue')
+            self.assertEqual((unread['unread'], unread['empty']), (1, 0))
+            extract.assert_not_called()
+            self.assertFalse(hookstate.done_path(self.vault).exists())
+            self._transcript()
+            empty = digest_mod.digest(self.vault, source='queue')
+            self.assertEqual((empty['unread'], empty['empty'], empty['written']), (0, 1, 0))
+            self.assertEqual(tasks.hook_queue_pending(self.vault), 0)
+            self.assertEqual(digest_mod.digest(self.vault, source='queue')['pending'], 0)
+            extract.assert_called_once()
+
+    def test_duplicate_legacy_rows_share_one_delivery_and_one_done_marker(self):
+        self._seed_queue(self._transcript())
+        queue = hookstate.queue_path(self.vault)
+        queue.write_text(queue.read_text(encoding='utf-8') * 2, encoding='utf-8')
+        self.assertEqual(tasks.hook_queue_pending(self.vault), 1)
+        with patch.object(digest_mod.embed, 'configured', return_value=True), \
+                patch.object(digest_mod, 'chat_extract_facts', return_value=['sample']) as extract:
+            self.assertEqual(digest_mod.digest(self.vault, source='queue')['written'], 1)
+            extract.assert_called_once()
+        self.assertEqual(len(hookstate.done_path(self.vault).read_text().splitlines()), 1)
+
+    def test_receipt_and_done_failures_resume_only_the_missing_step(self):
+        self._seed_queue(self._transcript())
+        with patch.object(digest_mod.embed, 'configured', return_value=True), \
+                patch.object(tasks.time, 'time', return_value=1800000000), \
+                patch.object(digest_mod, 'chat_extract_facts', return_value=['sample']) as extract, \
+                patch.object(digest_mod, 'atomic_create', wraps=digest_mod.atomic_create) as create:
+            with patch.object(digest_mod, 'record_audit', return_value=False):
+                self.assertTrue(digest_mod.digest(self.vault, source='queue')['skipped'])
+            with patch.object(digest_mod, '_mark_queue_done', side_effect=OSError()):
+                self.assertTrue(digest_mod.digest(self.vault, source='queue')['skipped'])
+            self.assertFalse(digest_mod.digest(self.vault, source='queue')['skipped'])
+            extract.assert_called_once()
+            create.assert_called_once()
+        self.assertTrue(hookstate.done_path(self.vault).exists())
+
+    def test_missing_reference_is_quarantined_and_disabled_digest_does_not_wake(self):
+        path = self._transcript()
+        self._seed_queue(path)
+        with patch.object(digest_mod.embed, 'configured', return_value=True), \
+                patch.object(tasks.time, 'time', return_value=1800000000), \
+                patch.object(digest_mod, 'chat_extract_facts', return_value=None) as extract:
+            digest_mod.digest(self.vault, source='queue')
+            with patch.object(maintenance, 'digest_enabled', return_value=False):
+                self.assertEqual(maintenance.queue_digest_job(self.vault, True)[0], 'nothing_due')
+            path.rename(path.with_suffix('.moved'))
+            self.assertEqual(digest_mod.digest(self.vault, source='queue')['gaps'], 1)
+            extract.assert_called_once()
+            self.assertFalse(tasks.due(self.vault, 1800000600))
+
     def setUp(self):
         self.vault = make_scratch_vault()
         self.state = Path(tempfile.mkdtemp(prefix="um-queue-"))

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ...domain.facts import _comparable, active_fact_lines, history_start
+from ...domain.facts import _comparable, history_start
 from ...domain.markdown import claim_id_of
 from ...domain.policy import AGENT_CONTEXT, CANONICAL_DOCS
 from ...infra.vault import canonical_dir, canonical_path, indexed_files, is_bare_note_name, read_maybe
@@ -42,6 +42,11 @@ def resolve_note_clue(vault: Path, clue: str) -> Path | None:
     return None
 
 
+def locate_reason(status: str) -> str:
+    return {"none": "old-not-found", "retired": "old-retired",
+            "ambiguous": "old-ambiguous"}.get(status, "old-not-found")
+
+
 def locate_active_fact(vault: Path, fact: str) -> dict:
     """Find active canonical lines whose normalized text matches ``fact``.
 
@@ -50,40 +55,34 @@ def locate_active_fact(vault: Path, fact: str) -> dict:
     for the unique case. History lines are never returned as active.
     """
     wanted = normalize_fact(fact)
-    empty = {"status": "none", "path": None, "line": "", "claim_id": "", "matches": []}
-    if not wanted:
-        return empty
-    matches: list[tuple[Path, str]] = []
-    retired = False
-    for path in indexed_files(vault):
-        text = read_maybe(path)
-        if not text:
-            continue
-        lines = text.splitlines()
+    return locate_facts(indexed_files(vault) if wanted else [], {wanted})[wanted]
+
+
+def locate_facts(paths: list[Path], wanted: set[str]) -> dict[str, dict]:
+    """Locate a batch of normalized facts in one pass, including multiple occurrences."""
+    locations = {text: {"status": "none", "path": None, "line": "", "claim_id": "", "matches": []}
+                 for text in wanted}
+    for path in paths:
+        lines = read_maybe(path).splitlines()
         start = history_start(lines)
-        active_raw = lines[:start]
-        before = len(matches)
-        for bare in active_fact_lines(text):
-            if normalize_fact(bare) != wanted:
+        for index, raw in enumerate(lines):
+            if not raw.lstrip().startswith('-'):
                 continue
-            raw = next(
-                (ln for ln in active_raw
-                 if ln.lstrip().startswith("-") and normalize_fact(ln) == wanted),
-                bare,
-            )
-            matches.append((path, raw))
-        if len(matches) == before and any(
-            ln.lstrip().startswith("-") and normalize_fact(ln) == wanted
-            for ln in lines[start:]
-        ):
-            retired = True
-    if len(matches) == 1:
-        path, raw = matches[0]
-        return {"status": "unique", "path": path, "line": raw,
-                "claim_id": claim_id_of(raw), "matches": matches}
-    if len(matches) > 1:
-        return {**empty, "status": "ambiguous", "matches": matches}
-    return {**empty, "status": "retired" if retired else "none"}
+            text = normalize_fact(raw)
+            if not text or text not in locations:
+                continue
+            if index < start:
+                locations[text]['matches'].append((path, raw))
+            else:
+                locations[text]['status'] = 'retired'
+    for location in locations.values():
+        matches = location['matches']
+        if len(matches) == 1:
+            path, raw = matches[0]
+            location.update(status='unique', path=path, line=raw, claim_id=claim_id_of(raw))
+        elif matches:
+            location['status'] = 'ambiguous'
+    return locations
 
 
 def active_fact_claim(vault: Path, fact: str) -> tuple[bool, str]:

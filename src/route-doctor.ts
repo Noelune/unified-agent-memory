@@ -1,43 +1,20 @@
-/**
- * route-doctor — the findings behind the health pane's verdict.
- *
- * The pane could say "2 项需要处理" and nothing else, which is a diagnosis with
- * no treatment: the user is told something is wrong and left to guess which
- * command fixes it. The core has always known — `doctor --json` emits
- * `{severity, code, message, hint}` per issue — the panel simply never asked.
- * This route asks.
- *
- * Read-only by construction: `doctor` measures a vault and writes nothing.
- *
- * @module src/route-doctor
- */
-
-import { runCore } from './utils.ts'
+import { constants } from 'node:fs'
+import { lstat, open } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import { snapshotPaths, vaultTag } from './snapshot-paths.ts'
 import type { PluginConfig } from './types.ts'
 
 export const DOCTOR_PATH = '/api/dsh-unified-agent-memory/doctor'
 
 export type DoctorSeverity = 'error' | 'warn' | 'info'
 
-/** One finding, normalized for the pane. */
 export interface DoctorIssue {
   severity: DoctorSeverity
-  /** The core's stable identifier (`conflicts-pending`, `index-bloat`, …). */
   code: string
-  /** The core's own sentence — English, and only ever a fallback on screen. */
   message: string
-  /** The core's own remedy — same caveat. `view.ts` owns the localized copy. */
   hint: string
 }
 
-/**
- * Counts the pane can quote without a second read.
- *
- * `null` (not a zeroed struct) is the correct answer when the report carried no
- * measurements — a vault the core could not open. Within a report that DOES
- * carry measurements, an absent queue is 0: the doctor looked, and the inbox
- * really is empty.
- */
 export interface DoctorCounts {
   memories: number
   vectors: number
@@ -47,148 +24,203 @@ export interface DoctorCounts {
   orphans: number
 }
 
+type Failure = 'unconfigured' | 'missing_snapshot' | 'invalid_snapshot' | 'read_failed' | 'scope_changed'
+  | 'publication_incomplete' | 'expired_snapshot' | 'incomplete_snapshot'
+
+interface Incident {
+  code: string
+  scope: string
+  since: string | null
+  incidentId: string | null
+  action: string | null
+  verdict: string | null
+}
+
 export interface DoctorPayload {
   ok: boolean
   status: 'ok' | 'unavailable'
   issues: DoctorIssue[]
   counts: DoctorCounts | null
-}
-
-export function buildDoctorArgs(): string[] {
-  return ['doctor', '--json']
-}
-
-function unavailable(): DoctorPayload {
-  return { ok: false, status: 'unavailable', issues: [], counts: null }
-}
-
-function num(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) ? v : 0
-}
-
-function str(v: unknown): string {
-  return typeof v === 'string' ? v : ''
-}
-
-/**
- * A JSON object that is NOT an array.
- *
- * The `Array.isArray` guard is load-bearing, not defensive. `typeof [] ===
- * 'object'`, so a bare `typeof v === 'object'` accepts an array — and every
- * caller below reads NAMED fields off the result, which an array does not
- * carry. `{data: []}` therefore sailed through the "is this a doctor report"
- * gate with every field `undefined`, and the pane rendered a complete set of
- * ZERO counts: a malformed payload shown as "0 记忆 / 0 向量 / 0 冲突". An
- * array is never a doctor envelope, so it is rejected once, here, for all
- * callers.
- */
-function obj(v: unknown): Record<string, unknown> | null {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null
-  return v as Record<string, unknown>
-}
-
-/**
- * A severity the core did not spell out is `warn`, never `info`.
- *
- * An unrecognized severity means a newer core said something this build does
- * not understand. Filing that under "informational" would let a real problem
- * fall out of the count, and the count is the pane's whole claim.
- */
-function severityOf(v: unknown): DoctorSeverity {
-  return v === 'error' || v === 'info' ? v : 'warn'
-}
-
-function shapeIssue(raw: unknown): DoctorIssue | null {
-  const o = obj(raw)
-  if (!o) return null
-  const message = str(o.message)
-  const code = str(o.code)
-  // With neither a sentence nor a code there is nothing to render and nothing
-  // to key on; one of the two is the minimum.
-  if (!message && !code) return null
-  return { severity: severityOf(o.severity), code, message, hint: str(o.hint) }
-}
-
-/**
- * Unwrap a `doctor --json` envelope: `{ok:true, command:"doctor", data:{…}}`.
- *
- * `data.ok:false` is NOT "unavailable". That is the core reporting a broken
- * vault (`vault-missing`, `doctor-failed`) with an issue attached, and those
- * are the findings the user needs most. Only a body that fails to parse, or
- * arrives without a `data` OBJECT (an array and a non-object both fail this),
- * is unavailable — because "the doctor found nothing" and "the doctor never
- * ran" must not look alike when the pane prints one of them as reassurance.
- *
- * What `data.ok:false` DOES change is `counts`: that report carries no
- * measurements, so `counts` is null there while the issues still travel. See
- * the sentinel note below.
- */
-export function shapeDoctorResult(raw: string): DoctorPayload {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return unavailable()
+  generatedAt: string | null
+  stale: boolean | null
+  reason: Failure | null
+  patrol?: {
+    runId: string
+    finishedAt: string
+    result: 'complete' | 'partial' | 'failed'
+    scope: 'patrol'
+    reason: string | null
+    incidents: Incident[]
   }
-  const data = obj(obj(parsed)?.data)
-  if (!data) return unavailable()
+}
 
-  const issues: DoctorIssue[] = []
-  if (Array.isArray(data.issues)) {
-    for (const item of data.issues) {
-      const issue = shapeIssue(item)
-      if (issue) issues.push(issue)
-    }
-  }
+function unavailable(reason: Failure): DoctorPayload {
+  return { ok: false, status: 'unavailable', issues: [], counts: null, generatedAt: null, stale: null, reason }
+}
 
-  const index = obj(data.index)
-  const canonical = obj(data.canonical) ?? {}
-  const inbox = obj(data.inbox) ?? {}
-  // `duplicateLines` is a list of offending lines; its LENGTH is the count. The
-  // list itself is deliberately not forwarded — it carries vault text, and the
-  // pane has no business rendering corpus content it did not ask for.
-  const duplicates = Array.isArray(canonical.duplicateLines) ? canonical.duplicateLines.length : 0
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
-  // `index` is the sentinel for "the doctor actually measured something".
-  // `health_mod.doctor()` assigns it inside its one `try` block, and any failure
-  // there propagates to the CLI's fallback report — `{ok:false, vault, issues}`
-  // with NO `index`, NO `inbox`, NO `canonical`. That fallback is a real and
-  // useful answer (it carries `vault-missing`), but it contains no measurements,
-  // and counting its absent fields as 0 renders "0 记忆 / 0 向量 / 0 冲突" for a
-  // vault the core could not even open. `counts` is `null` there instead, which
-  // the pane already prints as "—" — the same distinction `src/client/types.ts`
-  // documents for absent counts.
+function count(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function measurements(data: Record<string, unknown>): DoctorCounts | null {
+  const { index, conflicts, inbox, canonical, orphanIndexes } = data
+  if (!record(index) || !count(index.memories) || !count(index.vectors)
+    || !record(conflicts) || !count(conflicts.count) || !record(inbox) || !count(inbox.count)
+    || !record(canonical) || (!Array.isArray(canonical.duplicateLines) && !count(canonical.duplicateCount))
+    || !record(orphanIndexes) || !count(orphanIndexes.count)) return null
   return {
-    ok: true,
-    status: 'ok',
-    issues,
-    counts: index === null ? null : {
-      memories: num(index.memories),
-      vectors: num(index.vectors),
-      conflicts: num(obj(data.conflicts)?.count),
-      inbox: num(inbox.count),
-      duplicates,
-      orphans: num(obj(data.orphanIndexes)?.count),
-    },
+    memories: index.memories, vectors: index.vectors, conflicts: conflicts.count,
+    inbox: inbox.count, duplicates: Array.isArray(canonical.duplicateLines) ? canonical.duplicateLines.length : canonical.duplicateCount as number,
+    orphans: orphanIndexes.count,
   }
 }
 
-/**
- * Read the doctor report.
- *
- * `keepOutputOnFailure` is the load-bearing detail. A finding of severity
- * `error` makes the core exit **1** *after* printing the report, and without
- * that flag `runCore` hands back an empty string — so the one case that most
- * needs explaining would look like a dead core. A transport failure (python
- * missing, timeout, crash) produces no JSON at all and correctly lands on
- * `unavailable`.
- */
-export async function handleDoctor(cfg: PluginConfig): Promise<DoctorPayload> {
+const actions = new Map([
+  ['refresh-index', '刷新索引'], ['vacuum', '整理索引'], ['embed', '补齐向量'], ['deduplicate', '去重'],
+  ['promote', '晋升'], ['adjudicate', '裁决'], ['verify-drift', '核验漂移'],
+  ['review-classification', '复核分类'], ['review-scope', '复核范围'], ['review-retention', '复核保留策略'],
+])
+const controls = new Map([['blocked', '受限，未执行'], ['frozen', '已冻结'], ['claimed', '已认领，未记录处置']])
+const repairRoutes = new Map([
+  ['index-stale', 'refresh-index'], ['index-bloat', 'vacuum'], ['embedding-coverage', 'embed'],
+  ['duplicate-facts', 'deduplicate'], ['inbox-stale', 'promote'], ['conflicts-pending', 'adjudicate'],
+  ['conflicts-stale', 'adjudicate'], ['fact-drift', 'verify-drift'], ['drift', 'verify-drift'],
+])
+const verdicts = new Map([
+  ['manual', '待人工'], ['restricted', '受限'], ['reviewed', '已复核'], ['pending', '待核'],
+  ['failed', '处置失败'], ['not-reproduced', '未复现'], ['blocked', '受限'], ['frozen', '已冻结'],
+])
+
+function instant(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/.test(value)
+    && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value.slice(0, 10)
+}
+
+function incident(row: unknown, end: number): Incident | null {
+  if (!record(row) || typeof row.code !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(row.code)) return null
+  const incidentId = typeof row.incidentId === 'string' && /^[a-f0-9]{32}$/.test(row.incidentId) ? row.incidentId : null
+  const linked = incidentId && typeof row.receiptId === 'string' && /^[a-f0-9]{64}$/.test(row.receiptId)
+  const action = typeof row.action === 'string' ? row.action : ''
+  const label = linked && actions.get(action)
+  const performed = row.outcome === 'ran' || row.outcome === 'reviewed' || row.outcome === 'classified'
+  const prefix = performed ? '已执行' : row.outcome === 'failed' ? '执行失败：' : row.outcome === 'partial' ? '部分执行：' : '已检查：'
+  const status = typeof row.verdict === 'string' ? row.verdict : ''
+  const checked = linked && row.receiptId === row.recheckId
+  const repaired = checked && row.outcome === 'ran' && repairRoutes.get(row.code) === action
+  const verdict = status === 'verified' ? repaired ? '已修复，复查通过' : null
+    : checked || ['not-reproduced', 'blocked', 'frozen', 'pending'].includes(status) ? verdicts.get(status) ?? null : null
+  return {
+    code: row.code, incidentId, scope: typeof row.scope === 'string' && /^[a-z-]{1,32}$/.test(row.scope) ? row.scope : 'unknown',
+    since: incidentId && instant(row.since) && Date.parse(row.since) <= end ? row.since : null,
+    action: label ? prefix + label : controls.get(action) ?? null, verdict,
+  }
+}
+
+export function shapeDoctorResult(raw: string, vault?: string, agentName?: string): DoctorPayload {
+  let report: unknown
   try {
-    const r = await runCore(cfg, buildDoctorArgs(), { keepOutputOnFailure: true })
-    if (!r.output) return unavailable()
-    return shapeDoctorResult(r.output)
+    report = JSON.parse(raw)
   } catch {
-    return unavailable()
+    return unavailable('invalid_snapshot')
+  }
+  if (!record(report) || report.ok !== true || report.command !== 'doctor' || !record(report.data)) {
+    return unavailable('invalid_snapshot')
+  }
+  const { data, generatedAt } = report
+  const projected = 'vaultId' in data
+  if (vault && ((projected ? data.vaultId !== vaultTag(vault) : typeof data.vault !== 'string' || resolve(data.vault) !== vault)
+    || (report.agentName !== undefined && report.agentName !== agentName))) return unavailable('invalid_snapshot')
+  if (generatedAt != null && (typeof generatedAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(generatedAt)
+    || !Number.isFinite(Date.parse(generatedAt)))) return unavailable('invalid_snapshot')
+  if (!Array.isArray(data.issues)) return unavailable('invalid_snapshot')
+  const issues: DoctorIssue[] = []
+  for (const item of data.issues) {
+    if (!record(item) || typeof item.code !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(item.code)) {
+      return unavailable('invalid_snapshot')
+    }
+    const severity = item.severity === 'error' || item.severity === 'info' ? item.severity : 'warn'
+    issues.push({ code: item.code, severity, message: '', hint: '' })
+  }
+  const counts = measurements(data)
+  if (projected) {
+    const { runId, result } = data
+    if (typeof runId !== 'string' || !/^[a-f0-9]{32}$/.test(runId) || !instant(generatedAt) || !instant(report.expiresAt)
+      || !Array.isArray(data.incidents) || (result !== 'complete' && result !== 'partial' && result !== 'failed')) {
+      return unavailable('invalid_snapshot')
+    }
+    const end = Date.parse(generatedAt)
+    const expiry = Date.parse(report.expiresAt)
+    if (end > Date.now() || expiry <= end || expiry - end > 3600_000) return unavailable('invalid_snapshot')
+    if (Date.now() >= expiry) return { ...unavailable('expired_snapshot'), generatedAt, issues, stale: true }
+    const incidents: Incident[] = []
+    for (const item of data.incidents) {
+      const entry = incident(item, end)
+      if (!entry) return unavailable('invalid_snapshot')
+      incidents.push(entry)
+    }
+    for (const issue of issues) {
+      if (!incidents.some(entry => entry.code === issue.code)) {
+        incidents.push({ code: issue.code, scope: issue.code === 'embedding-unavailable' ? 'embeddings' : 'unknown',
+          incidentId: null, since: null, action: null, verdict: null })
+      }
+    }
+    if (!incidents.length && (data.ok !== true || result !== 'complete' || !counts)) return unavailable('incomplete_snapshot')
+    return { ok: true, status: 'ok', counts, issues, generatedAt, stale: false, reason: null,
+      patrol: { runId, result, scope: 'patrol', finishedAt: generatedAt, incidents,
+        reason: data.reason === 'catchup' ? '补跑巡检' : null } }
+  }
+  if (!issues.length && (data.ok === false || !counts)) return unavailable('invalid_snapshot')
+  return { ok: true, status: 'ok', issues, counts, generatedAt: generatedAt ?? null, stale: null, reason: null }
+}
+
+async function publishing(marker: string) {
+  try {
+    await lstat(marker)
+    return true
+  } catch (error) {
+    if (record(error) && error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+export async function handleDoctor(cfg: PluginConfig): Promise<DoctorPayload> {
+  if (!cfg.vaultPath) return unavailable('unconfigured')
+  try {
+    const { vault, doctor, doctorPending } = snapshotPaths(cfg.vaultPath)
+    if (await publishing(doctorPending)) return unavailable('publication_incomplete')
+    const file = await lstat(doctor)
+    if (!file.isFile() || file.size > 1024 * 1024) return unavailable('invalid_snapshot')
+    const handle = await open(doctor, constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      const raw = await handle.readFile('utf8')
+      if (await publishing(doctorPending)) return unavailable('publication_incomplete')
+      return shapeDoctorResult(raw, vault, cfg.agentName)
+    } finally {
+      await handle.close()
+    }
+  } catch (error) {
+    return unavailable(record(error) && error.code === 'ENOENT' ? 'missing_snapshot' : 'read_failed')
+  }
+}
+
+export function createDoctorReader(cfg: PluginConfig, scope: () => string) {
+  let previous: { scope: string; generatedAt: string; issues: DoctorIssue[] } | undefined
+  let sequence = 0
+  return async (): Promise<DoctorPayload> => {
+    const current = scope()
+    const request = ++sequence
+    const result = await handleDoctor({ ...cfg })
+    if (scope() !== current) return unavailable('scope_changed')
+    if (result.ok) {
+      if (request === sequence) previous = result.generatedAt
+        ? { scope: current, generatedAt: result.generatedAt, issues: result.issues } : undefined
+    } else if (!result.stale && previous?.scope === current && previous.issues.length) {
+      return { ...result, stale: true, generatedAt: previous.generatedAt, issues: previous.issues }
+    }
+    return result
   }
 }

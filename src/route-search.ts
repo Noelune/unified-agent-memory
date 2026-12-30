@@ -1,4 +1,5 @@
 import { runCore } from './utils.ts'
+import { isSearchResults } from './search-results.ts'
 import type { PluginConfig } from './types.ts'
 
 /** Read-only hybrid search over the canonical notes. */
@@ -37,8 +38,8 @@ export function clampSearchLimit(raw: string | null): number {
 export interface SearchPayload {
   ok: boolean
   query: string
-  count: number
-  results: unknown[]
+  count: number | null
+  results: unknown[] | null
 }
 
 /**
@@ -73,29 +74,26 @@ export function buildSearchArgs(
   return args
 }
 
-/**
- * Unwrap the core's `{ok, command, data}` envelope into what the panel needs.
- *
- * Any failure — unparseable output, a non-zero exit, a failing envelope —
- * collapses to the same quiet empty result. The panel renders "no results"
- * for this, which is honest: from the caller's side an unavailable index and
- * an empty index both mean "nothing to show".
- */
+export function unavailableSearch(query: string): SearchPayload {
+  return { ok: false, query, count: null, results: null }
+}
+
 export function shapeSearchResult(raw: string): SearchPayload {
-  let parsed: { ok?: boolean; data?: { count?: number; results?: unknown[]; query?: string } }
+  let parsed: { ok?: boolean; command?: string; data?: { results?: unknown; query?: unknown } } | null
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return { ok: false, query: '', count: 0, results: [] }
+    return unavailableSearch('')
   }
-  if (parsed.ok !== true || !parsed.data) {
-    return { ok: false, query: '', count: 0, results: [] }
+  if (parsed?.ok !== true || (parsed.command !== undefined && parsed.command !== 'search')
+    || !isSearchResults(parsed.data?.results)) {
+    return unavailableSearch('')
   }
-  const results = Array.isArray(parsed.data.results) ? parsed.data.results : []
+  const { query, results } = parsed.data
   return {
     ok: true,
-    query: String(parsed.data.query ?? ''),
-    count: Number.isFinite(Number(parsed.data.count)) ? Number(parsed.data.count) : results.length,
+    query: typeof query === 'string' ? query : '',
+    count: results.length,
     results,
   }
 }
@@ -110,9 +108,9 @@ export async function handleSearch(
 ): Promise<SearchPayload> {
   try {
     const r = await runCore(cfg, buildSearchArgs(query, hybrid, limit, asOf))
-    if (!r.ok) return { ok: false, query, count: 0, results: [] }
+    if (!r.ok) return unavailableSearch(query)
     return shapeSearchResult(r.output)
   } catch {
-    return { ok: false, query, count: 0, results: [] }
+    return unavailableSearch(query)
   }
 }

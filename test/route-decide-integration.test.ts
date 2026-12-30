@@ -68,7 +68,7 @@ const BLOCK = [
   '',
 ].join('\n')
 
-describe('POST /decide against the real Python core', () => {
+describe('direct decide adapter against the real Python core', () => {
   let vault: string
   let stateDir: string | undefined
   let priorIndexDb: string | undefined

@@ -19,6 +19,9 @@ import { existsSync, mkdtempSync, statSync, writeFileSync, mkdirSync, rmSync } f
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { upgradeStatePath } from '../src/upgrade.ts'
+import { Config, NS, validate } from '../src/settings-namespace.ts'
+import type { installSettingsSection } from '../src/settings-namespace.ts'
+import { SETTINGS_KEYS, SETTINGS_PATH } from '../src/route-settings.ts'
 
 vi.mock('../src/updater.ts', () => ({
   checkForUpdate: vi.fn(),
@@ -45,13 +48,6 @@ interface FakeRoute {
   ) => void | Promise<void>
 }
 
-interface FakeConfigEditor {
-  edit: (
-    entry: unknown,
-    change: (current: Record<string, unknown>) => Record<string, unknown>,
-  ) => Promise<unknown>
-}
-
 /**
  * A request a local client would actually send.
  *
@@ -72,7 +68,7 @@ function localReq(method = 'GET'): {
 }
 
 /** Build a cordis-like context that refuses services the plugin did not declare. */
-function makeCtx(opts: { profile?: string; fiber?: { entry?: unknown }; configEditor?: FakeConfigEditor } = {}) {
+function makeCtx(opts: { profile?: string; fiber?: unknown; services?: Record<string, unknown> } = {}) {
   const declared = host.inject as readonly string[]
   const tools: string[] = []
   const routes: FakeRoute[] = []
@@ -96,6 +92,7 @@ function makeCtx(opts: { profile?: string; fiber?: { entry?: unknown }; configEd
         return () => { disposed.push(route.path) }
       },
     },
+    ...opts.services,
   }
 
   const ctx = new Proxy({} as Record<string, unknown>, {
@@ -128,9 +125,7 @@ function makeCtx(opts: { profile?: string; fiber?: { entry?: unknown }; configEd
         }
       }
       // `ctx.get(name)` is a Context method, not a service: Cordis answers it
-      // from the service registry. `profileContext` and the optional
-      // `configEditor` are modelled here because the plugin reads both through
-      // this accessor.
+      // from the service registry.
       //
       // `webServer` is answered from the same `services` table: the host entry
       // resolves it through this accessor rather than declaring it in `inject`
@@ -142,7 +137,6 @@ function makeCtx(opts: { profile?: string; fiber?: { entry?: unknown }; configEd
           if (name === 'profileContext' && opts.profile !== undefined) {
             return { name: opts.profile, dir: '/profiles/' + opts.profile }
           }
-          if (name === 'configEditor') return opts.configEditor
           return services[name]
         }
       }
@@ -176,27 +170,17 @@ function capture() {
   return { res, out }
 }
 
-function settingsReq(body: unknown) {
-  const raw = JSON.stringify(body)
-  return {
-    ...localReq('PUT'),
-    on(event: string, callback: (chunk?: unknown) => void) {
-      if (event === 'data') callback(raw)
-      if (event === 'end') callback()
-    },
-  }
+async function readRoute(routes: FakeRoute[], path: string, method = 'GET') {
+  const route = routes.find((item) => item.path.endsWith(path))!
+  const { res, out } = capture()
+  await route.handler(localReq(method), res)
+  expect(out.code).toBe(200)
+  if (method !== 'HEAD') return JSON.parse(out.body)
 }
 
-function makeConfigEditor(current: Record<string, unknown>, opts: { callChange?: boolean } = {}) {
-  const entry = { name: 'settings-entry' }
-  let next: Record<string, unknown> | undefined
-  const edit = vi.fn(async (_entry: unknown, change: (raw: Record<string, unknown>) => Record<string, unknown>) => {
-    if (opts.callChange !== false) next = change(current)
-  })
-  return { entry, edit, next: () => next }
-}
+describe('status route: preserve independent measurements when the inbox count is unknown', () => {
+  beforeEach(() => host._resetStatsCacheForTesting())
 
-describe('status route: corrupt core readings degrade the whole stats object', () => {
   /**
    * Stand in for the Python core without depending on a real vault.
    *
@@ -243,7 +227,7 @@ describe('status route: corrupt core readings degrade the whole stats object', (
     expect(body.stats).toBe(null)
   })
 
-  it('nulls stats when inboxPending is non-finite, matching its siblings', async () => {
+  it('retains the other measurements when inboxPending is corrupt', async () => {
     // A corrupt reading must not be disguised as "0 pending": a genuine 0 and
     // an unreadable value have to stay distinguishable to the client.
     const body = await statsFrom({
@@ -251,7 +235,7 @@ describe('status route: corrupt core readings degrade the whole stats object', (
       index: { fts5: true },
       inboxPending: 'corrupt',
     })
-    expect(body.stats).toBe(null)
+    expect(body.stats).toEqual({ memories: 42, vectors: 7, pending: null, pendingReason: 'invalid_count' })
   })
 
   it('keeps a genuine zero pending reading as zero', async () => {
@@ -263,12 +247,12 @@ describe('status route: corrupt core readings degrade the whole stats object', (
     expect(body.stats).toEqual({ memories: 42, vectors: 7, pending: 0 })
   })
 
-  it('keeps an absent inboxPending as zero', async () => {
+  it('distinguishes an absent inboxPending from a measured zero', async () => {
     const body = await statsFrom({
       memories: { count: 42, vectors: 7 },
       index: { fts5: true },
     })
-    expect(body.stats).toEqual({ memories: 42, vectors: 7, pending: 0 })
+    expect(body.stats).toEqual({ memories: 42, vectors: 7, pending: null, pendingReason: 'not_reported' })
   })
 })
 
@@ -338,6 +322,23 @@ describe('status route: the stats reading is cached, degradations are not', () =
     expect(second.stats).toEqual({ memories: 11, vectors: 3, pending: 2 })
   })
 
+  it('refreshes runtime config and cached counts on a namespace change at the same vault', async () => {
+    const install = vi.fn<typeof installSettingsSection>()
+    const register = vi.fn<(tool: { name: string; execute: (args: object) => Promise<unknown> }) => void>()
+    const { ctx, routes } = makeCtx({ services: { settings: { installSettingsSection: install }, tools: { register } } })
+    const core = (count: number) => stubCore({
+      ok: true, command: 'status',
+      data: { memories: { count, vectors: 3 }, index: { fts5: true }, inboxPending: 2 },
+    })
+    const config = { vaultPath: 'C:/tmp/vault', pythonPath: PYTHON, corePath: core(11) }
+    host.apply(ctx as never, config)
+    const status = register.mock.calls.find(([tool]) => tool.name === 'memory_status')![0]
+    expect((await readRoute(routes, '/status')).stats.memories).toBe(11)
+    install.mock.calls[0][4].onChange({ ...config, corePath: core(27), recallLimit: 12 })
+    expect(await readRoute(routes, '/status')).toMatchObject({ stats: { memories: 27 }, recall: { limit: 12 } })
+    expect(await status.execute({})).toMatchObject({ ok: true, output: expect.stringContaining('"count":27') })
+  })
+
   it('does NOT cache a degradation, so a recovering core is picked up', async () => {
     // An unreadable reading must retry: caching `null` would tell the panel the
     // core is down for the whole TTL even once it answers.
@@ -351,6 +352,150 @@ describe('status route: the stats reading is cached, degradations are not', () =
     })
     const second = await readWith(healthy)
     expect(second.stats).toEqual({ memories: 5, vectors: 5, pending: 0 })
+  })
+})
+
+describe('host settings section and read-only fallback', () => {
+  beforeEach(() => {
+    vi.stubEnv('UNIFIED_MEMORY_AGENT', undefined)
+    vi.stubEnv('DSH_PROFILE', 'shell')
+    vi.stubEnv('UNIFIED_MEMORY_PYTHON', 'env-python')
+    vi.stubEnv('UNIFIED_MEMORY_RECALL', 'always')
+    vi.stubEnv('UNIFIED_MEMORY_CATCHUP_MODE', 'check')
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    host._resetStatsCacheForTesting()
+  })
+
+  it('installs once with the original entry and resolves sparse values and restores through the same source', async () => {
+    const install = vi.fn<typeof installSettingsSection>()
+    const { ctx, routes, warnings } = makeCtx({
+      profile: 'desktop', services: { settings: { installSettingsSection: install } },
+    })
+    const config = Object.freeze({ agentName: 'initial', recall: 'off', unrelated: true })
+    host.apply(ctx as never, config)
+    expect(install).toHaveBeenCalledTimes(1)
+    const [owner, namespace, schema, entry, hooks] = install.mock.calls[0]
+    expect(owner).toBe(ctx)
+    expect(namespace).toBe(NS)
+    expect(schema).toBe(Config)
+    expect(entry).toBe(config)
+    expect(hooks.validate).toBe(validate)
+    expect(hooks.validate({ recallLimit: 21 })).toMatchObject({ ok: false, field: 'recallLimit' })
+    expect(warnings).toEqual([])
+
+    let current: Record<string, unknown> = { ...config, recallMinQueryChars: 0, recallInstructions: false }
+    const layers = hooks.setSource(() => current)
+    expect(Object.keys(layers.value)).toEqual(SETTINGS_KEYS)
+    expect(Object.keys(layers.base)).toEqual(SETTINGS_KEYS)
+    expect(layers.value).toMatchObject({
+      agentName: 'initial', pythonPath: 'env-python', recall: 'off', catchupMode: 'check',
+      recallMinQueryChars: 0, recallInstructions: false,
+    })
+    expect(layers.base).toMatchObject({
+      agentName: 'dsh-desktop', recall: 'always', recallMinQueryChars: 6, recallInstructions: true,
+    })
+    hooks.onChange()
+    expect(await readRoute(routes, '/status')).toMatchObject({
+      agentName: 'initial', recall: { mode: 'off', minQueryChars: 0, instructions: false },
+    })
+    current = { recallLimit: 13 }
+    hooks.onChange()
+    expect(await readRoute(routes, '/status')).toMatchObject({
+      agentName: 'dsh-desktop', agentSource: 'profile', recall: { mode: 'always', limit: 13, instructions: true },
+    })
+    const { fields } = await readRoute(routes, SETTINGS_PATH)
+    expect(fields).toContainEqual(expect.objectContaining({ key: 'agentName', value: 'dsh-desktop', overridden: false }))
+    expect(fields).toContainEqual(expect.objectContaining({ key: 'recallLimit', value: 13, fallback: 5, overridden: true }))
+  })
+
+  it('uses the provider user layer instead of schema defaults and returns to the entry on detach', async () => {
+    const installSection = vi.fn<typeof installSettingsSection>()
+    const user = { recallLimit: 7, recallInstructions: false }
+    const settings = { installSection, describe: () => [{ ns: NS, user }] }
+    const { ctx, routes } = makeCtx({ services: { settings }, profile: 'web' })
+    const config = { recallTimeoutMs: 3000, unrelated: { visible: true } }
+    host.apply(ctx as never, config)
+    const hooks = installSection.mock.calls[0][4]
+    expect(() => hooks.validate(Config({}))).not.toThrow()
+    expect(() => hooks.validate(Config(structuredClone(config)))).not.toThrow()
+    expect(() => hooks.validate({ unrelated: { visible: false } })).toThrow()
+    expect(() => hooks.validate({ recallLimit: 30 })).toThrow()
+    hooks.setSource(() => Config({ ...config, ...user }))
+    hooks.onChange()
+    expect(await readRoute(routes, '/status')).toMatchObject({
+      agentName: 'dsh-web', recall: { mode: 'always', timeoutMs: 3000, limit: 7, instructions: false },
+    })
+    hooks.setSource(() => config)
+    hooks.onChange()
+    expect((await readRoute(routes, '/status')).recall).toMatchObject({ timeoutMs: 3000, limit: 5, instructions: true })
+  })
+
+  it('registers the namespace independently of HTTP routes', () => {
+    const install = vi.fn<typeof installSettingsSection>()
+    const { ctx, tools, routes } = makeCtx({ services: { webServer: undefined, installSettingsSection: install } })
+    host.apply(ctx as never)
+    expect(install).toHaveBeenCalledTimes(1)
+    expect(routes).toHaveLength(0)
+    expect(tools).toContain('memory_status')
+    const hooks = install.mock.calls[0][4]
+    expect(hooks.setSource({}).value.agentName).toBe('dsh-shell')
+    expect(() => hooks.onChange()).not.toThrow()
+  })
+
+  it.each([
+    ['missing service', undefined],
+    ['missing installer', {}],
+    ['failed registration', { installSettingsSection() { throw new Error('registration failed') } }],
+  ] as const)('logs once and keeps tools, GET and HEAD on %s', async (_label, settings) => {
+    const { ctx, tools, routes, warnings } = makeCtx({ services: { settings } })
+    expect(() => host.apply(ctx as never, { recallLimit: 8 })).not.toThrow()
+    expect(tools).toHaveLength(6)
+    const { fields } = await readRoute(routes, SETTINGS_PATH)
+    expect(fields).toContainEqual(expect.objectContaining({ key: 'recallLimit', value: 8, overridden: true }))
+    expect(fields).toContainEqual(expect.objectContaining({ key: 'agentName', value: 'dsh-shell', source: 'profile' }))
+    await readRoute(routes, SETTINGS_PATH, 'HEAD')
+    expect(warnings).toEqual([expect.stringContaining('只读')])
+  })
+
+  it.each([true, false])('rejects PUT before reading the body or writing via either path (namespace: %s)', async (available) => {
+    const edit = vi.fn()
+    const update = vi.fn()
+    const install = vi.fn<typeof installSettingsSection>()
+    const { ctx, routes } = makeCtx({
+      fiber: { entry: {}, update },
+      services: { settings: available ? { installSettingsSection: install } : undefined, configEditor: { edit } },
+    })
+    host.apply(ctx as never, { catchupMode: 'check' })
+    const route = routes.find((item) => item.path === SETTINGS_PATH)!
+    const { res, out } = capture()
+    const request = { ...localReq('PUT'), on: vi.fn() }
+    await route.handler(request, res)
+    expect(out.code).toBe(405)
+    expect(out.headers.Allow).toBe('GET, HEAD')
+    expect(JSON.parse(out.body)).toMatchObject({ ok: false, error: expect.stringMatching(/已迁移.*只读/) })
+    expect(request.on).not.toHaveBeenCalled()
+    expect(edit).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+    expect(install).toHaveBeenCalledTimes(available ? 1 : 0)
+    const { fields } = await readRoute(routes, SETTINGS_PATH)
+    expect(fields).toContainEqual(expect.objectContaining({ key: 'catchupMode', value: 'check' }))
+  })
+
+  it('still fences non-local reads and cross-site PUT requests', async () => {
+    const { ctx, routes } = makeCtx()
+    host.apply(ctx as never)
+    const route = routes.find((item) => item.path === SETTINGS_PATH)!
+    for (const method of ['GET', 'HEAD', 'PUT']) {
+      const request = localReq(method)
+      if (method === 'PUT') request.headers.origin = 'https://elsewhere.invalid'
+      else request.headers.host = 'elsewhere.invalid'
+      const { res, out } = capture()
+      await route.handler(request, res)
+      expect(out.code).toBe(403)
+    }
   })
 })
 
@@ -458,159 +603,6 @@ describe('host plugin contract', () => {
     expect(body.agentSource).toBe('profile')
   })
 
-  it('saves against the host current config without reviving startup values', async () => {
-    const editor = makeConfigEditor({
-      vaultPath: 'C:/host-current',
-      recallLimit: 4,
-      keepHostOnly: true,
-    })
-    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
-    host.apply(ctx as never, { vaultPath: 'C:/startup-old', recallLimit: 5, startupOnly: true })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-
-    const { res, out } = capture()
-    await route.handler(settingsReq({ values: { recallLimit: 9 }, reset: ['vaultPath'] }), res)
-
-    expect(out.code).toBe(200)
-    expect(editor.edit).toHaveBeenCalledWith(editor.entry, expect.any(Function))
-    expect(editor.next()).toEqual({ recallLimit: 9, keepHostOnly: true })
-    expect(JSON.parse(out.body).fields.find((field: { key: string }) => field.key === 'recallLimit').value).toBe(9)
-  })
-
-  it('removes overrides for reset without dropping unrelated host config', async () => {
-    const editor = makeConfigEditor({ recallLimit: 7, recallInstructions: false, keepHostOnly: 'yes' })
-    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', recallLimit: 5 })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-
-    const { res, out } = capture()
-    await route.handler(settingsReq({ reset: ['recallLimit', 'recallInstructions'] }), res)
-
-    expect(out.code).toBe(200)
-    expect(editor.next()).toEqual({ keepHostOnly: 'yes' })
-  })
-
-  it('requires explicit confirmation before enabling lifecycle writes', async () => {
-    const editor = makeConfigEditor({ vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
-    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-
-    const declined = capture()
-    await route.handler(settingsReq({ values: { catchupMode: 'write' }, confirmWrite: false }), declined.res)
-    expect(declined.out.code).toBe(409)
-    expect(JSON.parse(declined.out.body)).toMatchObject({ ok: false, field: 'catchupMode' })
-    expect(editor.next()).toBeUndefined()
-
-    const confirmed = capture()
-    await route.handler(settingsReq({ values: { catchupMode: 'write' }, confirmWrite: true }), confirmed.res)
-    expect(confirmed.out.code).toBe(200)
-    expect(editor.next()).toEqual({ vaultPath: 'C:/tmp/vault', catchupMode: 'write' })
-  })
-
-  it('rejects a second settings write while the first editor update is pending', async () => {
-    let release: (() => void) | undefined
-    const entry = { name: 'settings-entry' }
-    const edit = vi.fn(async (_entry: unknown, change: (current: Record<string, unknown>) => Record<string, unknown>) => {
-      change({ vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
-      await new Promise<void>((resolve) => { release = resolve })
-    })
-    const { ctx, routes } = makeCtx({ fiber: { entry }, configEditor: { edit } })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-
-    const first = capture()
-    const firstWrite = route.handler(settingsReq({ values: { recallLimit: 9 } }), first.res)
-    await Promise.resolve()
-    expect(edit).toHaveBeenCalledTimes(1)
-
-    for (const [input, error] of [
-      [{ confirmWrite: null, reset: null, values: null }, 'values 必须是对象'],
-      [{ confirmWrite: null, reset: null }, 'reset 必须是字段名数组'],
-      [{ confirmWrite: null }, 'confirmWrite 必须是布尔值'],
-    ] as const) {
-      const invalid = capture()
-      await route.handler(settingsReq(input), invalid.res)
-      expect(invalid.out.code).toBe(400)
-      expect(JSON.parse(invalid.out.body)).toEqual({ ok: false, error })
-    }
-
-    const second = capture()
-    await route.handler(settingsReq({ values: { recallLimit: 10 } }), second.res)
-    expect(second.out.code).toBe(409)
-    expect(JSON.parse(second.out.body)).toMatchObject({ ok: false })
-    expect(edit).toHaveBeenCalledTimes(1)
-
-    release!()
-    await firstWrite
-    expect(first.out.code).toBe(200)
-  })
-
-  it('returns 409 when the config editor is unavailable', async () => {
-    const { ctx, routes } = makeCtx({ fiber: { entry: { name: 'settings-entry' } } })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault', catchupMode: 'check' })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-    const { res, out } = capture()
-
-    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
-
-    expect(out.code).toBe(409)
-    expect(JSON.parse(out.body)).toEqual({ ok: false, error: '宿主不支持插件配置写入' })
-  })
-
-  it('returns 409 when the config editor entry is unavailable', async () => {
-    const editor = makeConfigEditor({ vaultPath: 'C:/tmp/vault' })
-    const { ctx, routes } = makeCtx({ configEditor: editor })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-    const { res, out } = capture()
-
-    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
-
-    expect(out.code).toBe(409)
-    expect(editor.edit).not.toHaveBeenCalled()
-  })
-
-  it('returns 409 when the config editor rejects the edit', async () => {
-    const entry = { name: 'settings-entry' }
-    const edit = vi.fn(async () => { throw new Error('editor rejected') })
-    const { ctx, routes } = makeCtx({ fiber: { entry }, configEditor: { edit } })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-    const { res, out } = capture()
-
-    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
-
-    expect(out.code).toBe(409)
-    expect(JSON.parse(out.body)).toEqual({ ok: false, error: '宿主配置写入失败' })
-  })
-
-  it('returns 409 when the editor silently skips the change callback', async () => {
-    const editor = makeConfigEditor({ vaultPath: 'C:/tmp/vault' }, { callChange: false })
-    const { ctx, routes } = makeCtx({ fiber: { entry: editor.entry }, configEditor: editor })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-    const { res, out } = capture()
-
-    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
-
-    expect(out.code).toBe(409)
-    expect(JSON.parse(out.body)).toEqual({ ok: false, error: '宿主配置编辑器未应用变更' })
-  })
-
-  it('does not bypass the editor when an old host only exposes fiber.update', async () => {
-    const legacyUpdate = vi.fn(async () => {})
-    const { ctx, routes } = makeCtx({ fiber: { update: legacyUpdate } as never })
-    host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
-    const route = routes.find((item) => item.path.endsWith('/settings'))!
-    const { res, out } = capture()
-
-    await route.handler(settingsReq({ values: { recallLimit: 9 } }), res)
-
-    expect(out.code).toBe(409)
-    expect(legacyUpdate).not.toHaveBeenCalled()
-  })
-
   it('registers the six tools and every route without tripping the guard', () => {
     const { ctx, tools, routes } = makeCtx()
 
@@ -626,9 +618,10 @@ describe('host plugin contract', () => {
     ])
     // Looked up by path, not by index: appending a route must not silently
     // re-point an assertion at a different endpoint.
-    expect(routes).toHaveLength(12)
+    expect(routes).toHaveLength(13)
     const byPath = new Map(routes.map((r) => [r.path, r.kind]))
     expect(byPath.get('/api/dsh-unified-agent-memory/status')).toBe('exact')
+    expect(byPath.get('/api/dsh-unified-agent-memory/autonomy')).toBe('exact')
     expect(byPath.get('/api/dsh-unified-agent-memory/search')).toBe('exact')
     expect(byPath.get('/api/dsh-unified-agent-memory/preview')).toBe('exact')
     expect(byPath.get('/api/dsh-unified-agent-memory/note')).toBe('exact')
@@ -641,10 +634,6 @@ describe('host plugin contract', () => {
     // half of the health verdict. Read-only, like the rest.
     expect(byPath.get('/api/dsh-unified-agent-memory/doctor')).toBe('exact')
     expect(byPath.get('/api/dsh-unified-agent-memory/settings')).toBe('exact')
-    // The two answers to the 待确认 queue: `/accept` promotes ONE submission,
-    // `/decide` rules on ONE queued conflict. Both are per-row on purpose; the
-    // vault-wide `promoter --apply` behind a per-row button would decide the
-    // other rows too while looking like it decided one.
     expect(byPath.get('/api/dsh-unified-agent-memory/accept')).toBe('exact')
     expect(byPath.get('/api/dsh-unified-agent-memory/decide')).toBe('exact')
     // The only write that touches the profile rather than the vault: it asks
@@ -663,7 +652,7 @@ describe('host plugin contract', () => {
     const { ctx, routes, effects, disposed } = makeCtx()
 
     host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
-    expect(routes).toHaveLength(12)
+    expect(routes).toHaveLength(13)
 
     // Cordis calls each effect disposer when the fiber is disposed.
     for (const dispose of effects) dispose()
@@ -738,7 +727,7 @@ describe('host plugin contract', () => {
     })
     for (const apply of deferred) apply(child)
 
-    expect(routes).toHaveLength(12)
+    expect(routes).toHaveLength(13)
     expect(routes.map((route) => route.path)).toContain('/api/dsh-unified-agent-memory/preview')
     // The disposers belong to the child fiber, so a reload cannot duplicate.
     for (const dispose of effects) dispose()

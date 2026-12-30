@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from ...domain import state as domain_state
+from ...domain.adjudication import candidate_fact
 from ...domain.facts import _move_to_superseded, active_fact_lines, append_active_facts
 from ...domain.markdown import bare_fact_line, write_provenance, write_stamp
 from ...domain.model import Change, ChangeSet
@@ -24,6 +25,7 @@ from ...infra import vault as vault_mod
 from ...infra.lock import file_lock
 from ...infra.schedule import mark_schedule_run
 from ...infra.store import get_conn, record_audit, update_index
+from ...infra.store.audit import execution_batch
 from ...infra.store.ledger import (
     claim_id_for_text,
     new_claim_id,
@@ -34,7 +36,7 @@ from ...infra.vault import canonical_dir, canonical_path, processed_dir, read_ma
 from ..maintain.conflict_scan import PROPAGATION_SOURCE, scan_propagation
 from . import source_tx
 from .oldfact import resolve_target as _resolve_target
-from .queue import append_conflict, read_conflicts
+from .queue import append_conflict, fact_key, fact_state, pending_facts, read_conflicts
 from .report import print_apply_outcome, print_auto_outcome, print_conflict_warning
 from .review import classify, parse_pending_list, pending_sources, review, target_path
 from .snapshot import read_pending_snapshot, source_fingerprint
@@ -122,8 +124,35 @@ def plan_promotion(vault: Path, entries: list[dict]) -> ChangeSet:
     )
 
 
+def _eligible_entries(vault: Path, entries: list[dict], claims: list[dict] | None,
+                      verified_fact: str) -> tuple[list[dict], list[dict]]:
+    viable: list[dict] = []
+    if claims is not None:
+        for claim in claims:
+            if claim.get("state") != "claimed":
+                continue
+            ok, reason = source_tx.claim_viable(vault, claim)
+            if not ok:
+                source_tx.abort_claim(vault, claim, reason)
+                continue
+            viable.append(claim)
+            source_tx.mark_claim(vault, claim, "promoting")
+        claim_names = {claim["name"] for claim in viable}
+        entries = [e for e in entries if source_tx.source_name(e) in claim_names]
+    eligible = []
+    for entry in entries:
+        fact, uncertain = candidate_fact(entry.get('内容') or entry.get('fact') or '')
+        key = fact_key(fact)
+        if key != verified_fact and (uncertain or fact_state(vault, key).get('status') == 'held'):
+            continue
+        eligible.append(entry)
+    return eligible, viable
+
+
+@execution_batch
 def promote(
     vault: Path, entries: list[dict], *, locked: bool = False, claims: list[dict] | None = None,
+    verified_fact: str = '',
 ) -> list[str]:
     """Plan the promotion, then hand the ChangeSet to the one executor.
 
@@ -139,21 +168,16 @@ def promote(
     more steps around this one (auto_promote adds archiving); the executor
     then runs without re-acquiring the non-reentrant lock.
     """
-    viable: list[dict] = []
-    if claims is not None:
-        for claim in claims:
-            if claim.get("state") != "claimed":
-                continue
-            ok, reason = source_tx.claim_viable(vault, claim)
-            if not ok:
-                source_tx.abort_claim(vault, claim, reason)
-                continue
-            viable.append(claim)
-            source_tx.mark_claim(vault, claim, "promoting")
-        claim_names = {claim["name"] for claim in viable}
-        entries = [e for e in entries if source_tx.source_name(e) in claim_names]
-    changeset = plan_promotion(vault, entries)
-    applied = vault_mod.apply(vault, changeset, take_lock=not locked)
+    eligible, viable = _eligible_entries(vault, entries, claims, verified_fact)
+    changeset = plan_promotion(vault, eligible)
+    try:
+        applied = vault_mod.apply(vault, changeset, take_lock=not locked)
+    except Exception:
+        for change in changeset.changes:
+            for source in {source for source, _ in change.facts}:
+                record_audit(vault, source, "promote", change.doc.name, outcome="failed",
+                             operation=f"promote:{source}:{change.doc.name}", reason_code="write_failed")
+        raise
     promoted: list[str] = []
     audited: list[tuple[str, str, str]] = []
     today = time.strftime("%Y-%m-%d")
@@ -164,7 +188,8 @@ def promote(
     # Audit AFTER the writes: record_audit opens its own connection, and the
     # file writes above hold no database transaction, so chaining is safe.
     for src, doc_name, fact in audited:
-        record_audit(vault, src, "promote", doc_name, fact[:200])
+        record_audit(vault, src, "promote", doc_name, fact[:200],
+                     operation=f"promote:{src}:{doc_name}", reason_code="accepted")
     # Batch D: refresh the ledger projection for the touched notes and close
     # the superseded claims' validity windows (the pairing rode in the
     # ChangeSet meta, because only the planner knows old-bare → new-id).
@@ -300,12 +325,15 @@ def _run_claims(
     """Claim each source, promote its snapshot entries, verify and archive it."""
     states: dict[str, str] = {}
     claims: list[dict] = []
+    held = held | {name for state in pending_facts(vault) for name, version in state['sources'].items()
+                   if fingerprints.get(name) == version}
     for name in sorted(source_names):
         source_entries = [e for e in entries if source_tx.source_name(e) == name]
         claim = source_tx.claim_source(
             vault, name, str(fingerprints.get(name, "")), source_entries,
         )
         if claim.get("ok"):
+            claim['hold_source'] = name in held
             claims.append(claim)
             states[name] = "claimed"
         else:
@@ -478,6 +506,9 @@ def accept(vault: Path, name: str) -> dict:
                 "promoted": 0, "duplicates": 0, "conflicts": 0}
 
     result = review(vault, verbose=False, only={name})
+    if result.get('held_evidence'):
+        return {'ok': False, 'name': name, 'reason': 'evidence-pending', 'promoted': 0,
+                'duplicates': result['duplicates'], 'conflicts': result['conflicts']}
     if result["conflicts"]:
         return {"ok": False, "name": name, "reason": "conflicts",
                 "promoted": 0, "duplicates": result["duplicates"],
@@ -498,16 +529,8 @@ def accept(vault: Path, name: str) -> dict:
         status = run["states"].get(name, "changed")
     if promoted:
         _refresh_index(vault)
-    if status == "archived":
-        return {"ok": True, "name": name, "reason": None,
-                "promoted": promoted, "duplicates": result["duplicates"], "conflicts": 0}
-    if status == "archive-failed":
-        return {"ok": False, "name": name, "reason": "archive-failed",
-                "promoted": promoted, "duplicates": result["duplicates"], "conflicts": 0}
-    if status == "archived-prev":
-        return {"ok": False, "name": name, "reason": "changed",
-                "promoted": promoted, "duplicates": result["duplicates"], "conflicts": 0}
-    return {"ok": False, "name": name, "reason": "changed",
+    reason = None if status == "archived" else "archive-failed" if status == "archive-failed" else "changed"
+    return {"ok": status == "archived", "name": name, "reason": reason,
             "promoted": promoted, "duplicates": result["duplicates"], "conflicts": 0}
 
 
@@ -527,7 +550,7 @@ def auto_promote_outcome(vault: Path) -> dict:
     with file_lock(vault):
         journal_recovery = journal_mod.recover(vault)
         recovered = source_tx.recover_claims(vault)
-    result = review(vault, verbose=False)
+    result = review(vault, verbose=False, automatic=True)
     fingerprints = result.get("source_fingerprints", {})
     with file_lock(vault):
         recovered += source_tx.recover_pending(vault)
@@ -552,8 +575,9 @@ def auto_promote_outcome(vault: Path) -> dict:
         "promoted": run["promoted"], "duplicates": result["duplicates"],
         "conflicts": result["conflicts"], "cross_conflicts": result["cross_conflicts"],
         "supersessions": result["supersessions"], "adjudicated": result["adjudicated"],
-        "sources": sorted(source_files), "recovered": recovered,
-        "archived": run["archived"], "held_conflict": run["held_conflict"],
+        "sources": sorted(source_files), "source_fingerprints": fingerprints, "recovered": recovered,
+        "archived": run["archived"], "held_conflict": sorted(set(run['held_conflict']) & held),
+        'held_evidence': sorted(set(run['held_conflict']) - held), 'quarantined': result.get('quarantined', 0),
         "changed": sorted(name for name in source_files if name not in processed),
         "new_version_held": run["new_version_held"], "archive_failed": run["archive_failed"],
         "rejected": rejected, "ran": ran, "journal_recovered": bool(journal_recovery.get("recovered")),

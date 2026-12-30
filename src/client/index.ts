@@ -19,7 +19,10 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { clearBridgeContext, setBridgeContext } from './agent-bridge.ts'
-import { MemoryOverlay, MemorySettings, MemoryTrigger } from './Panel.tsx'
+import { MemoryOverlay, MemoryTrigger } from './Panel.tsx'
+import { SettingsCard } from './SettingsCard.tsx'
+import { NS } from './settings.ts'
+import { SETTINGS_SLOT, settingsScopeOf } from './settings-host.ts'
 
 export const name = 'dsh-unified-agent-memory'
 
@@ -46,15 +49,11 @@ const TRIGGER_SLOT = 'sidebar.footer.action'
  */
 const OVERLAY_SLOT = 'shell.overlay'
 
-const SETTINGS_SLOT = 'settings.section'
-
 /** Registrant id within the footer slot; keeps the seat stable across reloads. */
 const SEAT_ID = 'dsh-unified-agent-memory'
 
 /** Distinct cell key in the overlay; a fresh id never replaces a shipped entry. */
 const OVERLAY_ID = 'dsh-unified-agent-memory-sheet'
-
-const SETTINGS_ID = 'dsh-unified-agent-memory-settings'
 
 /** Minimal shape of the client `slots` service used here. */
 interface SlotsService {
@@ -62,7 +61,12 @@ interface SlotsService {
   inject(name: string, callback: () => void | (() => void)): unknown
   /** Occupy a seat with a component; returns the disposer. */
   register(
-    entry: { name: string; id: string; order?: number; label?: string },
+    entry: { name: string; id: string } | {
+      name: typeof SETTINGS_SLOT
+      key: string
+      locale: string
+      inject: () => { settingsScope: ReturnType<typeof settingsScopeOf> }
+    },
     component: unknown,
   ): () => void
 }
@@ -75,7 +79,7 @@ export function apply(ctx: Context): void {
   // the plugin still loads, it just contributes no client UI.
   if (!slots) return
 
-  // Kept for the health pane's hand-off: `sessions` is read lazily off this
+  // Kept for the pending queue's hand-off: `sessions` is read lazily off this
   // context at click time (see agent-bridge), because declaring it in `inject`
   // would make a host without it fail the whole module.
   setBridgeContext(ctx)
@@ -98,7 +102,7 @@ export function apply(ctx: Context): void {
   ))
 
   slots.inject(SETTINGS_SLOT, () => slots.register(
-    { name: SETTINGS_SLOT, id: SETTINGS_ID, order: 35, label: '记忆系统' },
-    MemorySettings,
+    { name: SETTINGS_SLOT, key: NS, locale: NS, inject: () => ({ settingsScope: settingsScopeOf(ctx) }) },
+    SettingsCard,
   ))
 }

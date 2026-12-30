@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -36,13 +36,47 @@ function cfg(overrides: Partial<PluginConfig> = {}): PluginConfig {
     vaultPath: vault,
     pythonPath: 'python-does-not-exist',
     corePath: core,
+    catchupMode: 'write',
     agentName: 'dsh-desktop',
     agentNameSource: 'profile',
+    recall: 'off',
+    recallLimit: 8,
+    recallMaxChars: 1000,
+    recallMinQueryChars: 1,
+    recallTimeoutMs: 1000,
+    recallInstructions: false,
     ...overrides,
   }
 }
 
 const REPO = join(import.meta.dirname, '..', 'vault-template')
+
+function seedRecoveryFiles() {
+  const directory = join(home, '.dsh')
+  mkdirSync(directory, { recursive: true })
+  const backups = new Map<string, Buffer>()
+  const same = new Date(2020, 0, 1)
+  for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+    const source = join(directory, name)
+    if (!existsSync(source)) writeFileSync(source, '# host instructions\n')
+    for (const suffix of ['', '-01', '-02', '-03', '-04']) {
+      const path = `${source}.bak-20260101-000000-000${suffix}`
+      const bytes = Buffer.from(`${name}\0${suffix}\r\n恢复材料`)
+      backups.set(path, bytes)
+      writeFileSync(path, bytes)
+      utimesSync(path, same, same)
+    }
+  }
+  const temp = join(directory, 'AGENTS.md.tmp-deploy')
+  writeFileSync(temp, 'generated')
+  utimesSync(temp, same, same)
+  return {
+    temp,
+    checkBackups() {
+      for (const [path, bytes] of backups) expect(readFileSync(path)).toEqual(bytes)
+    },
+  }
+}
 
 /** The version the running build reports, read the way the boot pass reads it. */
 function readPackageVersion(): string {
@@ -87,6 +121,61 @@ describe('reconcile — first run on a machine that was never set up', () => {
 })
 
 describe('reconcile — an installed machine', () => {
+  it.each(['state', 'registry'] as const)('preserves a pending %s write before running upgrade writers', async kind => {
+    const { temp, checkBackups } = seedRecoveryFiles()
+    const path = kind === 'state'
+      ? join(home, '.unified-memory', 'upgrade.json.tmp-upgrade')
+      : join(vault, '50-Agent-Context', 'Agent提交区', '前缀登记.md.tmp-upgrade')
+    mkdirSync(dirname(path), { recursive: true })
+    const pending = Buffer.from('pending\0recovery\r\n')
+    writeFileSync(path, pending)
+    const outcome = await reconcile(cfg(), home)
+    expect(outcome?.result?.ok).toBe(false)
+    expect(outcome?.cleanup).toBeNull()
+    expect(readFileSync(path)).toEqual(pending)
+    expect(readFileSync(temp, 'utf8')).toBe('generated')
+    expect(existsSync(join(home, '.unified-memory', 'bin'))).toBe(false)
+    checkBackups()
+  })
+
+  it('does not write through an upgrade temporary linked to recovery material', async () => {
+    const { checkBackups } = seedRecoveryFiles()
+    const bin = join(home, '.unified-memory', 'bin')
+    mkdirSync(bin, { recursive: true })
+    const shim = process.platform === 'win32' ? 'memory.cmd' : 'memory'
+    const backup = join(home, '.dsh', 'AGENTS.md.bak-20260101-000000-000')
+    symlinkSync(backup, join(bin, `${shim}.tmp-upgrade`), 'file')
+    const outcome = await reconcile(cfg(), home)
+    expect(outcome?.result?.ok).toBe(false)
+    expect(outcome?.cleanup).toBeNull()
+    expect(existsSync(join(bin, shim))).toBe(false)
+    checkBackups()
+  })
+
+  it('preserves every backup before and after an upgrade and repeated startup', async () => {
+    const { temp, checkBackups } = seedRecoveryFiles()
+    checkBackups()
+    const first = await reconcile(cfg(), home)
+    expect(first?.result).not.toBeNull()
+    expect(first?.cleanup?.removed.map(item => item.path)).toContain(temp)
+    checkBackups()
+    _resetUpgradeForTesting()
+    startUpgradeReconcile(cfg(), home)
+    await vi.waitFor(() => expect(getUpgradeReport()?.cleanup?.removed).toEqual([]))
+    checkBackups()
+  })
+
+  it('does not sweep a different vault selected while an upgrade is running', async () => {
+    const { temp, checkBackups } = seedRecoveryFiles()
+    const config = cfg()
+    const pending = reconcile(config, home)
+    config.vaultPath = join(home, 'changed-vault')
+    const outcome = await pending
+    expect(outcome?.cleanup).toBeNull()
+    expect(readFileSync(temp, 'utf8')).toBe('generated')
+    checkBackups()
+  })
+
   it('plans and runs, and the report carries both halves', async () => {
     const report = await reconcile(cfg(), home)
 
@@ -99,7 +188,7 @@ describe('reconcile — an installed machine', () => {
     expect(report?.result?.steps.some((s) => s.name === 'shim')).toBe(true)
   })
 
-  it('writes nothing when the plan is clean', async () => {
+  it('skips an already clean upgrade and only removes known stale temporaries', async () => {
     // A clean plan needs every artifact ok AND a recorded version equal to the
     // running one. Build that state by hand: shim in place, registry present,
     // template files copied, one instruction file detected.
@@ -123,9 +212,12 @@ describe('reconcile — an installed machine', () => {
       'utf8',
     )
 
+    const { checkBackups, temp } = seedRecoveryFiles()
     const report = await reconcile(cfg(), home)
 
     expect(report?.plan.clean).toBe(true)
+    expect(report?.cleanup?.removed.map(item => item.path)).toEqual([temp])
+    checkBackups()
     // No result means the runner was never called: "clean" is a no-op, not a
     // run that happened to write nothing.
     expect(report?.result).toBeNull()
@@ -185,12 +277,27 @@ describe('reconcile — an installed machine', () => {
 
 describe('startUpgradeReconcile', () => {
   it.each(['check', 'invalid'] as const)('leaves automatic bootstrap untouched in %s mode', async (catchupMode) => {
+    const { temp, checkBackups } = seedRecoveryFiles()
     const before = readdirSync(home)
+    expect(await reconcile(cfg({ catchupMode }), home)).toBeNull()
     startUpgradeReconcile(cfg({ catchupMode }), home)
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(getUpgradeReport()).toBeNull()
     expect(readdirSync(home)).toEqual(before)
     expect(readdirSync(vault)).toEqual([])
+    expect(readFileSync(temp, 'utf8')).toBe('generated')
+    checkBackups()
+  })
+
+  it('checks the mode again when a queued startup actually begins', async () => {
+    const { temp, checkBackups } = seedRecoveryFiles()
+    const config = cfg({ catchupMode: 'write' })
+    startUpgradeReconcile(config, home)
+    config.catchupMode = 'check'
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(getUpgradeReport()).toBeNull()
+    expect(readFileSync(temp, 'utf8')).toBe('generated')
+    checkBackups()
   })
 
   it('returns immediately instead of waiting for the pass', async () => {

@@ -1,10 +1,7 @@
 /**
- * Task 7 — client panel rebuild guards.
+ * Task 8 — client panel navigation and ownership guards.
  *
- * These are source-level (static) assertions, not render tests: the browser half
- * is bundled against the DSH client runtime, so there is no DOM to mount in the
- * Node test environment. Each assertion pins one binding constraint of the
- * rebuild brief:
+ * The source-level assertions pin the binding constraints of the rebuild brief:
  *
  *  1. theming goes through DSH alias tokens only, so the panel tracks the host
  *     theme instead of hard-coding colours;
@@ -14,20 +11,114 @@
  *     plugin bundle.
  */
 
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
+import * as deps from '../src/deps.ts'
+import { ActivityPage, AutonomyOverview, LibraryPage, RuntimePage } from '../src/client/AutonomyOverview.tsx'
+import { Console, SearchSurface } from '../src/client/Console.tsx'
+import { MemoryPanel } from '../src/client/Panel.tsx'
+import * as store from '../src/client/store.ts'
+import { PANEL_CSS } from '../src/client/styles.ts'
+import { createPanelState } from '../src/client/types.ts'
+
+vi.mock('../src/deps.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/deps.ts')>()),
+  useEffect: vi.fn(),
+  useRef: vi.fn((current: unknown) => ({ current })),
+  useState: vi.fn((initial: unknown) => [typeof initial === 'function' ? initial() : initial, vi.fn()]),
+}))
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
 const read = (p: string) => readFileSync(resolve(ROOT, p), 'utf-8')
 
+type TestProps = { children?: ReactNode; [key: string]: unknown }
+
+function childrenOf(node: ReactNode): ReactNode[] {
+  return isValidElement<TestProps>(node) ? Children.toArray(node.props.children) : []
+}
+
+function elementsOf(node: ReactNode): Array<ReactElement<TestProps>> {
+  return childrenOf(node).filter(isValidElement) as Array<ReactElement<TestProps>>
+}
+
+function textContent(node: ReactNode): string {
+  if (!isValidElement<TestProps>(node)) return typeof node === 'string' ? node : ''
+  return childrenOf(node).map(textContent).join('')
+}
+
+function ariaLabels(node: ReactNode): string[] {
+  if (!isValidElement<TestProps>(node)) return []
+  const own = typeof node.props['aria-label'] === 'string' ? [node.props['aria-label']] : []
+  return own.concat(childrenOf(node).flatMap(ariaLabels))
+}
+
+const defaultUseState = (initial: unknown) => [
+  typeof initial === 'function' ? (initial as () => unknown)() : initial,
+  vi.fn(),
+] as never
+
+const stateValues: unknown[] = []
+const stateSetters: Array<ReturnType<typeof vi.fn>> = []
+let stateCursor = 0
+
+function resetStateMock(): void {
+  vi.mocked(deps.useState).mockReset()
+  vi.mocked(deps.useState).mockImplementation(defaultUseState)
+  stateValues.length = 0
+  stateSetters.length = 0
+  stateCursor = 0
+}
+
+function installStateHarness(): void {
+  stateValues.length = 0
+  stateSetters.length = 0
+  stateCursor = 0
+  vi.mocked(deps.useState).mockReset()
+  vi.mocked(deps.useState).mockImplementation(((initial: unknown) => {
+    const index = stateCursor++
+    if (!(index in stateValues)) {
+      stateValues[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial
+      stateSetters[index] = vi.fn((next: unknown) => {
+        stateValues[index] = typeof next === 'function'
+          ? (next as (value: unknown) => unknown)(stateValues[index])
+          : next
+      })
+    }
+    return [stateValues[index], stateSetters[index]]
+  }) as never)
+}
+
+function renderPanel(autonomy: ReturnType<typeof store.current>) {
+  vi.spyOn(store, 'useMemoryState').mockReturnValue(autonomy)
+  stateCursor = 0
+  return MemoryPanel()
+}
+
+function panelBody(panel: ReactNode): Array<ReactElement<TestProps>> {
+  const main = elementsOf(panel).find(element => element.type === 'main')
+  return main ? elementsOf(main) : []
+}
+
+function tabs(panel: ReactNode): Array<ReactElement<TestProps>> {
+  const nav = elementsOf(panel).find(element => element.type === 'nav')
+  return nav ? elementsOf(nav) : []
+}
+
+function activePagePanel(panel: ReactNode): ReactElement<TestProps> {
+  const active = panelBody(panel).find(element => element.props.role === 'tabpanel')
+  if (!active) throw new Error('No active page panel')
+  return active
+}
+
 describe('client panel rebuild', () => {
   it('uses only DSH alias tokens for custom properties', () => {
     const css = read('src/client/styles.ts')
     const customProps = [...css.matchAll(/--[a-z0-9-]+/g)].map((m) => m[0])
-    const nonDsh = customProps.filter((p) => !p.startsWith('--dsw-'))
+    const nonDsh = customProps.filter((p) => !p.startsWith('--dsw-') && p !== '--obs-gutter')
     expect(nonDsh).toEqual([])
   })
 
@@ -55,6 +146,49 @@ describe('client panel rebuild', () => {
     // horizontal offset is declared.
     expect(sheet, 'sheet needs a vertical anchor').toMatch(/(top|bottom)\s*:/)
     expect(sheet, 'sheet needs a horizontal anchor').toMatch(/(left|right)\s*:/)
+    expect(sheet).toMatch(/box-sizing:\s*border-box/)
+    expect(sheet).toMatch(/width:\s*min\(380px,\s*calc\(100vw - 24px\)\)/)
+  })
+
+  it('stacks the search scope, lets the clear button wrap and reserves room for results', () => {
+    expect(PANEL_CSS).toMatch(/\.dsh-memory-search\s*\{[^}]*display: grid;[^}]*grid-template-columns: minmax\(0, 1fr\)/)
+    expect(PANEL_CSS).toMatch(/\.dsh-memory-bar\s*\{[^}]*display: flex;[^}]*flex-wrap: wrap/)
+    expect(PANEL_CSS).toMatch(/\.dsh-memory-search-input\s*\{[^}]*flex: 1 1 8em;[^}]*min-width: 0/)
+    expect(PANEL_CSS).toMatch(/\.dsh-memory-panel-body\s*\{[^}]*min-height: min\(164px, 75vh\)/)
+  })
+
+  it('uses one scroll surface and only clamps collapsed activity reasons on the 380px first screen', () => {
+    const css = PANEL_CSS
+    expect(css).toMatch(/\.dsh-memory-sheet\s*\{[^}]*overflow-y: auto;[^}]*container: obs-body \/ inline-size/)
+    expect(css).toMatch(/\.dsh-memory-head\s*\{[^}]*position: sticky/)
+    expect(css).not.toContain('dsh-memory-pane-scroll')
+    expect(css).toMatch(/\.dsh-memory-search\s*\{[^}]*gap: 8px;[^}]*margin: 2px 0 10px/)
+    expect(css).toMatch(/\.dsh-memory-bar\s*\{[^}]*min-height: 40px/)
+    expect(css).toMatch(/\.dsh-memory-now\s*\{[^}]*min-height: 112px/)
+    expect(css).toMatch(/\.dsh-memory-events li\s*\{[^}]*min-height: 84px/)
+    const clamp = /\.dsh-memory-event-reason > span\[data-expanded='false'\]\s*\{[^}]*-webkit-line-clamp: 2;[^}]*overflow: hidden;[^}]*\}/
+    expect(css).toMatch(clamp)
+    expect(css.replace(clamp, '')).not.toMatch(/line-clamp|overflow-x:\s*(?:auto|hidden|scroll)/)
+  })
+
+  it('reduces visible activity before stacking summaries and relocating sync, without shrinking text', () => {
+    const responsive = PANEL_CSS.match(/^@(?:media \((?:max-|pointer:)|container obs-body )[\s\S]*?^\}/gm) ?? []
+    const rules = (query: string) => responsive.find(block => block.startsWith(query)) ?? ''
+    expect(responsive.join('\n')).not.toMatch(/font-size|transform|zoom|dsh-memory-metrics/)
+    expect(rules('@media (max-width: 359px)')).toContain('--obs-gutter: 12px')
+    expect(rules('@media (max-width: 279px)')).toContain('--obs-gutter: 8px')
+    const hideThird = "[data-expanded='false'] li:nth-child(n+3) { display: none; }"
+    const hideSecond = "[data-expanded='false'] li:nth-child(n+2) { display: none; }"
+    expect(rules('@media (max-height: 663px)')).toContain(hideThird)
+    expect(rules('@media (max-height: 513px)')).toContain(hideSecond)
+    expect(rules('@media (max-height: 365px)')).toContain('.dsh-memory-head { position: static; }')
+    const narrow = rules('@container obs-body (width < 320px)')
+    const smallest = rules('@container obs-body (width < 256px)')
+    expect(narrow).toContain('.dsh-memory-composition { grid-template-columns: minmax(0, 1fr); }')
+    expect(narrow).toContain(hideThird)
+    expect(smallest).toContain(hideSecond)
+    expect(smallest).toContain(".dsh-memory-sheet[data-page='overview'] .dsh-memory-head .dsh-memory-sync { display: none; }")
+    expect(smallest).toContain('.dsh-memory-now .dsh-memory-sync { display: block; }')
   })
 
   // Per the DSH plugin contract, a frame-wide floating surface belongs in the
@@ -65,8 +199,10 @@ describe('client panel rebuild', () => {
     const entry = read('src/client/index.ts')
     expect(entry).toContain("'shell.overlay'")
     expect(entry).toContain("'sidebar.footer.action'")
-    expect(entry).toContain("'settings.section'")
-    expect(entry).toContain("label: '记忆系统'")
+    expect(entry).not.toContain("'settings.section'")
+    expect(entry).toContain('key: NS')
+    expect(entry).toContain('locale: NS')
+    expect(entry).toContain('settingsScope: settingsScopeOf(ctx)')
     // The overlay layer is click-through, so the sheet's own cell must opt back
     // into pointer events or every click falls through to the app underneath.
     const css = read('src/client/styles.ts')
@@ -82,70 +218,104 @@ describe('client panel rebuild', () => {
   })
 })
 
-// ── The badge: "可更新", and the click that opens the panel ─────────
-//
-// No renderer here either, so what is pinned is the wiring that a component
-// test would otherwise catch: the label is drawn from `updateBadge`, while the
-// footer click only opens/closes the panel. Installation belongs to the explicit
-// action in the panel header.
-describe('sidebar update badge', () => {
-  const panel = read('src/client/Panel.tsx')
-  /** Strip comments: a mention in prose must not satisfy a wiring assertion. */
-  const code = panel.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
-  const trigger = code.slice(code.indexOf('export function MemoryTrigger'))
+describe('main panel header', () => {
+  afterEach(() => { vi.restoreAllMocks() })
 
-  it('labels the trigger from updateBadge instead of the 6px dot alone', () => {
-    expect(code).toContain('updateBadge(notice, progress)')
-    expect(code).toContain('badge.label')
-    expect(code).toContain('dsh-memory-badge')
-  })
-
-  it('only opens or closes the panel from the footer trigger', () => {
-    const click = /onClick:\s*function\s*\(\)\s*\{([\s\S]*?)\n    \}/.exec(trigger)?.[1] ?? ''
-    expect(click, 'click handler must be readable').not.toBe('')
-    expect(click).toContain('setOpen(true)')
-    expect(click).toContain('setOpen(false)')
-    expect(click).not.toContain('runUpdate()')
-  })
-
-  it('prints the install phase under the console, not just the offer', () => {
-    // "有新版本" left on screen after a failed install is the panel contradicting
-    // what the user just watched happen.
-    expect(code).toContain('updateLine(notice, progress)')
-  })
-
-  it('uses the phase-aware badge for the sidebar dot', () => {
-    expect(trigger).toContain('hasUpdate: badge.installs')
-    expect(trigger).not.toContain('hasUpdate: data?.updateAvailable === true')
-  })
-
-  it('styles the badge, and only widens the trigger in the row seat', () => {
-    // The rail seat is a 36px square: four characters there would wrap or push
-    // the neighbouring actions aside, so the label is drawn for `wide` only.
-    const css = read('src/client/styles.ts')
-    expect(css).toMatch(/\.dsh-memory-badge\s*\{/)
-    expect(css).toMatch(/\.dsh-memory-trigger\[data-wide="row"\]\s*\{[^}]*width:\s*auto/)
-    expect(code).toContain('wide && badge.label !== null')
-  })
-})
-
-describe('conflict decisions', () => {
-  it('requires an explicit confirmation before writing a ruling', () => {
-    const console = read('src/client/Console.tsx')
-    expect(console).toContain('function ConflictConfirm')
-    expect(console).toContain("role: 'dialog'")
-    expect(console).toContain('这会移除当前记忆并写入来提交')
-    expect(console).toContain('onClick: function () { askRule(it.key, c.value) }')
+  it('forwards the complete read state and exposes settings but no processing dialog', () => {
+    const { autonomy } = createPanelState()
+    const panel = renderPanel(autonomy)
+    const children = elementsOf(panel)
+    const header = children.find(child => child.type === 'header')
+    const body = panelBody(panel)
+    const page = activePagePanel(panel)
+    expect(textContent(header)).toBe('记忆观测同步时间未知查找设置')
+    expect(body[0]).toMatchObject({ type: SearchSurface })
+    expect(childrenOf(page)[0]).toMatchObject({ type: Console, props: { autonomy } })
+    expect(children.some(child => child.type === 'dialog')).toBe(false)
   })
 })
 
 describe('panel action states', () => {
-  it('offers a settings retry and guards save completion after unmount', () => {
+  it('keeps settings in the plugin settings page and exposes only its panel entry point', () => {
     const panel = read('src/client/Panel.tsx')
-    expect(panel).toContain('function retryLoad()')
-    expect(panel).toContain('onClick: retryLoad')
-    expect(panel).toContain('savingRef.current')
-    expect(panel).toContain('if (!aliveRef.current) return')
-    expect(panel).toContain('暂无可编辑的设置。')
+    expect(panel).toContain('await openPluginSettings()')
+    expect(panel).toContain('if (await openPluginSettings()) setOpen(false)')
+    expect(panel).not.toContain('SettingsCard')
+    expect(panel).not.toContain('SettingsForm')
+    expect(panel).not.toContain('setSettingsView')
+  })
+})
+
+describe('panel navigation and page ownership', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    resetStateMock()
+  })
+
+  it('switches the active tab and mounts the matching page component', () => {
+    installStateHarness()
+    const { autonomy } = createPanelState()
+    const pages = [
+      ['overview', Console],
+      ['activity', ActivityPage],
+      ['library', LibraryPage],
+      ['runtime', RuntimePage],
+    ] as const
+    let panel = renderPanel(autonomy)
+
+    const initialTabs = tabs(panel)
+    expect(initialTabs.map(tab => tab.props.children)).toEqual(['总览', '活动', '库', '异常与运行'])
+    initialTabs[0].props.onClick?.()
+    panel = renderPanel(autonomy)
+
+    for (const [id, component] of pages) {
+      const currentTabs = tabs(panel)
+      const index = pages.findIndex(page => page[0] === id)
+      currentTabs[index].props.onClick?.()
+      panel = renderPanel(autonomy)
+      const active = activePagePanel(panel)
+      const page = childrenOf(active)[0]
+      expect(active.props.id).toBe(`dsh-memory-page-${id}`)
+      expect(active.props['aria-labelledby']).toBe(`dsh-memory-tab-${id}`)
+      expect(tabs(panel)[index].props['aria-selected']).toBe(true)
+      expect(page).toMatchObject({ type: component })
+    }
+
+    tabs(panel)[0].props.onClick?.()
+    renderPanel(autonomy)
+  })
+
+  it('keeps each page responsible for its own information group', () => {
+    const { autonomy } = createPanelState()
+    const read = { ...autonomy, source: 'live' as const }
+    const views = [
+      { render: () => AutonomyOverview({ read }), own: ['现在', '关键结论', '最近变化'] },
+      { render: () => ActivityPage({ read }), own: ['活动记录', '裁决记录'] },
+      { render: () => LibraryPage({ read }), own: ['库健康', '召回质量', '来源贡献'] },
+      { render: () => RuntimePage({ read }), own: ['异常与自愈'] },
+    ]
+
+    for (const view of views) {
+      const rendered = view.render()
+      expect(ariaLabels(rendered)).toEqual(expect.arrayContaining(view.own))
+    }
+    expect(textContent(RuntimePage({ read }))).toContain('运行详情')
+    const linked = textContent(AutonomyOverview({ read, onOpenActivity: vi.fn() }))
+    expect(linked).toContain('查看活动记录')
+    expect(linked).not.toContain('全部活动')
+  })
+
+  it('keeps moved activity, library and runtime sections out of the overview', () => {
+    const { autonomy } = createPanelState()
+    const rendered = AutonomyOverview({ read: { ...autonomy, source: 'live' as const } })
+    const text = textContent(rendered)
+    const labels = ariaLabels(rendered)
+
+    expect(labels).toEqual(expect.arrayContaining(['现在', '关键结论', '最近变化']))
+    expect(labels).not.toContain('活动记录')
+    expect(labels).not.toContain('库健康')
+    expect(labels).not.toContain('召回质量')
+    expect(labels).not.toContain('异常与自愈')
+    expect(text).not.toContain('运行详情')
   })
 })

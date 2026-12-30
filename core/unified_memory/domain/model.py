@@ -83,3 +83,5 @@ class ChangeSet:
     reason: str
     changes: tuple[Change, ...]
     replan: Callable[[], "ChangeSet"] | None = None
+    validate: Callable[[], bool] | None = None
+    prepare_snapshot: Callable[[], dict] | None = None

@@ -21,7 +21,7 @@ from unified_memory.app.ingest import digest as digest_mod
 from unified_memory.domain.markdown import claim_id_of
 from unified_memory.infra import hookstate
 from unified_memory.infra.store import get_meta
-from unified_memory.infra.vault import canonical_path, read_maybe
+from unified_memory.infra.vault import canonical_path, processed_dir, read_maybe, submission_dir
 
 class EnsureBackfilledTest(unittest.TestCase):
     def setUp(self):
@@ -114,11 +114,13 @@ class CatchupDrainsQueueTest(unittest.TestCase):
             return_value=["缓存目录已迁移到 D 盘"],
         ), patch.object(digest_mod, "digest", wraps=digest_mod.digest) as consume:
             report = catchup.run(self.vault)
-        consume.assert_called_once_with(self.vault, source="queue")
+        consume.assert_called_once_with(self.vault, source="queue", budget=2)
         self.assertEqual(report["backfill"]["status"], "ran")
         self.assertEqual(report["queue"]["written"], 1)
-        inbox = self.vault / "50-Agent-Context" / "Agent提交区"
-        self.assertEqual(len(list(inbox.glob("digest-*.md"))), 1)
+        self.assertEqual(list(submission_dir(self.vault).glob("digest-*.md")), [])
+        archived = list(processed_dir(self.vault).glob("digest-*.md"))
+        self.assertEqual(len(archived), 1)
+        self.assertIn(archived[0].name, report["jobs"]["promote"]["archived"])
         # The marker is set too: the backfill never fires again.
         self.assertTrue(get_meta(self.vault, backfill_mod.BACKFILL_MARKER_KEY))
         second = catchup.run(self.vault)

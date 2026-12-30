@@ -138,6 +138,8 @@ class CheckAndDryRunTest(RunnerHarness):
     def test_normal_check_writes_nothing(self):
         before = self.snapshot()
         code, out, _ = self.run_runner("--check")
+        self.assertEqual(out['source'], 'lifecycle_once')
+        self.assertNotIn('nextDueAt', out)
         self.assertEqual(code, runner.EXIT_DUE)
         self.assertTrue(out["check"]["promote"])
         self.assertTrue(out["heartbeat_stale"], "no run has ever happened")

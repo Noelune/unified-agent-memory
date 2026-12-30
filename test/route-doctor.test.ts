@@ -10,31 +10,51 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { DOCTOR_PATH, buildDoctorArgs, shapeDoctorResult } from '../src/route-doctor.ts'
+import { DOCTOR_PATH, shapeDoctorResult } from '../src/route-doctor.ts'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { publishPatrol } from './doctor-fixture.ts'
 
 function envelope(data: unknown): string {
   return JSON.stringify({ ok: true, command: 'doctor', data })
 }
 
-describe('buildDoctorArgs', () => {
-  it('asks for the machine-readable report', () => {
-    expect(buildDoctorArgs()).toEqual(['doctor', '--json'])
-  })
-
-  it('never adds --strict: a warning must not make the read look like a crash', () => {
-    expect(buildDoctorArgs()).not.toContain('--strict')
-  })
-})
-
 describe('shapeDoctorResult', () => {
-  it('keeps the issue list verbatim', () => {
+  it('requires a complete measured patrol for an empty result and matching attempt evidence for a repair', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'uam-patrol-shape-')))
+    const vault = join(root, 'vault')
+    mkdirSync(join(vault, '50-Agent-Context'), { recursive: true })
+    try {
+      const clean = JSON.parse(publishPatrol(root, vault, 'clean'))
+      expect(shapeDoctorResult(JSON.stringify(clean), vault).patrol?.incidents).toEqual([])
+      for (const result of ['partial', 'failed']) {
+        expect(shapeDoctorResult(JSON.stringify({ ...clean, data: { ...clean.data, result } }), vault).ok).toBe(false)
+      }
+      const report = JSON.parse(publishPatrol(root, vault, 'issue'))
+      const row = report.data.incidents[0]
+      Object.assign(row, { action: 'refresh-index', outcome: 'ran', verdict: 'verified', recheckId: 'unrelated' })
+      expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0].verdict).toBeNull()
+      row.recheckId = row.receiptId
+      expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0].verdict).toBeNull()
+      row.code = 'index-stale'
+      expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0].verdict).toBe('已修复，复查通过')
+      row.since = 'missing'
+      row.receiptId = null
+      expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0]).toMatchObject({ since: null, action: null, verdict: null })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 10000)
+
+  it('keeps findings without forwarding raw diagnostic text or commands', () => {
     const p = shapeDoctorResult(envelope({
       issues: [{ severity: 'warn', code: 'index-bloat', message: 'index database is 90 MB', hint: 'memory gc --apply' }],
     }))
     expect(p.ok).toBe(true)
     expect(p.status).toBe('ok')
     expect(p.issues).toEqual([
-      { severity: 'warn', code: 'index-bloat', message: 'index database is 90 MB', hint: 'memory gc --apply' },
+      { severity: 'warn', code: 'index-bloat', message: '', hint: '' },
     ])
   })
 
@@ -105,10 +125,9 @@ describe('shapeDoctorResult', () => {
     expect(p.issues[0].severity).toBe('warn')
   })
 
-  it('drops an issue with neither a code nor a sentence', () => {
+  it('does not silently lose malformed findings', () => {
     const p = shapeDoctorResult(envelope({ issues: [{ severity: 'warn' }, { code: 'ok-one', message: 'm' }] }))
-    expect(p.issues).toHaveLength(1)
-    expect(p.issues[0].code).toBe('ok-one')
+    expect(p.status).toBe('unavailable')
   })
 
   it('treats a malformed body as unavailable, not as a clean bill', () => {
@@ -128,14 +147,20 @@ describe('shapeDoctorResult', () => {
   })
 
   it('reports zero counts only when the doctor really measured an empty vault', () => {
-    // `index` is the sentinel: the core assigns it inside the one `try` block in
-    // `health.doctor()`. Its presence means the counts are a reading, and a
-    // reading of 0 is legitimate — the vault is genuinely empty.
-    const p = shapeDoctorResult(envelope({ index: { memories: 0, vectors: 0 }, issues: [] }))
+    const p = shapeDoctorResult(envelope({
+      index: { memories: 0, vectors: 0 }, issues: [], inbox: { count: 0 }, conflicts: { count: 0 },
+      canonical: { duplicateLines: [] }, orphanIndexes: { count: 0 },
+    }))
     expect(p.status).toBe('ok')
     expect(p.counts).toEqual({
       memories: 0, vectors: 0, conflicts: 0, inbox: 0, duplicates: 0, orphans: 0,
     })
+  })
+
+  it('does not infer empty queues from missing measurements', () => {
+    const partial = { index: { memories: 0, vectors: 0 }, issues: [] }
+    expect(shapeDoctorResult(envelope(partial)).status).toBe('unavailable')
+    expect(shapeDoctorResult(envelope({ ...partial, issues: [{ code: 'inbox-stale' }] })).counts).toBeNull()
   })
 
   it('reports counts:null — not zeroes — when the report carries no measurements', () => {
@@ -177,14 +202,12 @@ describe('shapeDoctorResult', () => {
       },
     })
     const p = shapeDoctorResult(real)
-    // The finding survives intact — that is the whole point of not treating
-    // `data.ok:false` as unavailability.
     expect(p.status).toBe('ok')
     expect(p.issues).toEqual([{
       severity: 'error',
       code: 'vault-missing',
-      message: 'vault not initialized at C:\\Users\\<user>\\definitely-not-here-xyz — run "memory init --vault <path>" (or set UNIFIED_MEMORY_VAULT)',
-      hint: 'Run `memory init --vault <path>` or fix ~/.unified-memory.yaml.',
+      message: '',
+      hint: '',
     }])
     // And the measurement is absent, not zero. This is the assertion that was
     // failing on the old code: six zeroes claimed a readable empty vault.

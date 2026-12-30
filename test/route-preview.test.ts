@@ -122,7 +122,7 @@ describe('handlePreview', () => {
     // this test, not stay green.
     vi.mocked(runCore).mockResolvedValue({ ok: false, output: '', kind: 'crash', error: 'boom' })
 
-    const got = await handlePreview(cfg, 'pending', 20)
+    const got = await handlePreview(cfg, 'conflicts', 20)
 
     expect(got.ok).toBe(false)
     expect(got.items).toEqual([])
@@ -133,12 +133,12 @@ describe('handlePreview', () => {
     // Mutation-proof: deleting the 100 ceiling must break this test.
     vi.mocked(runCore).mockResolvedValue({ ok: true, output: JSON.stringify({
       ok: true, command: 'preview',
-      data: { view: 'recent', status: 'ok', count: 0, items: [] } }) })
+      data: { view: 'conflicts', status: 'ok', count: 0, items: [] } }) })
 
-    await handlePreview(cfg, 'recent', clampPreviewLimit('999999'))
+    await handlePreview(cfg, 'conflicts', 999999)
 
     const argv = vi.mocked(runCore).mock.calls.at(-1)?.[1]
-    expect(argv).toEqual(['preview', 'recent', '--limit', '100', '--json'])
+    expect(argv).toEqual(['preview', 'conflicts', '--limit', '100', '--json'])
   })
 })
 

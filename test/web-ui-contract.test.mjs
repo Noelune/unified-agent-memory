@@ -48,8 +48,18 @@ test('client half mounts through the slots service, not the global DOM', () => {
   // src/client/index.ts without updating the contract drops the UI silently.
   assert.match(client, /sidebar\.footer\.action/)
   assert.match(client, /shell\.overlay/)
+  assert.match(client, /settings\.plugin\.item/)
+  assert.doesNotMatch(client, /settings\.section/)
+  assert.doesNotMatch(client, /method:\s*["']PUT["']/)
   // The client contract forbids reaching for product globals or hard-coded DOM.
   assert.doesNotMatch(client, /__DSH_SIDEBAR_SEATS__/)
+})
+
+test('the generated client manifest declares the settings slot provider package', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const manifest = JSON.parse(await readFile(new URL('../dsh.plugin.json', import.meta.url), 'utf8'))
+  assert.deepEqual(pkg.dsh.client.inject, ['@deepseek-ai/dsh-client-ui-settings-plugins'])
+  assert.deepEqual(manifest.client.inject, pkg.dsh.client.inject)
 })
 
 // ── Client bundle: executed, not just pattern-matched ──────────────
@@ -91,25 +101,26 @@ test('client bundle runs in a ModuleLoader harness and mounts all slots', async 
       return () => {}
     },
     register(entry, component) {
-      Object.assign(mounted[mounted.length - 1], {
-        id: entry.id,
-        name: entry.name,
-        component,
-      })
+      Object.assign(mounted[mounted.length - 1], entry, { component })
       return () => {}
     },
   }
-  mod.apply({ slots })
+  const ctx = { slots }
+  mod.apply(ctx)
 
   assert.deepEqual(mounted.map((m) => m.slot), [
-    'sidebar.footer.action', 'shell.overlay', 'settings.section',
+    'sidebar.footer.action', 'shell.overlay', 'settings.plugin.item',
   ])
-  assert.deepEqual(mounted.map((m) => m.id),
-    [
-      'dsh-unified-agent-memory',
-      'dsh-unified-agent-memory-sheet',
-      'dsh-unified-agent-memory-settings',
-    ])
+  assert.deepEqual(mounted.slice(0, 2).map((seat) => seat.id), [id, `${id}-sheet`])
+  const card = mounted[2]
+  assert.equal(card.key, id)
+  assert.equal(card.locale, id)
+  assert.equal('id' in card, false)
+  assert.equal(typeof card.inject, 'function')
+  assert.equal(card.inject().settingsScope, undefined)
+  ctx.settingsScope = { bind() {} }
+  assert.equal(card.inject().settingsScope, ctx.settingsScope)
+  assert.equal(card.component.name, 'SettingsCard')
   for (const seat of mounted) {
     assert.equal(seat.name, seat.slot, 'register() must target the slot it was injected into')
     assert.equal(typeof seat.component, 'function', `${seat.slot} needs a React component`)

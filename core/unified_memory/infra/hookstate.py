@@ -15,7 +15,9 @@ unverified entries in the backup rather than assigning them to a vault.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import stat
 from pathlib import Path
 
 STATE_ENV = "UNIFIED_MEMORY_HOOK_STATE"
@@ -49,3 +51,52 @@ def queue_path(vault: Path) -> Path:
 
 def done_path(vault: Path) -> Path:
     return vault_dir(vault) / DONE_NAME
+
+
+def transcript_version(path: Path) -> str:
+    if path.resolve(strict=True) != path:
+        raise ValueError('transcript redirected')
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('not a transcript file')
+    revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return hashlib.sha256(str(revision).encode()).hexdigest()
+
+
+def capture_id(entry: dict) -> str:
+    fields = [entry.get(field, '') for field in ('vault_id', 'source', 'session_id', 'path', 'version')]
+    return 'capture-' + hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def queue_entries(vault: Path, text: str) -> dict[str, dict]:
+    entries = {}
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict) or not entry_matches_vault(vault, entry):
+            continue
+        path = entry.get('path')
+        if not isinstance(path, str) or not Path(path).is_absolute() or any(char in path for char in '\r\n\0'):
+            continue
+        if 'version' in entry or 'capture_id' in entry:
+            if not entry.get('version') or entry.get('capture_id') != capture_id(entry):
+                continue
+            marker = entry['capture_id']
+        else:
+            marker = path
+        entries.setdefault(marker, entry)
+    return entries
+
+
+def pending_entries(vault: Path) -> dict[str, dict]:
+    queue = queue_path(vault)
+    if not queue.is_file():
+        return {}
+    entries = queue_entries(vault, queue.read_text(encoding='utf-8', errors='replace'))
+    done = done_path(vault)
+    if done.is_file():
+        for marker in done.read_text(encoding='utf-8', errors='replace').splitlines():
+            entries.pop(marker, None)
+    return entries

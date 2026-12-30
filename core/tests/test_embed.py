@@ -54,14 +54,14 @@ class EmbedPrivacyTest(unittest.TestCase):
 
     def test_mixed_batch_keeps_vectors_with_their_rows(self):
         rows = [
-            {"id": "first", "line": "indigo terminal"},
+            {"id": "first", "line": "indigo terminal", "version": 1},
             {"id": "private", "line": self.SENSITIVE},
             {"id": "short", "line": "x"},
-            {"id": "last", "line": "orange terminal"},
+            {"id": "last", "line": "orange terminal", "version": 2},
         ]
         self.respond_with(1.0, 2.0)
         with patch.object(embed, "pending_vector_rows", return_value=rows), \
-                patch.object(embed, "save_vectors") as save:
+                patch.object(embed, "save_vectors", return_value=2) as save:
             result = embed.embed_missing(self.vault, update=False)
         self.http.assert_called_once()
         body = json.loads(self.http.call_args.args[0].data)
@@ -71,7 +71,7 @@ class EmbedPrivacyTest(unittest.TestCase):
         save.assert_called_once_with(self.vault, [
             ("first", embed.vector_to_blob([1.0] * embed.EMBED_DIMS)),
             ("last", embed.vector_to_blob([2.0] * embed.EMBED_DIMS)),
-        ])
+        ], version=result['activeVersion'], revisions={'first': 1, 'last': 2})
 
     def test_normal_cache_hit_skips_http(self):
         first = embed.embed_query_cached(self.vault, "indigo terminal")

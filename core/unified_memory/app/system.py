@@ -8,6 +8,8 @@ in test_architecture's layers whitelist.
 """
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import os
 import re
 import shutil
@@ -16,15 +18,22 @@ from argparse import Namespace
 from pathlib import Path
 
 from ..infra.providers import embed as embed_mod
+from .govern import forget, queue
+from .ingest import digest
+from .lifecycle import tasks
 from .maintain.backfill import ensure_backfilled
 from .retrieve import graph as graph_mod
-from ..domain.policy import AGENT_CONTEXT, CANONICAL_DOCS, NON_SUBMISSION_FILES, VAULT_ENV
+from ..domain.policy import AGENT_CONTEXT, CANONICAL_DOCS, CONFLICT_FILE, NON_SUBMISSION_FILES, VAULT_ENV
+from ..infra import hookstate, journal, taskqueue
+from ..infra.store.readonly import index_revision, inventory_index
+from ..infra.vault import forget_dir, situation_dir
 from ..infra import config as config_mod
 from ..infra.config import VaultMissing, parse_config, resolve_vault  # noqa: F401  (re-exported for surface)
 from ..infra.console import emit_json
 from ..infra.store import (
     fts_search as store_fts_search,
-    index_db_for as store_index_db_for,
+    index_counts,
+    index_db_for,
     index_snapshot,
     update_index as store_update_index,
 )
@@ -38,10 +47,6 @@ def is_agent_file_prefix(value: str) -> bool:
         and value[0].isalnum()
         and all(char.isalnum() or char in "._-" for char in value)
     )
-
-
-def index_db_for(vault: Path) -> Path:
-    return store_index_db_for(vault)
 
 
 # --------------------------------------------------------------------------
@@ -257,6 +262,107 @@ def cmd_init(args: Namespace) -> None:
                persist_config=not getattr(args, "no_config", False))
 
 
+def _inventory_version(vault: Path) -> tuple[str, str | None]:
+    situation = situation_dir(vault)
+    paths = [vault, situation / CONFLICT_FILE, journal.journal_path(vault), taskqueue.queue_path(vault),
+             hookstate.queue_path(vault), hookstate.done_path(vault), *indexed_files(vault)]
+    for name in ('pending-facts', 'quarantine', 'dormancy'):
+        folder = situation / '.govern-state' / name
+        if folder.resolve() != vault.resolve() / folder.relative_to(vault):
+            raise ValueError('redirected governance scope')
+        paths.append(folder)
+        if folder.is_dir():
+            paths.extend(folder.glob('*.json'))
+    archive = forget_dir(vault)
+    if archive.resolve() != vault.resolve() / archive.relative_to(vault):
+        raise ValueError('redirected forget scope')
+    paths.extend(archive / name for name in CANONICAL_DOCS.values())
+    revision = index_revision(vault)
+    signature = hashlib.sha256(str(revision).encode())
+    for path in sorted(paths):
+        try:
+            info = path.lstat()
+            version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        except FileNotFoundError:
+            version = None
+        signature.update(repr((str(path), version)).encode())
+    return signature.hexdigest(), revision
+
+
+def _backlog(vault: Path, now: float) -> tuple[str, float | None]:
+    try:
+        starts = tasks.backlog_starts(vault) + digest.backlog_starts(vault)
+        if not starts:
+            return 'empty', None
+        if any(not isinstance(stamp, str) or not re.match(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d', stamp) for stamp in starts):
+            return 'unknown', None
+        times = [dt.datetime.fromisoformat(stamp).timestamp() for stamp in starts]
+        if max(times) > now:
+            return 'unknown', None
+        return 'pending', (now - min(times)) / 3600
+    except (OSError, ValueError, OverflowError, TypeError, KeyError, taskqueue.QueueCorrupt):
+        return 'unknown', None
+
+
+def _inventory_counts(vault: Path, observed: dt.datetime) -> dict:
+    unavailable = (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError)
+    try:
+        isolated, disputed = queue.inventory_groups(vault)
+    except unavailable:
+        isolated = disputed = None
+    try:
+        dormant = forget.dormant_facts(vault)
+    except unavailable:
+        dormant = None
+    projection = inventory_index(vault, observed.astimezone().date().isoformat(), observed.timestamp())
+    active, aliases = projection if projection is not None else (None, {})
+    for anchor, identity in (dormant or {}).items():
+        aliases.setdefault(anchor, set()).add(identity)
+    parents = {}
+
+    def root(identity):
+        while identity in parents:
+            identity = parents[identity]
+        return identity
+
+    for versions in aliases.values():
+        roots = {root(identity) for identity in versions}
+        first = min(roots)
+        for other in roots - {first}:
+            parents[other] = first
+    occupied = set()
+    counts = {}
+    complete = True
+    for name, identities in [('isolated', isolated), ('disputed', disputed),
+                             ('dormant', dormant.values() if dormant is not None else None), ('effectiveFacts', active)]:
+        if identities is None:
+            complete = False
+        if complete:
+            keys = {root(identity) for identity in identities}
+            counts[name] = len(keys - occupied)
+            occupied.update(keys)
+        else:
+            counts[name] = None
+    return {**counts, 'comparable': complete}
+
+
+def inventory_snapshot(vault: Path, now: dt.datetime | None = None) -> dict | None:
+    try:
+        before = _inventory_version(vault)
+        observed = now or dt.datetime.now(dt.timezone.utc)
+        state, hours = _backlog(vault, observed.timestamp())
+        counts = _inventory_counts(vault, observed)
+        if before != _inventory_version(vault):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return {**counts, 'scopeId': taskqueue.vault_tag(vault), 'identity': 'vault-fact-v1',
+            'version': before[0], 'indexVersion': before[1],
+            'asOf': observed.astimezone(dt.timezone.utc).isoformat(timespec='milliseconds'),
+            'definition': 'isolated>disputed>dormant>effective', 'queues': ['retry', 'digest'],
+            'backlogState': state, 'oldestBacklogHours': hours}
+
+
 def _status_index(vault: Path, snapshot: bool) -> tuple[dict | None, dict | None]:
     if snapshot:
         counts = index_snapshot(vault)
@@ -284,6 +390,8 @@ def _status_index(vault: Path, snapshot: bool) -> tuple[dict | None, dict | None
         ),
     }
     try:
+        if snapshot and counts.get('recall_window') is not None:
+            index['recallWindow'] = counts['recall_window']
         memories = counts["memories"]
         embedded = counts["vectors"]
         return index, {"count": memories, "vectors": embedded, "embedConfigured": embed_mod.configured()}
@@ -299,10 +407,21 @@ def cmd_status(args: Namespace) -> None:
         print(f"config: {config_mod.default_path()}")
     try:
         ensure_vault(vault)
-        index, memories = _status_index(vault, getattr(args, "snapshot", False))
+        snapshot = getattr(args, 'snapshot', False)
+        if snapshot:
+            try:
+                revision = index_revision(vault)
+            except (OSError, ValueError):
+                revision = None
+        index, memories = _status_index(vault, snapshot)
         data["structure"] = "ok"
         data["index"] = index
         data["memories"] = memories
+        if snapshot:
+            inventory = inventory_snapshot(vault)
+            data['inventory'] = inventory if inventory and inventory['indexVersion'] == revision else None
+            if index and 'recallWindow' in index:
+                index['recallWindow']['indexVersion'] = revision
         if not getattr(args, "json", False):
             print("vault structure: ok")
             if index is None:
@@ -336,6 +455,24 @@ def cmd_status(args: Namespace) -> None:
         emit_json("status", data)
 
 
+def _embed_projection(vault: Path, limit: int | None, *, update: bool) -> dict:
+    result = embed_mod.embed_missing(vault, limit=limit, update=update, active_only=True)
+    remaining = None
+    if not update or result["ok"] or result["embedded"]:
+        remaining = index_counts(vault)["missingVectors"]
+    if remaining is None and result['ok']:
+        result.update(ok=False, reason='projection unavailable', fallback='unavailable')
+    if not result["ok"]:
+        status = "degraded"
+    elif remaining:
+        status = "partial"
+        result["reason"] = f"{remaining} eligible lines still pending"
+    else:
+        status = "ready"
+        result["reason"] = "up to date"
+    return {**result, "remaining": remaining, "status": status}
+
+
 def cmd_sync(args: Namespace) -> None:
     """Bring the derived index — and optionally the vectors — up to date.
 
@@ -350,15 +487,11 @@ def cmd_sync(args: Namespace) -> None:
     backfill_report = ensure_backfilled(vault)
     result = store_update_index(vault, verbose=False, force=True)
     changed = int(result.get("changed_docs", 0) or 0)
-    limit = getattr(args, "limit", 400)
+    limit = getattr(args, "limit", None)
     if getattr(args, "no_embed", False):
-        vectors = {"ok": True, "embedded": 0, "total": 0, "reason": "skipped (--no-embed)"}
-    elif not embed_mod.configured():
-        vectors = {"ok": False, "embedded": 0, "total": 0, "reason": "no SiliconFlow API key"}
-    elif embed_mod.circuit_open():
-        vectors = {"ok": False, "embedded": 0, "total": 0, "reason": "provider circuit is open — retry after the cooldown"}
+        vectors = {"ok": True, "embedded": 0, "total": 0, "reason": "skipped (--no-embed)", "status": "skipped"}
     else:
-        vectors = embed_mod.embed_missing(vault, limit=limit, update=False)
+        vectors = _embed_projection(vault, limit, update=False)
     if getattr(args, "json", False):
         emit_json(
             "sync",
@@ -377,17 +510,17 @@ def cmd_sync(args: Namespace) -> None:
     if vectors["ok"]:
         print(f"vectors: {vectors['embedded']} line(s) embedded ({vectors['reason'] or 'up to date'})")
     else:
-        print(f"vectors: skipped — {vectors['reason']}")
+        print(f"vectors: {vectors['embedded']} saved — {vectors['reason']}; lexical fallback")
 
 
 def cmd_embed(args: Namespace) -> None:
     vault = resolve_vault()
     ensure_vault(vault)
-    result = embed_mod.embed_missing(vault, limit=args.limit)
+    result = _embed_projection(vault, args.limit, update=True)
     if not result["ok"]:
-        print(f"embed: {result['reason']}")
+        print(f"embed: {result['reason']}; {result['embedded']} saved; lexical fallback")
         raise SystemExit(1)
-    print(f"embed: embedded {result['embedded']} memory line(s)")
+    print(f"embed: embedded {result['embedded']} memory line(s); {result['reason']}")
 
 
 def cmd_graph(args: Namespace) -> None:

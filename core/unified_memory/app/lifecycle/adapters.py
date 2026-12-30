@@ -64,18 +64,25 @@ class AdapterSpec:
 
 
 _REGISTRY: dict[str, tuple[AdapterSpec, Callable[[Path, dict], dict]]] = {}
+_PROBES: dict[str, Callable[[Path], bool]] = {}
 
 
-def register(spec: AdapterSpec, fn: Callable[[Path, dict], dict], *, replace: bool = False) -> None:
+def register(spec: AdapterSpec, fn: Callable[[Path, dict], dict], *, replace: bool = False,
+             probe: Callable[[Path], bool] | None = None) -> None:
+    """A post-commit adapter must supply a side-effect-free probe to recover automatically."""
     if spec.mode not in ("read_only", "post_commit"):
         raise ValueError(f"adapter mode must be read_only or post_commit, got {spec.mode!r}")
     if spec.name in _REGISTRY and not replace:
         raise ValueError(f"adapter {spec.name!r} is already registered")
     _REGISTRY[spec.name] = (spec, fn)
+    _PROBES.pop(spec.name, None)
+    if probe is not None:
+        _PROBES[spec.name] = probe
 
 
 def unregister(name: str) -> None:
     _REGISTRY.pop(name, None)
+    _PROBES.pop(name, None)
 
 
 def get_spec(name: str) -> AdapterSpec | None:
@@ -115,13 +122,39 @@ def _call(spec: AdapterSpec, fn, vault: Path, request: dict) -> dict:
     thread.start()
     thread.join(spec.timeout_s)
     if thread.is_alive():
-        raise AdapterError("transient", f"{spec.name} timed out after {spec.timeout_s:g}s")
+        error = AdapterError("transient", f"{spec.name} timed out after {spec.timeout_s:g}s")
+        error.delivery_unknown = spec.mode == "post_commit"
+        raise error
     if "exc" in box:
         raise box["exc"]
     out = box.get("out")
     if not isinstance(out, dict) or any(key not in out for key in spec.outputs):
         raise AdapterError("permanent", f"{spec.name} returned a response outside its contract")
     return out
+
+
+def _deliver(spec: AdapterSpec, fn, vault: Path, payload: dict) -> dict:
+    if payload.get("version") != spec.version:
+        raise AdapterError("permanent", "adapter version changed")
+    guarded = spec.implemented and spec.mode == "post_commit"
+    if guarded:
+        tasks.mark_delivery(vault, _kind(spec), payload, True)
+    try:
+        return _call(spec, fn, vault, payload.get("request", {}))
+    except TimeoutError as exc:
+        error = AdapterError("transient", "adapter timed out")
+        error.delivery_unknown = guarded
+        raise error from exc
+    except AdapterError as exc:
+        if guarded and exc.error_class == "unavailable":
+            tasks.mark_delivery(vault, _kind(spec), payload, False)
+        raise
+    except Exception as exc:
+        if not guarded:
+            raise
+        error = AdapterError('transient', 'post-commit delivery not confirmed')
+        error.delivery_unknown = True
+        raise error from exc
 
 
 def invoke(vault: Path, name: str, request: dict, *, queue_failures: bool = True) -> dict:
@@ -133,19 +166,25 @@ def invoke(vault: Path, name: str, request: dict, *, queue_failures: bool = True
     kind, payload = _kind(spec), _payload(spec, request)
     result = {"adapter": name, "version": spec.version,
               "key": tasks.idempotency_key(kind, payload)}
-    if queue_failures and tasks.is_done(vault, kind, payload):
-        return {**result, "status": "ok", "skipped": "already_done"}
+    if queue_failures:
+        outcome = tasks.execute(vault, kind, payload, lambda row: _deliver(spec, fn, vault, row))
+        status = outcome["result"]
+        if status == "already_done":
+            return {**result, "status": "ok", "skipped": status}
+        if status == "ok":
+            return {**result, "status": "ok", "output": outcome["output"]}
+        result.update(status="unavailable" if status == "unavailable" else "failed",
+                      error_class=outcome.get("error_class", "unavailable"), message=outcome.get("reason", status))
+        if status not in ("unavailable", "busy"):
+            result["queued"] = outcome.get("status", tasks.RETRYABLE)
+        return result
     try:
         output = _call(spec, fn, vault, request)
     except Exception as exc:  # noqa: BLE001 — classified below
         error_class = getattr(exc, "error_class", "transient")
         result.update(status="unavailable" if error_class == "unavailable" else "failed",
                       error_class=error_class, message=scrub(str(exc), vault)[:200])
-        if queue_failures and error_class != "unavailable":
-            result["queued"] = tasks.record_failure(vault, kind, payload, error_class, str(exc))["status"]
         return result
-    if queue_failures:
-        tasks.record_success(vault, kind, payload)
     return {**result, "status": "ok", "output": output}
 
 
@@ -166,9 +205,30 @@ def retry_handlers(vault: Path) -> dict:
     """``memory retry`` handlers: one per registered adapter kind."""
     handlers = {}
     for spec, fn in _REGISTRY.values():
-        handlers[_kind(spec)] = (lambda payload, spec=spec, fn=fn:
-                                 _call(spec, fn, vault, payload.get("request", {})))
+        if not spec.implemented or (spec.mode == 'post_commit' and spec.name not in _PROBES):
+            continue
+        handlers[_kind(spec)] = lambda payload, spec=spec, fn=fn: _deliver(spec, fn, vault, payload)
     return handlers
+
+
+def retry_probes(vault: Path) -> dict:
+    probes = {}
+    handlers = retry_handlers(vault)
+    for spec, _fn in _REGISTRY.values():
+        if not spec.implemented:
+            continue
+        if spec.name in _PROBES:
+            probes[_kind(spec)] = lambda payload, check=_PROBES[spec.name]: check(vault)
+        elif spec.mode == "read_only":
+            probes[_kind(spec)] = lambda payload, check=handlers[_kind(spec)]: check(payload) is not None
+    return probes
+
+
+def retry_routes(vault: Path) -> dict:
+    handlers, probes = retry_handlers(vault), retry_probes(vault)
+    return {_kind(spec): tasks.RetryRoute('adapters.invoke', spec.name, _kind(spec),
+            spec.mode if spec.implemented else 'unimplemented', 'validated adapter response',
+            handlers.get(_kind(spec)), probes.get(_kind(spec)), spec.version) for spec, _fn in _REGISTRY.values()}
 
 
 def _session_archive_candidates(vault: Path, request: dict) -> dict:

@@ -14,7 +14,8 @@ import type { PluginConfig } from './types.ts'
 export interface StatusStats {
   memories: number
   vectors: number
-  pending: number
+  pending: number | null
+  pendingReason?: 'not_reported' | 'invalid_count'
   indexOk: boolean
 }
 
@@ -79,9 +80,12 @@ export function buildStatusPayload(
   onboarding: { granted: boolean } = { granted: false },
   upgrade: UpgradeInfo | null = null,
   catchup: CatchupInfo | null = null,
+  snapshot: { generatedAt: string; batchId: string } | null = null,
 ) {
   return {
     ok: true,
+    generatedAt: snapshot?.generatedAt ?? null,
+    batchId: snapshot?.batchId ?? null,
     configured: Boolean(cfg.vaultPath),
     vaultPath: cfg.vaultPath || '(not set)',
     pythonPath: cfg.pythonPath,
@@ -117,7 +121,10 @@ export function buildStatusPayload(
     catchup: catchup,
     index: stats ? { ok: Boolean(stats.indexOk) } : null,
     stats: stats
-      ? { memories: stats.memories, vectors: stats.vectors, pending: stats.pending }
+      ? {
+          memories: stats.memories, vectors: stats.vectors, pending: stats.pending ?? null,
+          ...(stats.pending == null ? { pendingReason: stats.pendingReason ?? 'not_reported' } : {}),
+        }
       : null,
   }
 }

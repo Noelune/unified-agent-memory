@@ -13,7 +13,7 @@ vault, pins all derived state into a temp root, disables embeddings, and samples
 
 The panel concurrency half lives in `bench/panel_bench.mjs`: it drives the real
 `src/index.ts` entry, instruments actual core spawns, and covers TTL expiry,
-vault switching, write-after refresh and failure retry.
+vault switching, read-only refusal and failure retry.
 
 Raw samples, per-sample rebuilt document counts and core spawn counts are kept
 in the JSON output; no threshold is applied here.
@@ -335,7 +335,7 @@ def main() -> int:
         ],
         "cache_hit_max_spawns": max(panel["cache_hit_sequential"]["spawns_per_request"]),
         "vault_switch_wrong_stats": sum(panel["vault_switch"]["expired_switch"]["wrong_stats"]),
-        "write_refresh_ok": sum(panel["write_after_refresh"]["refreshed"]),
+        "retired_write_ok": sum(panel["retired_write"]["preserved"]),
         "failure_fail_spawns_min_max": [
             min(panel["failure_retry"]["fail_spawns"]),
             max(panel["failure_retry"]["fail_spawns"]),

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { _resetCatchupForTesting, catchupState, catchupSummary, startMemoryCatchup } from '../src/catchup-boot.ts'
+import { _resetCatchupForTesting, catchupObservation, catchupState, catchupSummary, startMemoryCatchup, stopMemoryCatchup } from '../src/catchup-boot.ts'
 import { isTestProcess } from '../src/test-env.ts'
 import { runCore } from '../src/utils.ts'
 import type { PluginConfig } from '../src/types.ts'
@@ -22,6 +22,12 @@ function cfg(overrides: Partial<PluginConfig> = {}): PluginConfig {
     catchupMode: 'write',
     agentName: 'dsh-desktop',
     agentNameSource: 'profile',
+    recall: 'auto',
+    recallLimit: 5,
+    recallMaxChars: 1600,
+    recallMinQueryChars: 6,
+    recallTimeoutMs: 8000,
+    recallInstructions: true,
     ...overrides,
   }
 }
@@ -36,12 +42,132 @@ afterEach(() => {
 })
 
 describe('startMemoryCatchup', () => {
+  it('N02 waits for actual spawn and does not turn a one-shot report into a plugin check', async () => {
+    const config = cfg()
+    let finish!: (value: { ok: boolean; output: string }) => void
+    vi.mocked(runCore).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await withRunnerEnv({}, async () => {
+      startMemoryCatchup(config)
+      await nextTick()
+      expect(catchupObservation(config)).toMatchObject({ doing: null, startedAt: null })
+      vi.mocked(runCore).mock.calls.at(-1)?.[2]?.onSpawn?.()
+      expect(catchupObservation(config)).toMatchObject({ doing: 'catchup', startedAt: expect.any(String) })
+      finish({ ok: true, output: JSON.stringify({ source: 'lifecycle_once', effectiveMode: 'check',
+        check: { scope: 'due', runId: 'once', result: 'complete', finishedAt: new Date().toISOString() } }) })
+      await nextTick()
+      expect(catchupObservation(config)).toMatchObject({ doing: null, check: null, mode: null })
+    })
+  })
+
+  it('N03 keeps a failed terminal check on nonzero exit but rejects an older completion time', async () => {
+    const config = cfg()
+    for (const old of [true, false]) {
+      const runner = async () => ({ ok: false, output: JSON.stringify({ effectiveMode: 'write', check: {
+        scope: 'patrol', runId: 'failed-run', result: 'failed', finishedAt: old ? '2000-01-01T00:00:00Z' : new Date().toISOString(),
+      } }) })
+      startMemoryCatchup(config, runner)
+      await nextTick()
+      expect(catchupObservation(config)?.check?.result ?? null).toBe(old ? null : 'failed')
+      stopMemoryCatchup(config)
+    }
+  })
+
+  it('N01/N02/N04 publishes only a running child and its own receipt, with an actual cross-day timer', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-29T23:30:00Z'))
+      const config = cfg()
+      let finish!: (value: { ok: boolean; output: string }) => void
+      const runner = () => new Promise<{ ok: boolean; output: string }>(resolve => { finish = resolve })
+      expect(catchupObservation(config)).toBeNull()
+      startMemoryCatchup(config, runner)
+      expect(catchupObservation(config)).toMatchObject({ state: null, mode: null, doing: null, check: null })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)).toMatchObject({ state: 'running', doing: 'catchup', mode: null,
+        nextDueAt: '2026-12-30T00:30:00.000Z', startedAt: '2026-12-29T23:30:00.000Z' })
+      await vi.advanceTimersByTimeAsync(2000)
+      const check = { runId: 'one', scope: 'due', finishedAt: new Date().toISOString(), result: 'partial' }
+      finish({ ok: true, output: JSON.stringify({ effectiveMode: 'check', check, taskDueAt: '2026-12-30T01:15:00Z' }) })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)).toMatchObject({ state: 'idle', mode: 'check', doing: null, check,
+        taskDueAt: '2026-12-30T01:15:00Z', nextDueAt: '2026-12-30T00:30:00.000Z', finishedAt: check.finishedAt })
+      vi.setSystemTime(new Date('2026-12-30T00:31:00Z'))
+      expect(catchupObservation(config)).toMatchObject({ state: 'stale', doing: null, nextDueAt: null, check })
+      stopMemoryCatchup(config)
+      expect(catchupObservation(config)).toBeNull()
+      startMemoryCatchup(config, runner)
+      expect(catchupObservation(config)).toMatchObject({ mode: null, check: null, nextDueAt: '2026-12-30T01:31:00.000Z' })
+    } finally {
+      stopMemoryCatchup()
+      vi.useRealTimers()
+    }
+  })
+
+  it('N02 clears timeout and crash activity and rejects completions after timeout or a scope change', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-29T23:30:00Z'))
+      const config = cfg()
+      let finish!: (value: { ok: boolean; output: string }) => void
+      let calls = 0
+      const runner = () => new Promise<{ ok: boolean; output: string }>(resolve => { calls += 1; finish = resolve })
+      startMemoryCatchup(config, runner)
+      await vi.advanceTimersByTimeAsync(600_001)
+      expect(catchupObservation(config)).toMatchObject({ state: 'timeout', doing: null, check: null })
+      finish({ ok: true, output: '{}' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)?.state).toBe('timeout')
+      await vi.advanceTimersByTimeAsync(3_000_000)
+      expect(calls).toBe(2)
+      config.vaultPath = '/other-vault'
+      expect(catchupObservation(config)).toMatchObject({ state: null, doing: null, check: null })
+      finish({ ok: true, output: '{"effectiveMode":"write"}' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)?.mode).toBeNull()
+      stopMemoryCatchup()
+      startMemoryCatchup(config, async () => { throw new Error('crash') })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)).toMatchObject({ state: 'failed', doing: null, check: null })
+    } finally {
+      stopMemoryCatchup()
+      vi.useRealTimers()
+    }
+  })
+
   it('fires the runner once immediately and records the report line', async () => {
     const runner = vi.fn().mockResolvedValue({ ok: true, output: 'promote: ran\nforget: skipped\n{"promote": true}' })
     startMemoryCatchup(cfg(), runner)
     await nextTick()
     expect(runner).toHaveBeenCalledTimes(1)
     expect(catchupSummary()).toBe('{"promote": true}')
+  })
+
+  it('arms an earlier task deadline and recomputes the next wake after the pass', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-29T23:30:00Z'))
+      const config = cfg()
+      const report = (runId: string, taskDueAt: string) => JSON.stringify({
+        effectiveMode: 'check',
+        check: { runId, scope: 'due', finishedAt: new Date().toISOString(), result: 'complete' },
+        taskDueAt,
+      })
+      const runner = vi.fn()
+        .mockResolvedValueOnce({ ok: true, output: report('first', '2026-12-29T23:40:00Z') })
+        .mockResolvedValueOnce({ ok: true, output: report('second', '2026-12-30T00:10:00Z') })
+      startMemoryCatchup(config, runner)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(runner).toHaveBeenCalledTimes(1)
+      expect(catchupObservation(config)?.nextDueAt).toBe('2026-12-29T23:40:00.000Z')
+      await vi.advanceTimersByTimeAsync(9 * 60 * 1000)
+      expect(runner).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(60 * 1000)
+      expect(runner).toHaveBeenCalledTimes(2)
+      expect(catchupObservation(config)?.nextDueAt).toBe('2026-12-30T00:10:00.000Z')
+    } finally {
+      stopMemoryCatchup()
+      vi.useRealTimers()
+    }
   })
 
   it('keeps a catch-up child on the vault resolved before its config changes', async () => {
@@ -260,6 +386,28 @@ describe('startMemoryCatchup', () => {
     await nextTick()
     expect(runner).not.toHaveBeenCalled()
     expect(catchupSummary()).toContain('catchupMode')
+  })
+
+  it('rechecks live vault and mode before each scheduled pass after settings changes', async () => {
+    vi.useFakeTimers()
+    try {
+      const live = cfg({ catchupMode: 'check' })
+      const runner = vi.fn().mockResolvedValue({ ok: true, output: '{}' })
+      expect(startMemoryCatchup(live, runner)).toBe('started')
+      live.catchupMode = 'invalid'
+      await vi.advanceTimersByTimeAsync(0)
+      expect(runner).not.toHaveBeenCalled()
+      expect(catchupState().failed).toBe(true)
+      live.catchupMode = 'check'
+      live.vaultPath = ''
+      await vi.advanceTimersToNextTimerAsync()
+      expect(runner).not.toHaveBeenCalled()
+      live.vaultPath = '/other-vault'
+      await vi.advanceTimersToNextTimerAsync()
+      expect(runner).toHaveBeenCalledExactlyOnceWith(live)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('reports why it did not start', () => {

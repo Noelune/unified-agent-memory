@@ -244,7 +244,7 @@ export function guardWrite(req: RouteReq, res: RouteRes, allowed: readonly strin
  * catch block would throw `ERR_HTTP_HEADERS_SENT` and leave the client with no
  * response at all — and a status already sent as 2xx cannot be taken back.
  */
-export function sendJson(res: RouteRes, code: number, body: unknown): void {
+export function sendJson(res: RouteRes, code: number, body: unknown, headers?: Record<string, string>): void {
   let text: string
   try {
     text = JSON.stringify(body)
@@ -253,7 +253,7 @@ export function sendJson(res: RouteRes, code: number, body: unknown): void {
     res.end('{"ok":false,"error":"internal error"}')
     return
   }
-  res.writeHead(code, JSON_HEADERS)
+  res.writeHead(code, headers ? { ...headers, ...JSON_HEADERS } : JSON_HEADERS)
   res.end(text)
 }
 

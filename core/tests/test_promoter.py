@@ -35,6 +35,39 @@ class GovernancePathTest(unittest.TestCase):
 
 
 class PromoterTest(unittest.TestCase):
+    def test_unknown_category_is_not_low_evidence_and_preview_writes_no_hold(self):
+        from unified_memory.app.govern import queue
+        source = self.write_inbox('uncertain.md', ['【待证】橙色山丘高约百米', '湖畔有一座古桥'])
+        preview = promoter.review(self.vault, verbose=False, dry_run=True)
+        self.assertEqual((preview['quarantined'], preview['conflicts']), (1, 0))
+        self.assertEqual([entry['doc'] for entry in preview['pending']], ['other'])
+        self.assertEqual(list(queue.pending_facts(self.vault)), [])
+        result = promoter.review(self.vault, verbose=False)
+        promoter.write_pending_list(self.vault, result)
+        self.assertEqual(promoter.apply_pending(self.vault, verbose=False), 1)
+        unknown = read_maybe(situation_dir(self.vault) / '未归类事实.md')
+        self.assertIn('湖畔有一座古桥', unknown)
+        self.assertNotIn('橙色山丘', unknown)
+        self.assertTrue(source.is_file())
+        self.assertFalse(read_conflicts(self.vault))
+
+    def test_digest_and_review_share_a_stable_hold_across_duplicate_sources(self):
+        from unified_memory.app.govern import queue
+        from unified_memory.app.ingest import digest
+        weak = '同步端口为 9943'
+        digest._write_digest_facts(self.vault, ['【低置信】' + weak], operation='sample')
+        first, = queue.pending_facts(self.vault)
+        self.write_inbox('another.md', ['[待证]' + weak, '【待证】' + weak])
+        for _ in range(2):
+            result = promoter.auto_promote_outcome(self.vault)
+            self.assertEqual((result['quarantined'], result['conflicts'], result['promoted']), (1, 0, []))
+            self.assertFalse(result['held_conflict'])
+        held, = queue.pending_facts(self.vault)
+        self.assertEqual(held['key'], first['key'])
+        self.assertEqual(len(held['sources']), 2)
+        self.assertNotIn(weak, str(held))
+        self.assertNotIn(weak, read_maybe(canonical_path(self.vault, 'env')))
+
     def setUp(self):
         self.vault = make_scratch_vault()
 

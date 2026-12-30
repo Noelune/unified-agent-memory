@@ -44,9 +44,111 @@ from unified_memory.infra.lock import file_lock
 from unified_memory.infra.vault import canonical_path, read_maybe
 from unified_memory import forgetter, promoter
 from unified_memory.app.maintain import repair as maintenance
+from unified_memory.app.maintain import recovery
 from unified_memory import memory as mem_mod
 from unified_memory.infra import lock as lock_mod
 from unified_memory.infra import vault as vault_mod
+
+
+def _agent_process(vault, paths, worker, args, sender):
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unified_memory.infra import journal, taskqueue
+
+    index, log, state = paths
+    mem_mod.INDEX_DB = Path(index)
+    journal.JOURNAL_BASE = Path(log)
+    taskqueue.STATE_BASE = Path(state)
+    os.environ.update(UNIFIED_MEMORY_VAULT=str(vault), UNIFIED_MEMORY_INDEX_DB=index,
+                      UNIFIED_MEMORY_JOURNAL_DIR=log, UNIFIED_MEMORY_STATE_DIR=state)
+    with sender, redirect_stdout(StringIO()):
+        sender.send(worker(vault, *args))
+
+
+class LocalAgents:
+    context = multiprocessing.get_context('spawn')
+
+    def start_agent(self, vault, worker, *args):
+        paths = tuple(os.environ[name] for name in (
+            'UNIFIED_MEMORY_INDEX_DB', 'UNIFIED_MEMORY_JOURNAL_DIR', 'UNIFIED_MEMORY_STATE_DIR'))
+        receiver, sender = self.context.Pipe(duplex=False)
+        process = self.context.Process(target=_agent_process, args=(vault, paths, worker, args, sender))
+        process.start()
+        sender.close()
+        self.addCleanup(receiver.close)
+        self.addCleanup(process.join, 15)
+        return process, receiver
+
+    def finish_agent(self, agent, expected=0):
+        process, receiver = agent
+        process.join(15)
+        self.assertEqual(process.exitcode, expected)
+        if not expected:
+            self.assertTrue(receiver.poll(1))
+            return receiver.recv()
+
+
+def _submit_agent(vault, agent, text, entered, release, contended):
+    from unified_memory.app.ingest import commands
+
+    create = commands.atomic_create
+    wait = lock_mod._wait_for_retry
+
+    def pause(*args, **kwargs):
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError('submission gate')
+        return create(*args, **kwargs)
+
+    def signal(*args, **kwargs):
+        contended.set()
+        return wait(*args, **kwargs)
+
+    with mock.patch.object(commands, 'atomic_create', pause), mock.patch.object(lock_mod, '_wait_for_retry', signal):
+        commands.cmd_submit(argparse.Namespace(agent=agent, fact=text))
+    return True
+
+
+class MultiAgentSubmissionTest(LocalAgents, unittest.TestCase):
+    def test_two_agents_share_one_submission_claim_but_not_a_different_vault(self):
+        from unified_memory.infra.store import audit
+
+        for mode in ('duplicate', 'distinct', 'independent'):
+            with self.subTest(mode=mode):
+                first = make_scratch_vault()
+                self.addCleanup(destroy_scratch, first)
+                second = make_scratch_vault() if mode == 'independent' else first
+                if second != first:
+                    self.addCleanup(destroy_scratch, second)
+                entered, release, other, ready, waiting = (self.context.Event() for _ in range(5))
+                ready.set()
+                original = 'first local observation'
+                newer = original if mode == 'duplicate' else 'second local observation'
+                owner = self.start_agent(first, _submit_agent, 'alpha', original, entered, release, waiting)
+                try:
+                    self.assertTrue(entered.wait(10))
+                    contender = self.start_agent(second, _submit_agent, 'beta', newer, other, ready, waiting)
+                    if second == first:
+                        self.assertTrue(waiting.wait(10))
+                        self.assertFalse(other.is_set())
+                    else:
+                        self.assertTrue(other.wait(10))
+                        self.assertFalse(waiting.is_set())
+                finally:
+                    release.set()
+                self.assertTrue(self.finish_agent(owner))
+                self.assertTrue(self.finish_agent(contender))
+                for vault in {first, second}:
+                    expected = {original, newer} if first == second else {original if vault == first else newer}
+                    files = [path for path in vault_mod.submission_dir(vault).glob('*.md')
+                             if path.name.startswith(('alpha-', 'beta-'))]
+                    self.assertCountEqual([path.read_text(encoding='utf-8') for path in files],
+                                          [f'- {text}\n' for text in expected])
+                    rows = [row for row in audit.audit_rows(vault) if row['action'].startswith('submit')]
+                    actions = ['submit'] * len(expected) + (['submit-duplicate'] if mode == 'duplicate' else [])
+                    self.assertCountEqual([row['action'] for row in rows], actions)
+                    self.assertEqual({row['target'] for row in rows}, {path.name for path in files})
+                    self.assertTrue(audit.audit_verify(vault)[0])
 
 
 def _recording_lock(recorded, label):
@@ -92,6 +194,55 @@ class EveryCanonicalWriterTakesTheLockTest(unittest.TestCase):
         with mock.patch.object(vault_mod, "file_lock", _recording_lock(recorded, "lock")):
             maintenance.repair_existing(self.vault, dry_run=False)
         self.assertEqual(recorded, ["lock"])
+
+    def test_restore_rechecks_the_entire_group_after_waiting_for_a_writer(self):
+        first = canonical_path(self.vault, 'prefs')
+        second = canonical_path(self.vault, 'env')
+        for path in (first, second):
+            path.write_bytes(b'- two copies\n- two copies\n')
+        operation = maintenance.repair_existing(self.vault)['operation']
+        before = first.read_bytes()
+        waiting = threading.Event()
+        results = []
+
+        @contextmanager
+        def delayed(vault):
+            waiting.set()
+            with file_lock(vault):
+                yield
+
+        def restore():
+            results.append(recovery.recover(self.vault, operation, confirm=True)['status'])
+
+        with mock.patch.object(vault_mod, 'file_lock', delayed):
+            with file_lock(self.vault):
+                thread = threading.Thread(target=restore)
+                thread.start()
+                self.assertTrue(waiting.wait(5))
+                second.write_bytes(b'- later edit\n')
+            thread.join(5)
+        self.assertEqual(results, ['conflict'])
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(second.read_bytes(), b'- later edit\n')
+
+    def test_late_edit_after_reverse_snapshot_prevents_group_write(self):
+        first = canonical_path(self.vault, 'prefs')
+        second = canonical_path(self.vault, 'env')
+        for path in (first, second):
+            path.write_bytes(b'- repeated\n- repeated\n')
+        operation = maintenance.repair_existing(self.vault)['operation']
+        before = first.read_bytes()
+        prepare = recovery.prepare
+
+        def race(*args):
+            receipt = prepare(*args)
+            second.write_bytes(b'- newer edit\n')
+            return receipt
+
+        with mock.patch.object(recovery, 'prepare', side_effect=race), self.assertRaises(RuntimeError):
+            recovery.recover(self.vault, operation, confirm=True)
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(second.read_bytes(), b'- newer edit\n')
 
 
 def _reclaim_lock(role, vault, dead_pid, checked, a_contended_or_entered, b_entered, counts, lost_lock):

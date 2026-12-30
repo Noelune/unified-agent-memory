@@ -94,8 +94,21 @@ class DigestChunkFlowTest(unittest.TestCase):
         self.assertEqual(len(report["skipped"]), 1)
         self.assertIn("chunk extraction failed", report["skipped"][0])
         write.assert_not_called()
-        set_meta.assert_not_called()
+        self.assertFalse(any(call.args[1] == digest_mod.CURSOR_KEY for call in set_meta.call_args_list))
         self.assertEqual(report["written"], 0)
+
+    def test_archive_timeout_resumes_only_unfinished_chunks_and_never_copies_input_into_queue(self):
+        from unified_memory.infra import taskqueue
+        with patch.object(digest_mod.embed, 'configured', return_value=True), \
+                patch.object(digest_mod.tasks.time, 'time', return_value=1800000000), \
+                patch.object(digest_mod, 'chat_extract_facts', side_effect=[['first'], TimeoutError(), ['next'], []]) as extract:
+            self.assertEqual(digest_mod.archive_digest_batch(self.vault)['skipped'], 1)
+            item, = taskqueue.load(self.vault)['items'].values()
+            self.assertEqual(item['payload']['stage'], 'chunk:1')
+            self.assertNotIn(HEAD_MARKER, str(item))
+            self.assertEqual(digest_mod.archive_digest_batch(self.vault)['written'], 1)
+            self.assertEqual(extract.call_count, 4)
+            self.assertEqual(taskqueue.load(self.vault)['items'][item['key']]['status'], 'done')
 
 
 if __name__ == "__main__":

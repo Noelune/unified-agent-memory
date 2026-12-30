@@ -7,7 +7,7 @@ journal is (a synced queue would race its own retries):
     $UNIFIED_MEMORY_STATE_DIR/queue-<vault-tag>.json
     (default ~/.unified-memory/state/)
 
-    {"version": 1, "items": {"<idempotency key>": {...item...}}}
+    {"version": 1, "items": {"<idempotency key>": {...item...}}, "circuits": {...}}
 
 This module only stores: load (fail-closed on anything it cannot parse),
 atomic save through ``infra.vault.atomic_write`` and a lock on the state
@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from .lock import file_lock
@@ -64,7 +64,9 @@ def load(vault: Path) -> dict:
         raise QueueCorrupt(f"retry queue unreadable: {path.name} ({type(exc).__name__})") from None
     if (not isinstance(data, dict) or data.get("version") != QUEUE_VERSION
             or not isinstance(data.get("items"), dict)
-            or not all(isinstance(v, dict) for v in data["items"].values())):
+            or not all(isinstance(item, dict) for item in data["items"].values())
+            or not isinstance(data.get("circuits", {}), dict)
+            or not all(isinstance(state, dict) for state in data.get("circuits", {}).values())):
         raise QueueCorrupt(f"retry queue has an unexpected shape: {path.name}")
     return data
 
@@ -80,3 +82,18 @@ def locked(timeout_s: float = 30.0):
     base.mkdir(parents=True, exist_ok=True)
     with file_lock(base, timeout_s=timeout_s):
         yield
+
+
+@contextmanager
+def executing(vault: Path, dependency: str, *, wait: bool = False):
+    """Claim a dependency across processes without holding the queue lock during I/O."""
+    name = hashlib.sha256(dependency.encode()).hexdigest()[:24]
+    directory = state_dir() / f"retry-{vault_tag(vault)}" / name
+    directory.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock(directory, timeout_s=30.0 if wait else 0.0))
+        except TimeoutError:
+            yield False
+        else:
+            yield True

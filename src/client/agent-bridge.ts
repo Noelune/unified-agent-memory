@@ -103,6 +103,16 @@ export function clearBridgeContext(): void {
   bridgeCtx = null
 }
 
+export function clientService<T>(name: string, ctx: unknown = bridgeCtx): T | undefined {
+  if (!ctx) return undefined
+  const client = ctx as { get?: (name: string) => unknown } & Record<string, unknown>
+  try {
+    return (client.get?.(name) ?? client[name]) as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Read the sessions service, or null.
  *
@@ -112,16 +122,8 @@ export function clearBridgeContext(): void {
  * method` — a panel that refuses to load is worse than one without a button.
  */
 export function sessionsOf(ctx: unknown = bridgeCtx): SessionsLike | null {
-  if (!ctx) return null
-  try {
-    const get = (ctx as { get?: (name: string) => unknown }).get
-    if (typeof get !== 'function') return null
-    const sessions = get.call(ctx, 'sessions')
-    if (!sessions || typeof sessions !== 'object') return null
-    return sessions as SessionsLike
-  } catch {
-    return null
-  }
+  const sessions = clientService<SessionsLike>('sessions', ctx)
+  return sessions && typeof sessions === 'object' ? sessions : null
 }
 
 /** What an in-flight hand-off looks like to the watcher. */

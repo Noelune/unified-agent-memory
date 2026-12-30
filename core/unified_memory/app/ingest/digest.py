@@ -37,7 +37,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import sys
 import time
 import urllib.error
@@ -45,15 +44,22 @@ import urllib.request
 from pathlib import Path
 
 from ...infra.providers import embed
-from ...infra import hookstate, sessiondb
+from ...infra import hookstate
+from ...infra.lock import file_lock
 from ...domain.markdown import looks_like_credential, redact
 from ...infra.config import parse_config, resolve_vault
 from ...infra import config as config_mod
 from ...infra.store import get_meta, record_audit, set_meta
+from ...infra.store.audit import execution_batch
 from ...infra.transcripts.claude_code import claude_code_transcript
-from ...infra.vault import atomic_create, atomic_write, canonical_dir, processed_dir, read_maybe
+from ...infra.vault import atomic_create, canonical_dir, read_maybe
+from ...domain.adjudication import candidate_fact
+from ..govern.queue import hold_fact
+from ..lifecycle import archive_handoff, tasks
+from .digest_inputs import (
+    DATE_RE, _archive_files, _mark_queue_done, _pending_units, _queue_units, _transcript_of, backlog_starts,
+)
 
-SESSION_DIRS = ("会话归档", "Hermes会话自动归档")
 CHAT_URL = "https://api.siliconflow.cn/v1/chat/completions"
 DEFAULT_CHAT_MODEL = "Qwen/Qwen2.5-14B-Instruct"  # 7B missed facts buried in session noise; 8B (reasoning) burns TPM — see CHANGELOG 0.12.0
 MAX_INPUT_CHARS = 6000      # per-chunk cap sent to the LLM (3C: chunked, not tail-truncated)
@@ -63,13 +69,13 @@ CURSOR_KEY = "digest_cursor"
 STATE_CURSOR_KEY = "digest_cursor_state"
 CONFIG_ENABLED_KEY = "digest.enabled"
 SOURCES = ("archive", "state", "queue")
-DONE_KEEP = 5000  # batch D4: queue.done line cap (oldest dropped)
 
 SYSTEM_PROMPT = (
     "你是记忆提炼助手。下面是一段 Agent 会话记录，请逐段仔细阅读，提取所有值得长期记忆的"
     "持久事实：用户偏好（语言/格式/风格）、技术决策及原因、路径/端口/服务/配置、工程规则、"
     "项目状态与下一步。"
     "输出要求：每条一行、以“- ”开头、保留具体数值与路径，即使只有一条也要输出；"
+    "对猜测、未经核实或证据不足的内容保留限定语并在行首标注【待证】，不要补造依据。"
     "会话里确实没有任何值得记忆的内容时才输出“- (无)”。"
     "示例：会话说“数据库从 14 迁到 16” → 输出“- 生产数据库从 Postgres 14 迁移到 Postgres 16”。"
     "绝不输出 API key、token、密码、私钥等敏感凭据。"
@@ -96,33 +102,6 @@ def _set_enabled(config_path: Path, enabled: bool) -> None:
     took no lock, so racing `memory use` could silently drop `vault:`.
     """
     config_mod.set_key(CONFIG_ENABLED_KEY, "true" if enabled else "false", config_path)
-
-
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
-
-
-def _archive_files(vault: Path) -> list[Path]:
-    ctx = canonical_dir(vault)
-    files: list[Path] = []
-    for name in SESSION_DIRS:
-        d = ctx / name
-        if d.is_dir():
-            files.extend(
-                p for p in d.glob("*.md") if p.is_file() and DATE_RE.match(p.stem)
-            )
-    return sorted(files)
-
-
-def _date_of(path: Path) -> str:
-    return path.stem[:10]  # YYYY-MM-DD prefix
-
-
-def _transcript_of(path: Path) -> str:
-    """The archive's full text, redacted. 3C: no tail truncation here — the
-    extraction stage chunks the whole session instead, so the head of a long
-    session is no longer dropped without a trace."""
-    raw = path.read_text(encoding="utf-8", errors="replace")
-    return redact(raw)
 
 
 def _parse_facts(text: str) -> list[str]:
@@ -197,7 +176,8 @@ def _chunk_transcript(
     return chunks
 
 
-def _extract_facts_chunked(transcript: str) -> tuple[list[str] | None, int, int]:
+def _extract_facts_chunked(transcript: str, state: dict | None = None, save=None,
+                           budget: int | None = None) -> tuple[list[str] | None, int, int]:
     """Per-chunk extraction with cross-chunk dedup (3C).
 
     Returns (facts, chars_sent, chars_total). ``facts`` is None when ANY chunk
@@ -206,11 +186,18 @@ def _extract_facts_chunked(transcript: str) -> tuple[list[str] | None, int, int]
     per-file fact cap applies to the aggregate.
     """
     total = len(transcript)
-    seen: set[str] = set()
-    facts: list[str] = []
+    facts = list(state['facts']) if state else []
+    seen = {' '.join(fact.split()) for fact in facts}
     sent = 0
-    for chunk in _chunk_transcript(transcript):
-        extracted = chat_extract_facts(chunk)
+    offset = state['offset'] if state else 0
+    chunks = _chunk_transcript(transcript)
+    for position, chunk in enumerate(chunks[offset:], offset):
+        if budget is not None and position - offset >= budget:
+            return None, sent, total
+        try:
+            extracted = chat_extract_facts(chunk)
+        except (TimeoutError, OSError):
+            extracted = None
         if extracted is None:
             return None, sent, total
         sent += len(chunk)
@@ -219,6 +206,9 @@ def _extract_facts_chunked(transcript: str) -> tuple[list[str] | None, int, int]
             if key not in seen:
                 seen.add(key)
                 facts.append(fact)
+        if save:
+            save({'offset': position + 1, 'facts': facts[:MAX_FACTS_PER_FILE],
+                  'complete': position + 1 == len(chunks)})
     return facts[:MAX_FACTS_PER_FILE], sent, total
 
 
@@ -237,7 +227,14 @@ def chat_extract_facts(transcript: str) -> list[str] | None:
     return _parse_facts(content)
 
 
-def _write_digest_facts(vault: Path, facts: list[str], origin: str = "") -> int:
+def _hold_uncertain(vault: Path, name: str, body: str, facts: list[str]) -> None:
+    for fact in facts:
+        clean, uncertain = candidate_fact(fact)
+        if uncertain:
+            hold_fact(vault, clean, name, hashlib.sha256(body.encode()).hexdigest())
+
+
+def _write_digest_facts(vault: Path, facts: list[str], origin: str = "", *, operation: str = '') -> int:
     if not facts:
         return 0
     inbox = canonical_dir(vault) / "Agent提交区"
@@ -250,185 +247,270 @@ def _write_digest_facts(vault: Path, facts: list[str], origin: str = "") -> int:
         # promotion. A comment never parses as a fact line (fact_lines skips
         # it), so this cannot leak a fact into the pending list by itself.
         body = f"<!-- digest-source: {origin} -->\n" + body
+    if operation:
+        name = f"digest-{operation}.md"
+        existing = next(archive_handoff.receipt_files(vault, name), None)
+        if existing:
+            if read_maybe(existing) != body:
+                raise OSError('digest target changed')
+        elif not atomic_create(inbox / name, body):
+            raise OSError('digest creation not confirmed')
+        _hold_uncertain(vault, name, body, facts)
+        if not record_audit(vault, 'digest', 'digest', name, str(len(facts)), operation=operation,
+                            event_key=operation, object_key=operation, reason_code='extracted'):
+            raise ReceiptPending('digest receipt unavailable')
+        return len(facts)
     for seq in range(1, 100):
         candidate = inbox / f"digest-{stamp}-{seq:02d}.md"
         if atomic_create(candidate, body):
+            _hold_uncertain(vault, candidate.name, body, facts)
             record_audit(
-                vault, "digest", "digest", candidate.name, str(len(facts))
+                vault, "digest", "digest", candidate.name, str(len(facts)),
+                operation="digest:" + (origin or candidate.name), reason_code="extracted",
             )
             return len(facts)
     return 0
 
 
-def _cursor(vault: Path, key: str = CURSOR_KEY) -> str:
-    return get_meta(vault, key)
+class ReceiptPending(OSError):
+    pass
 
 
-def archive_digest_batch(vault: Path, budget: int = 2) -> dict:
+def _gap(vault: Path, job: str, origin: str, version: str, stage: str) -> None:
+    tasks.wake_failure(vault, job, tasks.wake_payload(vault, origin, version, stage))
+
+
+@execution_batch
+def archive_digest_batch(vault: Path, budget: int = 2, *, paths: list[Path] | None = None) -> dict:
     """Resume bounded LLM work on an archive snapshot without advancing its old date cursor."""
+    with archive_handoff.claim_lock(vault):
+        return _archive_batch(vault, max(0, min(budget, 2)), paths)
+
+
+def _publish_archive(vault: Path, path: Path, revision: str, key: str, state: dict, result: dict) -> bool:
+    relative = path.relative_to(canonical_dir(vault)).as_posix()
+    origin = path.relative_to(vault).as_posix()
+    state_key = 'archive_digest_batch_' + key
+    offset, facts = state['offset'], state['facts']
+    try:
+        if revision != hookstate.transcript_version(path.absolute()):
+            raise OSError('archive changed during extraction')
+        operation = archive_handoff.archive_prefix(relative) + '-' + key
+        submitted = state.get('submitted')
+        if submitted is None:
+            submitted = [fact for fact in facts if not archive_handoff.candidate_received(vault, relative, fact)]
+            set_meta(vault, state_key, json.dumps({'offset': offset, 'facts': facts, 'submitted': submitted},
+                                                   ensure_ascii=False))
+        if submitted:
+            present = next(archive_handoff.receipt_files(vault, f'digest-{operation}.md'), None)
+            if not _write_digest_facts(vault, submitted, origin, operation=operation):
+                raise OSError('candidate not confirmed')
+            result['written'] += int(present is None)
+        if not all(archive_handoff.candidate_received(vault, relative, fact) for fact in facts):
+            raise OSError('candidate receipt missing')
+        set_meta(vault, state_key, json.dumps({'offset': offset, 'facts': facts, 'submitted': submitted,
+                                               'done': True}, ensure_ascii=False))
+    except OSError as error:
+        _gap(vault, 'archive-digest', origin, key, 'receipt' if isinstance(error, ReceiptPending) else 'handoff')
+        return False
+    tasks.settle_wakes(vault, 'archive-digest', target=origin, version=key)
+    return True
+
+
+def _archive_batch(vault: Path, budget: int, paths: list[Path] | None) -> dict:
     result = {"pending": 0, "written": 0, "skipped": 0, "deferred": 0, "chunks": 0}
-    cursor = _cursor(vault)
-    for path in _archive_files(vault):
-        if _date_of(path) <= cursor:
-            continue
+    files = _archive_files(vault) if paths is None else paths
+    for path in files:
+        relative = path.relative_to(canonical_dir(vault)).as_posix()
         origin = path.relative_to(vault).as_posix()
-        transcript = _transcript_of(path)
+        try:
+            archive_handoff.archive_path(vault, relative)
+            revision = hookstate.transcript_version(path.resolve(strict=True))
+            transcript = _transcript_of(path)
+            if not transcript.strip():
+                raise ValueError('empty archive')
+        except (OSError, ValueError, RuntimeError):
+            result['skipped'] += 1
+            continue
         key = hashlib.sha256((origin + "\n" + transcript).encode("utf-8")).hexdigest()[:24]
+        tasks.retire_sources(vault, 'archive-digest', {origin}, version=key)
         state_key = "archive_digest_batch_" + key
         saved = get_meta(vault, state_key)
-        if saved == "done":
+        if saved == 'done':
             continue
         chunks = _chunk_transcript(transcript)
         state = json.loads(saved) if saved else {"offset": 0, "facts": []}
-        result["pending"] = 1
-        if not embed.configured():
+        if state.get('done') and all(archive_handoff.candidate_received(vault, relative, fact)
+                                     for fact in state['facts']):
+            continue
+        result['pending'] += 1
+        if state['offset'] < len(chunks) and result['chunks'] >= budget:
+            result['deferred'] += 1
+            continue
+        if state['offset'] < len(chunks) and not embed.configured():
+            _gap(vault, 'archive-digest', origin, key, f"chunk:{state['offset']}")
+            record_audit(vault, "digest", "digest", key, operation=state_key,
+                         outcome="deferred", reason_code="unavailable")
             return {**result, "unavailable": True}
         offset, facts = state["offset"], state["facts"]
-        for chunk in chunks[offset:offset + budget]:
-            extracted = chat_extract_facts(chunk)
+        for chunk in chunks[offset:offset + budget - result['chunks']]:
+            result['chunks'] += 1
+            try:
+                extracted = chat_extract_facts(chunk)
+            except OSError:
+                extracted = None
             if extracted is None:
+                _gap(vault, 'archive-digest', origin, key, f'chunk:{offset}')
+                record_audit(vault, "digest", "digest", key, operation=state_key,
+                             outcome="failed", reason_code="unavailable")
                 return {**result, "skipped": 1}
             facts = list(dict.fromkeys([*facts, *extracted]))[:MAX_FACTS_PER_FILE]
             offset += 1
-            result["chunks"] += 1
             set_meta(vault, state_key, json.dumps({"offset": offset, "facts": facts}, ensure_ascii=False))
         if offset < len(chunks):
-            return {**result, "deferred": 1}
-        if facts:
-            name = f"digest-archive-{key}.md"
-            inbox = canonical_dir(vault) / "Agent提交区"
-            body = f"<!-- digest-source: {origin} -->\n" + "".join(f"- {fact}\n" for fact in facts)
-            if not (inbox / name).is_file() and not (processed_dir(vault) / name).is_file():
-                if not atomic_create(inbox / name, body):
-                    return {**result, "skipped": 1}
-                result["written"] = 1
-        set_meta(vault, state_key, "done")
-        return result
+            record_audit(vault, "digest", "digest", key, operation=state_key,
+                         outcome="deferred", reason_code="budget")
+            result['deferred'] += 1
+            continue
+        state.update(offset=offset, facts=facts)
+        if not _publish_archive(vault, path, revision, key, state, result):
+            return {**result, 'skipped': 1}
     return result
 
 
-def _queue_units(vault: Path) -> tuple[list[tuple[str, str, str, str]], dict[str, str]]:
-    """Hook-queue entries -> digest work units plus their paths (done-marking).
-
-    The queue is written by the hook runtime's session-end (E1) and drained
-    here. Idempotency lives in queue.done (one path per line): already
-    processed paths are skipped; bad lines and missing transcripts are skipped
-    too (the drain never crashes on a bad entry). The transcript itself goes
-    through the platform adapter, which redacts every line at its exit. The
-    fourth field is the provenance origin (3A): the transcript path, verbatim.
-    """
-    queue = hookstate.queue_path(vault)
-    if not queue.is_file():
-        return [], {}
-    done: set[str] = set()
-    done_file = hookstate.done_path(vault)
-    if done_file.is_file():
-        done = {
-            ln.strip()
-            for ln in done_file.read_text(encoding="utf-8", errors="replace").splitlines()
-            if ln.strip()
-        }
-    units: list[tuple[str, str, str, str]] = []
-    paths: dict[str, str] = {}
-    for raw in queue.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        if not hookstate.entry_matches_vault(vault, entry):
-            continue
-        path = str(entry.get("path", "") or "").strip()
-        if not path or path in done:
-            continue
-        transcript_file = Path(path)
-        if not transcript_file.is_absolute():
-            continue
-        if not transcript_file.is_file():
-            continue
-        ts = str(entry.get("ts", "") or "")
-        label = f"claude-code {transcript_file.name}"
-        if label in paths:
-            label = f"{label} #{len(units) + 1}"
-        units.append((label, ts[:10], claude_code_transcript(transcript_file), path))
-        paths[label] = path
-    return units, paths
-
-
-def _mark_queue_done(vault: Path, path: str) -> None:
-    """Record a processed queue path (read + atomic_write: only infra.vault may
-    open files for writing — the B4 writes boundary, same pattern
-    queue.record_adjudication uses).
-
-    The done file is capped at DONE_KEEP lines (batch D4): a hook queue runs
-    forever, so the oldest entries are dropped once the cap is hit — a path
-    older than that simply becomes eligible for reprocessing, which the
-    extraction's own dedup handles.
-    """
-    done_file = hookstate.done_path(vault)
-    lines = [ln.strip() for ln in read_maybe(done_file).splitlines() if ln.strip()]
-    lines.append(path)
-    if len(lines) > DONE_KEEP:
-        lines = lines[-DONE_KEEP:]
-    atomic_write(done_file, "\n".join(lines) + "\n")
-
-
-def _units(vault: Path, source: str, cursor: str) -> list[tuple[str, str, str, str]]:
-    """Collect ``(label, date, transcript, origin)`` work items newer than the
-    cursor.
-
-    Both sources are projected onto the same quadruple, which is why digest
-    never has to know where a transcript came from — except for provenance
-    (3A), where the origin IS the answer: the archive path relative to the
-    vault, or the state.db day. Archive files are read lazily so a no-op run
-    does not touch 82 files; the state source already filters by date inside
-    SQL.
-    """
-    if source == "state":
-        return [
-            (f"state.db {day}", day, transcript, f"state.db {day}")
-            for day, transcript in sessiondb.dated_transcripts(since=cursor)
-        ]
-    return [
-        (p.name, _date_of(p), _transcript_of(p), str(p.relative_to(vault)))
-        for p in _archive_files(vault)
-        if _date_of(p) > cursor
-    ]
-
-
-def _pending_units(vault: Path, source: str, cursor_key: str) -> tuple[list[tuple[str, str, str, str]], dict | None, dict[str, str]]:
-    """Collect the work units for one digest source.
-
-    Returns (pending, degraded-report-or-None, queue-paths): an unreadable
-    Hermes database is a degraded source, not a crash — the archive path still
-    works and the reason is reported instead of raising. Queue paths map each
-    unit label to its transcript path for done-marking.
-    """
-    if source == "queue":
-        pending, paths = _queue_units(vault)
-        return pending, None, paths
-    if source == "state":
-        try:
-            return _units(vault, source, _cursor(vault, cursor_key)), None, {}
-        except sessiondb.SessionDbUnavailable as exc:
-            return [], {
-                "files": 0, "pending": 0, "written": 0, "facts": 0,
-                "skipped": [f"state.db: {exc}"], "source": source,
-            }, {}
-    return _units(vault, source, _cursor(vault, cursor_key)), None, {}
-
-
-def digest(vault: Path, dry_run: bool = False, limit: int = 0, source: str = "archive") -> dict:
+@execution_batch
+def digest(vault: Path, dry_run: bool = False, limit: int = 0, source: str = "archive", *,
+           budget: int | None = None, reserved: set[str] | None = None, confirmed: set[str] | None = None) -> dict:
     """Process units newer than the source's cursor. Returns a report dict."""
+    if source == 'queue' and not dry_run and hookstate.queue_path(vault).is_file():
+        lock_dir = hookstate.vault_dir(vault) / 'drain'
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(lock_dir):
+            for marker in confirmed or ():
+                _mark_queue_done(vault, marker)
+            return _digest(vault, dry_run, limit, source, budget, reserved)
+    return _digest(vault, dry_run, limit, source)
+
+
+class _DigestUnit:
+    def __init__(self, vault: Path, source: str, unit: tuple, queue_paths: dict, dry_run: bool):
+        self.vault = vault
+        self.source = source
+        self.label, self.date, self.transcript, self.origin = unit
+        self.dry_run = dry_run
+        self.job = 'queue-digest' if source == 'queue' else 'archive-digest'
+        self.target = queue_paths[self.label] if source == 'queue' else self.origin
+        self.version = hashlib.sha256((self.origin + '\n' + self.transcript).encode()).hexdigest()[:24]
+        if source == 'queue' and self.target != self.origin:
+            self.version = self.target
+        self.operation = source + '-' + self.version
+        self.state_key = 'digest_progress_' + self.operation
+        self.state = None
+        if not dry_run and source in ('archive', 'queue'):
+            tasks.retire_sources(vault, self.job, {self.target}, version=self.version)
+            saved = get_meta(vault, self.state_key)
+            self.state = json.loads(saved) if saved else {'offset': 0, 'facts': []}
+
+    def _save(self, chunk_state: dict) -> None:
+        self.state.update(chunk_state)
+        self.state.pop('reason', None)
+        set_meta(self.vault, self.state_key, json.dumps(self.state, ensure_ascii=False))
+
+    def process(self, report: dict, budget: int | None, cursor_key: str) -> None:
+        state, label = self.state, self.label
+        before = state['offset'] if state else 0
+        remaining = None if budget is None else max(0, budget - report['chunks'])
+        save = self._save if state is not None else None
+        facts, sent, total = _extract_facts_chunked(self.transcript, state, save, remaining)
+        report["charsSent"] += sent
+        report["charsTotal"] += total
+        if self.source == 'queue' and state is not None:
+            processed = state['offset'] - before
+            report['chunks'] += processed
+            if facts is None and remaining == processed:
+                report['deferred'] += 1
+                return
+            if facts is None:
+                report['chunks'] += 1
+        if facts is None:
+            if self.source == 'queue':
+                report['failed'] += 1
+                if state is not None:
+                    self._save({'outcome': 'failed'})
+            if state is not None:
+                self._gap(f"chunk:{state['offset']}")
+            if not self.dry_run:
+                self._audit_failure('unavailable')
+            report['skipped'].append(f'{label} (chunk extraction failed, {sent}/{total} chars sent)')
+            return
+        if self.dry_run:
+            report['facts'] += len(facts)
+            print(f"[dry-run] {label}: {len(facts)} fact(s), {sent}/{total} chars sent", file=sys.stderr)
+            for fact in facts[:6]:
+                print(f"    - {fact[:70]}", file=sys.stderr)
+            return
+        if self._deliver(facts, report):
+            self._acknowledge(facts, report, cursor_key)
+
+    def _audit_failure(self, reason: str) -> None:
+        target = self.origin or self.label
+        record_audit(self.vault, 'digest', 'digest', '', operation='digest:' + target,
+                     object_key=target, outcome='failed', reason_code=reason)
+
+    def _gap(self, stage: str) -> None:
+        if self.state is not None:
+            _gap(self.vault, self.job, self.target, self.version, stage)
+
+    def _incomplete(self, report: dict, stage: str, reason: str) -> None:
+        self._gap(stage)
+        if self.source == 'queue':
+            report['failed'] += 1
+        report['skipped'].append(f'{self.label} ({reason})')
+
+    def _deliver(self, facts: list[str], report: dict) -> bool:
+        delivered = self.state and self.state.get('delivered')
+        try:
+            written = 0 if delivered else _write_digest_facts(
+                self.vault, facts, origin=self.origin, operation=self.operation if self.state is not None else '')
+            if self.state is not None and not delivered and (written or not facts):
+                self._save({'delivered': True, 'outcome': 'written' if written else 'empty'})
+        except OSError as error:
+            self._incomplete(report, 'receipt' if isinstance(error, ReceiptPending) else 'handoff', 'delivery incomplete')
+            return False
+        if facts and not written and not delivered:
+            self._incomplete(report, 'handoff', 'could not write inbox')
+            self._audit_failure('write_failed')
+            return False
+        report['written'] += int(bool(written))
+        report['facts'] += written
+        return True
+
+    def _acknowledge(self, facts: list[str], report: dict, cursor_key: str) -> None:
+        try:
+            if self.source == 'queue':
+                _mark_queue_done(self.vault, self.target)
+                if not facts:
+                    report['empty'] += 1
+            elif not report['skipped']:
+                set_meta(self.vault, cursor_key, self.date)
+        except OSError:
+            self._incomplete(report, 'acknowledge', 'acknowledgement incomplete')
+            return
+        if self.state is not None:
+            tasks.settle_wakes(self.vault, self.job, target=self.target, version=self.version)
+
+
+def _digest(vault: Path, dry_run: bool, limit: int, source: str, budget=None, reserved=None) -> dict:
     if source not in SOURCES:
         raise ValueError(f"source must be one of {SOURCES}, got {source!r}")
     cursor_key = STATE_CURSOR_KEY if source == "state" else CURSOR_KEY
-    avail_files = len(_archive_files(vault))
-    pending, degraded, queue_paths = _pending_units(vault, source, cursor_key)
+    if source == 'queue':
+        avail_files = degraded = None
+        pending, queue_paths, unread, live = _queue_units(
+            vault, limit, dry_run, reserved or set(), read_transcript=claude_code_transcript)
+    else:
+        avail_files = len(_archive_files(vault))
+        pending, degraded, queue_paths = _pending_units(vault, source, cursor_key)
     if limit > 0:
         pending = pending[:limit]
     report = {
@@ -437,46 +519,20 @@ def digest(vault: Path, dry_run: bool = False, limit: int = 0, source: str = "ar
     }
     if degraded is not None:
         return degraded
+    if source == 'queue':
+        report.update(unread=len(unread), empty=0, failed=0, deferred=0, chunks=0)
+        report['skipped'].extend(unread.values())
+        if unread:
+            report['gaps'] = len(unread)
+        if not dry_run:
+            tasks.retire_sources(vault, 'queue-digest', live)
     if not pending:
         return report
-    if not embed.configured():
+    if not embed.configured() and not (source == 'queue' and all(not unit[2] for unit in pending)):
         report["skipped"].append("no SiliconFlow API key (digest requires it)")
         return report
-    for label, date, transcript, origin in pending:
-        facts, sent, total = _extract_facts_chunked(transcript)
-        report["charsSent"] += sent
-        report["charsTotal"] += total
-        if facts is None:
-            # 3C: a failed chunk means an incomplete extraction — the unit is
-            # skipped whole (no partial write, cursor untouched).
-            report["skipped"].append(f"{label} (chunk extraction failed, {sent}/{total} chars sent)")
-            continue
-        if not dry_run:
-            written = _write_digest_facts(vault, facts, origin=origin)
-            if facts and not written:
-                # The inbox could not allocate a file. Do NOT advance the
-                # cursor / mark the queue entry done: the old code did, so the
-                # extracted facts were lost permanently even though the next
-                # run could have written them.
-                report["skipped"].append(f"{label} (could not write inbox)")
-                continue
-            report["written"] += 1 if written else 0
-            report["facts"] += written
-        else:
-            report["facts"] += len(facts)
-            # Preview lines go to stderr so programmatic callers (e.g. the
-            # Hermes dream promoter) get pure JSON on stdout.
-            print(f"[dry-run] {label}: {len(facts)} fact(s), {sent}/{total} chars sent", file=sys.stderr)
-            for f in facts[:6]:
-                print(f"    - {f[:70]}", file=sys.stderr)
-        # Advance the cursor / mark the queue entry done only on a real run
-        # (and only after a successful extraction) so a dry-run never consumes
-        # a session.
-        if not dry_run:
-            if source == "queue":
-                _mark_queue_done(vault, queue_paths[label])
-            else:
-                set_meta(vault, cursor_key, date)
+    for unit in pending:
+        _DigestUnit(vault, source, unit, queue_paths, dry_run).process(report, budget, cursor_key)
     return report
 
 

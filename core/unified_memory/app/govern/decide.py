@@ -11,6 +11,7 @@ Split out of promoter.py in B5.4.
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import time
 from functools import partial
@@ -24,6 +25,7 @@ from ...domain.markdown import bare_fact_line, fact_lines, redact, write_stamp
 from ...domain.policy import ADJUDICATED_FILE, CONFLICT_FILE
 from ...infra.lock import file_lock
 from ...infra.store import get_conn, record_audit
+from ...infra.store.audit import execution_batch
 from ...infra.store.ledger import (
     claim_text,
     new_claim_id,
@@ -35,9 +37,10 @@ from ...infra.vault import atomic_write, canonical_dir, read_maybe, situation_di
 from ..maintain.conflict_scan import PROPAGATION_SOURCE, scan_propagation
 from ..maintain.drift_verify import DRIFT_SOURCE
 from . import decision_tx, source_tx
-from .oldfact import active_fact_claim, locate_active_fact, normalize_fact, resolve_note_clue
+from .evidence import still_current
+from .oldfact import active_fact_claim, locate_active_fact, locate_reason, normalize_fact, resolve_note_clue
 from .promote import _refresh_index, _resolve_target, archive_sources
-from .queue import append_conflict, find_conflict, read_conflicts, record_adjudication, remove_conflict
+from .queue import append_conflict, find_conflict, read_conflicts, record_adjudication, remove_conflict, settle_linked_fact
 from .review import _adjudicated_facts
 
 
@@ -102,7 +105,7 @@ def archive_settled_source(
         return "missing"
     if expected_present is False:
         return "source-changed"
-    if expected_sha and _sha256_bytes(raw) != expected_sha:
+    if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
         return "source-changed"
     if not src.is_file():
         return "missing"
@@ -120,12 +123,17 @@ def archive_settled_source(
     return "archived"
 
 
-def _record_decision_audit(vault: Path, entry: dict, choice: str, why: str) -> None:
+def _record_decision_audit(vault: Path, entry: dict, choice: str, why: str, *,
+                           operation: str, event_key: str) -> None:
     """The audit row both decide branches append (identical shape)."""
-    record_audit(
+    if not record_audit(
         vault, "adjudicator", "decide:" + choice,
         str(entry.get("新", ""))[:120], why[:200],
-    )
+        operation="decide:" + operation, object_key=operation, event_key="decision:" + event_key,
+        outcome="deferred" if choice == "跳过" else "executed",
+        reason_code="postponed" if choice == "跳过" else "decision",
+    ):
+        raise OSError("decision audit was not persisted")
 
 
 def _refused(choice: str, reason: str) -> dict:
@@ -152,11 +160,6 @@ def _queue_entry_gone(vault: Path, entry: dict) -> bool:
     return not any(entry_key(pending) == wanted for pending in read_conflicts(vault))
 
 
-def _locate_reason(status: str) -> str:
-    return {"none": "old-not-found", "retired": "old-retired",
-            "ambiguous": "old-ambiguous"}.get(status, "old-not-found")
-
-
 def _locate_old_note(vault: Path, entry: dict, target: Path) -> tuple[Path | None, str, str]:
     """(old note, old claim id, refusal reason) for a 用新 ruling.
 
@@ -166,7 +169,7 @@ def _locate_old_note(vault: Path, entry: dict, target: Path) -> tuple[Path | Non
     """
     located = locate_active_fact(vault, str(entry.get("旧", "")))
     if located["status"] != "unique":
-        return None, "", _locate_reason(located["status"])
+        return None, "", locate_reason(located["status"])
     clue = str(entry.get("跨文档") or "").strip()
     expected = resolve_note_clue(vault, clue) if clue else Path(target).resolve()
     if expected is None or Path(located["path"]).resolve() != Path(expected).resolve():
@@ -197,10 +200,6 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _sha256_bytes(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
 def _source_snapshot(vault: Path, entry: dict) -> tuple[bool, str | None]:
     source = str(entry.get("来源", "") or "").strip()
     if not source or Path(source).name != source:
@@ -222,7 +221,7 @@ def _apply_propagation(vault: Path, entry: dict, target: Path, why: str) -> dict
     carrier = str(entry.get("新", "")).strip()
     located = locate_active_fact(vault, carrier)
     if located["status"] != "unique":
-        return _refused("用新", _locate_reason(located["status"]))
+        return _refused("用新", locate_reason(located["status"]))
     note = Path(located["path"])
     if note.resolve() != Path(target).resolve():
         return _refused("用新", "old-moved")
@@ -252,7 +251,8 @@ def _apply_propagation(vault: Path, entry: dict, target: Path, why: str) -> dict
     return _execute_tx(vault, entry, "用新", why, tx)
 
 
-def _apply_normal(vault: Path, entry: dict, choice: str, why: str, target: Path) -> dict:
+def _apply_normal(vault: Path, entry: dict, choice: str, why: str, target: Path,
+                  verification: dict | None = None) -> dict:
     raw_old = str(entry.get("旧", "")).strip()
     old = _comparable(raw_old) if raw_old else ""
     new = entry.get("新", "").strip()
@@ -266,7 +266,10 @@ def _apply_normal(vault: Path, entry: dict, choice: str, why: str, target: Path)
     before = read_maybe(note)
     existing = before
     if retire_old:
-        existing = move_to_superseded(existing, lambda ln: _comparable(ln) == old)
+        if verification and not old_claim_id:
+            old_claim_id = new_claim_id()
+        existing = move_to_superseded(existing, lambda ln: _comparable(ln) == old,
+                                      claim_id=old_claim_id if verification else '')
     existing, fresh_claim_id = _append_new_fact(
         vault, existing, entry, new, check_all=retire_old, fresh_id="")
     source_present, source_sha = _source_snapshot(vault, entry)
@@ -281,20 +284,33 @@ def _apply_normal(vault: Path, entry: dict, choice: str, why: str, target: Path)
         "source_present": source_present, "source_sha": source_sha,
         "stage": "prepared", "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    decision_tx.save_decision(vault, tx)
+    _prepare(vault, tx, entry, verification)
+    _confirm_verification(vault, tx)
     return _execute_tx(vault, entry, choice, why, tx)
 
 
-def _apply_replace(vault: Path, entry: dict, choice: str, why: str) -> dict:
-    """Start a ``用新`` / ``并存`` transaction with the vault lock held."""
-    target = _resolve_target(vault, entry)
-    source = str(entry.get("来源", "")).strip()
-    if choice == "用新" and source == PROPAGATION_SOURCE:
-        return _apply_propagation(vault, entry, target, why)
-    return _apply_normal(vault, entry, choice, why, target)
+def _prepare(vault: Path, tx: dict, entry: dict, verification: dict | None) -> None:
+    tx.setdefault("audit_id", uuid4().hex)
+    if verification:
+        tx.update(verification=verification, entry=entry)
+    decision_tx.save_decision(vault, tx)
+    if verification and not still_current(vault, tx, dt.date.fromisoformat(verification['day'])):
+        decision_tx.preserve_stale(vault, tx)
+        raise RuntimeError('conflict evidence changed before commit')
 
 
-def _ledger_after_replace(vault: Path, target: Path, old_claim_id: str, fresh_claim_id: str) -> None:
+def _confirm_verification(vault: Path, tx: dict) -> None:
+    if not tx.get('verification') or tx['stage'] != 'prepared':
+        return
+    key = tx['key']
+    if not record_audit(vault, 'adjudicator', 'evidence:verified', key, '裁决依据已复核',
+                        operation='decide:' + key, object_key=key, event_key='verify:' + (tx.get('audit_id') or tx['verification']['version']),
+                        outcome='verified', reason_code='decision'):
+        raise OSError('verification audit was not persisted')
+
+
+def _ledger_after_replace(vault: Path, target: Path, old_claim_id: str, fresh_claim_id: str,
+                          verification: dict | None = None) -> None:
     """The ledger projection follows the write (batch D extraction): the new
     claim's row and — when a window closed — the supersedes link + event."""
     conn = get_conn(vault)
@@ -305,6 +321,8 @@ def _ledger_after_replace(vault: Path, target: Path, old_claim_id: str, fresh_cl
                 conn, old_claim_id, fresh_claim_id,
                 actor="adjudicator",
                 decided_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                effective_from=verification['new_from'] if verification else None,
+                prior_from=verification['old_from'] if verification else None,
             )
         conn.commit()
     finally:
@@ -345,7 +363,8 @@ _execute_tx = partial(
 )
 
 
-def _record_only(vault: Path, entry: dict, choice: str, why: str) -> dict:
+def _record_only(vault: Path, entry: dict, choice: str, why: str,
+                 verification: dict | None = None) -> dict:
     """Prepare a ``保留旧`` / ``跳过`` ruling while the vault lock is held."""
     source_present, source_sha = _source_snapshot(vault, entry)
     tx = {
@@ -356,7 +375,7 @@ def _record_only(vault: Path, entry: dict, choice: str, why: str) -> dict:
         "source_present": source_present, "source_sha": source_sha,
         "entry": {field: entry.get(field, "") for field in ("新", "旧", "来源")},
     }
-    decision_tx.save_decision(vault, tx)
+    _prepare(vault, tx, entry, verification)
     return _execute_record_only(vault, tx)
 
 
@@ -365,11 +384,18 @@ def _execute_record_only(vault: Path, tx: dict) -> dict:
     key, entry, choice, why = tx["key"], tx["entry"], tx["choice"], tx["why"]
     stages = decision_tx.RECORD_ONLY_STAGES
     start = tx["stage"]
+    _confirm_verification(vault, tx)
+    marker = f" [decision:{tx['audit_id']}]"
+    detail = why[:200 - len(marker)] + marker
     snapshot = str(tx.get("entry_snapshot", "") or "")
     if snapshot:
         queued = find_conflict(vault, key)
         if queued is not None and decision_tx.entry_snapshot(queued) != snapshot:
             return _refused(choice, "conflict-changed")
+    if tx.get('verification') and not decision_tx.audit_logged(vault, choice, detail):
+        _record_decision_audit(vault, entry, choice, detail, operation=key, event_key=tx['audit_id'])
+        if not decision_tx.audit_logged(vault, choice, detail):
+            raise OSError('decision audit was not persisted')
     for stage in stages[stages.index(start) + 1:]:
         if stage == "logged":
             transaction_id = str(tx.get("transaction_id", "") or "")
@@ -385,6 +411,7 @@ def _execute_record_only(vault: Path, tx: dict) -> dict:
             if queued is not None:
                 if snapshot and decision_tx.entry_snapshot(queued) != snapshot:
                     return _refused(choice, "conflict-changed")
+                settle_linked_fact(vault, tx)
                 remove_conflict(vault, queued, locked=True)
         elif stage == "archived":
             tx["archive_result"] = archive_settled_source(
@@ -395,10 +422,8 @@ def _execute_record_only(vault: Path, tx: dict) -> dict:
                 locked=True,
             )
         elif stage == "audited":
-            marker = f" [decision:{tx['audit_id']}]"
-            detail = why[:200 - len(marker)] + marker
-            if start != "archived" or not decision_tx.audit_logged(vault, choice, detail):
-                _record_decision_audit(vault, entry, choice, detail)
+            if not decision_tx.audit_logged(vault, choice, detail):
+                _record_decision_audit(vault, entry, choice, detail, operation=key, event_key=tx['audit_id'])
                 if not decision_tx.audit_logged(vault, choice, detail):
                     raise OSError("decision audit was not persisted")
         tx["stage"] = stage
@@ -419,39 +444,47 @@ def decide(vault: Path, entry: dict | str, choice: str, why: str = "") -> dict:
                 "applied": False, "target": None}
 
     with file_lock(vault):
-        key = entry.strip() if isinstance(entry, str) else decision_tx.key_for(entry)
         try:
             recovered = source_tx.recover_pending(vault)
         except Exception:  # noqa: BLE001 — unresolved recovery must keep the queue intact
             return _refused(choice, "recovery-failed")
         if any(record.get("action") == "failed" for record in recovered):
             return _refused(choice, "recovery-failed")
-        try:
-            pending = decision_tx.load_decision(vault, key)
-        except decision_tx.DecisionUnreadableError:
-            return _refused(choice, "transaction-unreadable")
-        if pending is not None:
-            if pending.get("key") != key:
-                return _refused(choice, "not-found")
-            if pending.get("choice") != choice:
-                return _refused(choice, "in-progress")
-            if pending.get("kind") == "record-only":
-                return _execute_record_only(vault, pending)
-        if isinstance(entry, str):
-            entry = find_conflict(vault, key)
-            if entry is None:
-                return _refused(choice, "not-found")
-        elif pending is None and _queue_entry_gone(vault, entry):
-            return _refused(choice, "not-found")
-        if pending is not None:
-            result = _execute_tx(vault, entry, choice, why, pending)
-        elif choice in ("用新", "并存"):
-            result = _apply_replace(vault, entry, choice, why)
-        else:
-            return _record_only(vault, entry, choice, why)
-    if result.get("ok"):
+        result = decide_locked(vault, entry, choice, why)
+    if result.get("applied"):
         _refresh_index(vault)
     return result
+
+
+@execution_batch
+def decide_locked(vault: Path, entry: dict | str, choice: str, why: str,
+                  verification: dict | None = None) -> dict:
+    """Execute after recovery, with the vault lock held through verification and commit."""
+    key = entry.strip() if isinstance(entry, str) else decision_tx.key_for(entry)
+    try:
+        pending = decision_tx.load_decision(vault, key)
+    except decision_tx.DecisionUnreadableError:
+        return _refused(choice, 'transaction-unreadable')
+    if pending is not None:
+        if pending.get('choice') != choice or pending.get('verification') != verification:
+            return _refused(choice, 'in-progress')
+        if pending.get('kind') == 'record-only':
+            return _execute_record_only(vault, pending)
+    if isinstance(entry, str):
+        entry = find_conflict(vault, key)
+        if entry is None:
+            return _refused(choice, 'not-found')
+    elif pending is None and _queue_entry_gone(vault, entry):
+        return _refused(choice, 'not-found')
+    if pending is not None:
+        _confirm_verification(vault, pending)
+        return _execute_tx(vault, entry, choice, why, pending)
+    if choice in ('用新', '并存'):
+        target = _resolve_target(vault, entry)
+        if choice == '用新' and str(entry.get('来源', '')).strip() == PROPAGATION_SOURCE:
+            return _apply_propagation(vault, entry, target, why)
+        return _apply_normal(vault, entry, choice, why, target, verification)
+    return _record_only(vault, entry, choice, why, verification)
 
 
 def adjudicate(vault: Path) -> None:

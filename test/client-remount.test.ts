@@ -1,7 +1,8 @@
 import { setImmediate } from 'node:timers/promises'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { createAutonomyMock } from '../src/client/types.ts'
 
-async function createConsoleReads(items: { key: string }[], tab: 'search' | 'health' = 'search') {
+async function createReader() {
   const state: unknown[] = []
   const effects: { deps: unknown[], cleanup: void | (() => void) }[] = []
   let cursor = 0
@@ -40,112 +41,49 @@ async function createConsoleReads(items: { key: string }[], tab: 'search' | 'hea
   })
 
   const store = await import('../src/client/store.ts')
-  store.setActiveTab(tab)
-  const data = { daily: [], access: [], types: [], importance: [], top: [], span: {}, totals: {} }
-  const stats = vi.fn(async () => Response.json({ ok: true, data }))
-  const conflicts = vi.fn(async () => Response.json({ ok: true, items }))
-  const doctor = vi.fn(async () => Response.json({ status: 'ok', issues: [], counts: {} }))
-  vi.stubGlobal('fetch', (url: string) => {
-    if (url === store.STATS_URL) return stats()
-    if (url === store.DOCTOR_URL) return doctor()
-    if (url.startsWith(`${store.PREVIEW_URL}?view=conflicts`)) return conflicts()
-    throw new Error('Unexpected console request')
-  })
+  const request = vi.fn<typeof fetch>()
+  vi.stubGlobal('fetch', request)
+  vi.stubGlobal('window', { setTimeout, clearTimeout })
 
   function render() {
     cursor = 0
-    return { stats: store.useStats(), conflicts: store.useConflicts() }
+    return store.useMemoryState()
   }
 
-  function renderHealth() {
-    return { ...render(), doctor: store.useDoctor() }
-  }
-
-  function takeCounts() {
-    const counts = { conflicts: conflicts.mock.calls.length, stats: stats.mock.calls.length }
-    conflicts.mockClear()
-    stats.mockClear()
-    return counts
-  }
-
-  return { render, renderHealth, unmount, takeCounts, conflicts, stats, doctor, store, data }
+  return { render, request, unmount }
 }
 
-it.each([0, 1])('reuses successful console reads with %i conflicts until manual refresh', async count => {
-  const panel = await createConsoleReads(count ? [{ key: 'first' }] : [])
-  const first = panel.render()
-  expect(first.stats.status).toBe('loading')
-  expect(first.conflicts.busy).toBe(true)
-  await setImmediate()
-  expect(panel.takeCounts()).toEqual({ conflicts: 1, stats: 1 })
-  panel.unmount()
+it('uses only the null mock until a real snapshot is available, then revalidates on remount', async () => {
+  const { render, request, unmount } = await createReader()
+  const snapshot = { ...createAutonomyMock(), batchId: 'first', activity: [], anomalies: [] }
+  request.mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(Response.json(snapshot))
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(Response.json({ ...snapshot, batchId: 'second' }))
 
-  const second = panel.render()
+  expect(render()).toMatchObject({ source: 'mock', receivedAt: null, data: createAutonomyMock() })
   await setImmediate()
-  expect(second.stats.status).toBe('ok')
-  expect(second.conflicts.items).toHaveLength(count)
-  expect(panel.takeCounts()).toEqual({ conflicts: 0, stats: 0 })
-
-  second.conflicts.reload()
-  expect(panel.render().conflicts.busy).toBe(true)
-  await setImmediate()
-  expect(panel.takeCounts()).toEqual({ conflicts: 1, stats: 0 })
-
-  second.stats.reload()
-  expect(panel.render().stats.status).toBe('loading')
-  await setImmediate()
-  expect(panel.takeCounts()).toEqual({ conflicts: 0, stats: 1 })
-})
-
-it.each(['conflicts', 'stats'] as const)('retries only the failed %s read on remount', async failed => {
-  const panel = await createConsoleReads([])
-  panel[failed].mockRejectedValueOnce(new Error('offline'))
-  panel.render()
-  await setImmediate()
-  expect(panel.takeCounts()).toEqual({ conflicts: 1, stats: 1 })
-  panel.unmount()
-
-  panel.render()
-  await setImmediate()
-  expect(panel.takeCounts()).toEqual({ conflicts: 0, stats: 0, [failed]: 1 })
-  const recovered = panel.render()
-  expect(recovered.stats.status).toBe('ok')
-  expect(recovered.conflicts.items).toEqual([])
-})
-
-it.each([
-  ['conflicts', 'success'], ['stats', 'success'], ['doctor', 'success'],
-  ['conflicts', 'error'], ['stats', 'error'], ['doctor', 'error'],
-] as const)('publishes loading once per %s refresh after %s', async (target, previous) => {
-  const panel = await createConsoleReads([{ key: 'old' }], 'health')
-  const request = panel[target]
-  if (previous === 'error') request.mockRejectedValueOnce(new Error('offline'))
-  function phase() {
-    const state = panel.store.currentPanelState()
-    return target === 'conflicts' ? state.conflicts.list.phase : state[target].phase
-  }
-  panel.renderHealth()
-  await setImmediate()
-  const ready = panel.renderHealth()
-  expect(phase()).toBe(previous)
+  expect(render()).toMatchObject({
+    source: 'mock', phase: 'error', stale: false, receivedAt: null, data: createAutonomyMock(),
+    error: { code: 'autonomy-unavailable' },
+  })
   expect(request).toHaveBeenCalledTimes(1)
-  const fresh = {
-    conflicts: { ok: true, items: [{ key: 'fresh' }] },
-    stats: { ok: true, data: { ...panel.data, totals: { accesses: 17 } } },
-    doctor: { status: 'ok', issues: [], counts: { memories: 23 } },
-  }
-  request.mockClear().mockResolvedValueOnce(Response.json(fresh[target]))
-  const phases: string[] = []
-  const unsubscribe = panel.store.subscribe(() => { phases.push(phase()) })
-  ready[target].reload()
-  expect(phases).toEqual(['loading'])
-  panel.renderHealth()
+  unmount()
+
+  render()
   await setImmediate()
-  unsubscribe()
-  expect(phases).toEqual(['loading', 'success'])
-  expect(request).toHaveBeenCalledTimes(1)
-  const result = panel.renderHealth()
-  if (target === 'conflicts') expect(result.conflicts.items?.map(item => item.key)).toEqual(['fresh'])
-  if (target === 'stats') expect(result.stats.data?.totals.accesses).toBe(17)
-  if (target === 'doctor') expect(result.doctor.counts?.memories).toBe(23)
+  const last = render()
+  expect(last).toMatchObject({ source: 'live', data: snapshot, error: null, stale: false })
+  unmount()
+
+  expect(render().data).toBe(last.data)
+  await setImmediate()
+  expect(render()).toMatchObject({ data: snapshot, receivedAt: last.receivedAt, stale: true })
+  unmount()
+
+  render()
+  expect(render()).toMatchObject({ phase: 'loading', stale: true, data: snapshot })
+  await setImmediate()
+  expect(render()).toMatchObject({ data: { batchId: 'second' }, phase: 'success', stale: false })
+  expect(request).toHaveBeenCalledTimes(4)
 })

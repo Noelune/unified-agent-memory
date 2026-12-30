@@ -18,16 +18,20 @@ The fused ranking is then:
   - diversified (at most ``max_per_doc`` results from one canonical note), and
   - formatted under a token/character budget (full / compact / narrative).
 
-Without a query vector, retrieval still uses local lexical and graph results.
+Without a query vector, retrieval falls back to active, undisputed lexical hits.
 Without a graph, it ranks the remaining streams.
 """
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 
 from ...infra.providers import embed
 from ...infra.store import lexical_search, record_access, records_for_ids, update_index
+from ...infra.store.audit import recall_trace, record_recall
 from ...domain import envelope
+from ...infra.vector_scope import RecallScope
 from ...domain.markdown import encode_untrusted, redact
 from ...domain.model import Evidence
 from . import graph as graph_mod
@@ -83,7 +87,7 @@ def rrf_fuse(
 # --------------------------------------------------------------------------
 
 
-def _streams(vault: Path, query: str, pool: int) -> tuple[list[dict], list[dict], list[dict]]:
+def _streams(vault: Path, query: str, pool: int, *, fallback: list[str] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """Collect the lexical, vector and graph streams.
 
     Sensitive queries bypass both the vector cache and the provider. Eligible
@@ -92,14 +96,27 @@ def _streams(vault: Path, query: str, pool: int) -> tuple[list[dict], list[dict]
     missing memory vectors is a separate batch operation.
     """
     lexical = lexical_search(vault, query, limit=pool)
-    vec: list[dict] = []
-    query_vec = embed.embed_query_cached(vault, query)
-    if query_vec is not None:
+    reasons = fallback if fallback is not None else []
+    try:
+        if not embed.configured():
+            reasons.append('lexical_only')
+            return lexical, [], []
+        if embed.circuit_open():
+            reasons.append('circuit_open')
+            return lexical, [], []
+        query_vec = embed.embed_query_cached(vault, query)
+        if query_vec is None:
+            reasons.append('query_unavailable')
+            return lexical, [], []
         vec = embed.vector_search(vault, query_vec, limit=pool)
+    except Exception:
+        reasons.append('vector_error')
+        return lexical, [], []
     graph: list[dict] = []
     try:
         graph = graph_mod.expand_search(vault, query, limit=pool)
     except Exception:  # noqa: BLE001 — graph is optional, never fatal
+        reasons.append('graph_error')
         graph = []
     return lexical, vec, graph
 
@@ -134,10 +151,8 @@ def _apply_confidence_floor(selected: list[tuple[str, float]]) -> tuple[list[tup
     return [pair for pair in selected if pair[1] >= TAIL_RATIO * top], False
 
 
-def _result_records(vault: Path, selected: list[tuple[str, float]]) -> list[dict]:
+def _result_records(by_id: dict[str, dict], selected: list[tuple[str, float]]) -> list[dict]:
     """Assemble redacted full records for the selected ids."""
-    records = _records_for(vault, [mid for mid, _ in selected])
-    by_id = {r["id"]: r for r in records}
     results: list[dict] = []
     for mid, score in selected:
         rec = by_id.get(mid)
@@ -158,12 +173,47 @@ def _result_records(vault: Path, selected: list[tuple[str, float]]) -> list[dict
     return results
 
 
+def _ranked_payload(vault: Path, query: str, streams: tuple, admitted: dict, limit: int,
+                    format_: str, budget: int | None) -> dict:
+    lexical, vec, graph = ([row for row in stream if row['id'] in admitted
+                            and row['line'] == admitted[row['id']]['line']]
+                           for stream in streams)
+    fused = rrf_fuse([lexical, vec, graph])
+    selected = _diversify(fused, _doc_map(lexical, vec, graph), limit)
+    selected, abstained = _apply_confidence_floor(selected)
+    results = _result_records(admitted, selected)
+
+    # Optional budget/format post-processing.
+    results, budget_stats = _format_results(results, format_=format_, budget=budget)
+
+    # Reinforcement: reading is a use.
+    if selected:
+        record_access(vault, [mid for mid, _ in selected])
+
+    payload = {
+        "ok": True,
+        "query": query,
+        "count": len(results),
+        "confidence": "low" if abstained or (any(streams) and not admitted) else "high",
+        "results": results,
+        "streams": {
+            "lexical": len(lexical),
+            "vector": len(vec),
+            "graph": len(graph),
+        },
+    }
+    if budget_stats is not None:
+        payload["budget"] = budget_stats
+    return payload
+
+
 def hybrid_search(
     vault: Path,
     query: str,
     limit: int = 8,
     format_: str = "full",
     budget: int | None = None,
+    *, automatic: bool = False,
 ) -> dict:
     """Fuse lexical + vector + graph into a diversified, budget-capped
     result set.
@@ -180,38 +230,56 @@ def hybrid_search(
     next sync, in exchange for recall latency that does not depend on a remote
     API. See _streams for the measurements behind that choice.
     """
+    trace = recall_trace() if automatic else None
+    recorded = record_recall(vault, trace, 'initiated') if trace else False
     update_index(vault)  # incremental, self-healing derived db
     query = query.strip()
     pool = max(limit * 3, 20)
 
-    lexical, vec, graph = _streams(vault, query, pool)
-    fused = rrf_fuse([lexical, vec, graph])
-    selected = _diversify(fused, _doc_map(lexical, vec, graph), limit)
-    selected, abstained = _apply_confidence_floor(selected)
-    results = _result_records(vault, selected)
-
-    # Optional budget/format post-processing.
-    results, budget_stats = _format_results(results, format_=format_, budget=budget)
-
-    # Reinforcement: reading is a use.
-    if selected:
-        record_access(vault, [mid for mid, _ in selected])
-
-    payload = {
-        "ok": True,
-        "query": query,
-        "count": len(results),
-        "confidence": "low" if abstained else "high",
-        "results": results,
-        "streams": {
-            "lexical": len(lexical),
-            "vector": len(vec),
-            "graph": len(graph),
-        },
-    }
-    if budget_stats is not None:
-        payload["budget"] = budget_stats
+    reasons = []
+    lexical, vec, graph = _streams(vault, query, pool, fallback=reasons)
+    if recorded:
+        recorded = record_recall(vault, trace, 'degraded' if reasons else 'normal', reasons[0] if reasons else '')
+    try:
+        scope = RecallScope(vault)
+        ids = list(dict.fromkeys(row['id'] for stream in (lexical, vec, graph) for row in stream))
+        admitted = scope.admitted(_records_for(vault, ids))
+    except (ValueError, OSError, RuntimeError):
+        return {'ok': False, 'reason': 'recall state unavailable', 'count': None, 'results': [],
+                'confidence': 'unknown', 'streams': None}
+    payload = _ranked_payload(vault, query, (lexical, vec, graph), admitted, limit, format_, budget)
+    results = payload['results']
+    if automatic:
+        payload['proposal'] = {'issued': int(time.time() * 1000), 'items': [
+            [row['id'], admitted[row['id']]['revision']] for row in results
+        ]}
+        if trace:
+            if recorded and not results:
+                recorded = record_recall(vault, trace, 'no_candidates')
+            payload['proposal']['observed'] = recorded
+    if reasons and reasons[0] != 'graph_error':
+        payload["fallback"] = "lexical"
     return payload
+
+
+def recheck_recall(vault: Path, proposal: str) -> str:
+    request = json.loads(proposal)
+    if (not isinstance(request, dict) or type(request.get('issued')) is not int
+            or not 0 <= int(time.time() * 1000) - request['issued'] < 60_000
+            or not isinstance(request.get('items'), list) or len(request['items']) > 20):
+        raise ValueError('invalid or expired recall proposal')
+    items = request['items']
+    if not all(isinstance(pair, list) and len(pair) == 2 and all(
+            isinstance(value, str) and len(value) == 64 for value in pair) for pair in items):
+        raise ValueError('invalid recall revisions')
+    scope = RecallScope(vault)
+    admitted = scope.admitted(_records_for(vault, [pair[0] for pair in items]))
+    selected = [(mid, 0.0) for mid, revision in items
+                if mid in admitted and admitted[mid]['revision'] == revision]
+    trace = recall_trace()
+    if trace:
+        record_recall(vault, trace, 'admitted' if selected else 'blocked')
+    return render_hybrid(_result_records(admitted, selected), '')
 
 
 def _doc_map(*streams: list[dict]) -> dict[str, str]:

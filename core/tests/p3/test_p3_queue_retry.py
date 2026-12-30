@@ -31,6 +31,25 @@ class RetryQueueTest(unittest.TestCase):
     def items(self):
         return taskqueue.load(self.vault)["items"]
 
+    def test_no_evidence_attempts_and_delivery_uncertainty_precedes_legacy_text(self):
+        item = tasks.record_failure(self.vault, KIND, PAYLOAD, 'needs_human', 'conflict', T0)
+        self.assertEqual(item['attempts'], 0)
+        before = taskqueue.queue_path(self.vault).read_bytes()
+        tasks.due(self.vault, T0 + 3600)
+        self.assertEqual(before, taskqueue.queue_path(self.vault).read_bytes())
+        tasks.retry(self.vault, key=None, all_due=True, handlers={}, now=T0 + 3600)
+        self.assertEqual(self.items()[item['key']]['status'], tasks.QUARANTINED)
+        self.assertEqual(self.items()[item['key']]['attempts'], 0)
+        sealed = tasks.record_failure(self.vault, KIND, {'invalid': True}, 'permanent', 'invalid', T0)
+        self.assertIn('sealed_at', sealed)
+
+    def test_each_attempt_has_a_distinct_receipt_under_one_operation(self):
+        first = tasks.record_failure(self.vault, KIND, PAYLOAD, 'transient', 'offline', T0)
+        tasks.retry(self.vault, key=first['key'], all_due=False, handlers={KIND: lambda payload: True}, now=T0 + 300)
+        history = self.items()[first['key']]['history']
+        self.assertEqual([row['result'] for row in history], ['transient', 'done'])
+        self.assertEqual(len({row['id'] for row in history}), 2)
+
     def test_same_failure_twice_is_one_item(self):
         a = tasks.record_failure(self.vault, KIND, PAYLOAD, "transient", "timeout", now=T0)
         b = tasks.record_failure(self.vault, KIND, dict(PAYLOAD), "transient", "timeout", now=T0 + 1)

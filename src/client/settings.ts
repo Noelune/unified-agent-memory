@@ -1,4 +1,10 @@
-import type { SettingsField, SettingsKey, SettingsValue } from '../route-settings.ts'
+import type { SettingsField } from '../settings-fields.ts'
+import type { SettingsKey, SettingsValue } from '../settings-validation.ts'
+
+export { NS, settingField } from '../settings-fields.ts'
+export type { SettingsField, SettingsKey, SettingsValue }
+export const WRITE_CONFIRMATION = '写入模式会执行生命周期写入；再次点击保存确认。'
+export const SETTINGS_SAVED = '已保存到宿主插件配置。'
 
 export const SETTINGS_URL = '/api/dsh-unified-agent-memory/settings'
 
@@ -10,7 +16,6 @@ export interface SettingsSnapshot {
 export interface SettingsFailure {
   ok: false
   error: string
-  field?: string
 }
 
 export function sameSettingValue(
@@ -40,31 +45,5 @@ export async function loadSettings(signal?: AbortSignal): Promise<SettingsSnapsh
     return body
   } catch {
     return { ok: false, error: '设置暂不可用' }
-  }
-}
-
-export async function saveSettings(
-  values: Partial<Record<SettingsKey, SettingsValue | string>>,
-  reset: SettingsKey[],
-  confirmWrite: boolean,
-): Promise<SettingsSnapshot | SettingsFailure> {
-  try {
-    const response = await fetch(SETTINGS_URL, {
-      method: 'PUT',
-      cache: 'no-store',
-      headers: { accept: 'application/json', 'content-type': 'application/json' },
-      body: JSON.stringify({ values, reset, confirmWrite }),
-    })
-    const body = await response.json() as SettingsSnapshot | SettingsFailure
-    if (!response.ok || body.ok !== true || !Array.isArray(body.fields)) {
-      return {
-        ok: false,
-        error: body.ok === false && typeof body.error === 'string' ? body.error : '设置保存失败',
-        field: body.ok === false && typeof body.field === 'string' ? body.field : undefined,
-      }
-    }
-    return body
-  } catch {
-    return { ok: false, error: '设置保存失败' }
   }
 }

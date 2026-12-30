@@ -42,7 +42,7 @@ import { planUpgrade, planNeedsAttention, readUpgradeState, summarizePlan, upgra
 import type { UpgradePlan } from './upgrade.ts'
 import { runUpgrade } from './upgrade-run.ts'
 import type { UpgradeResult } from './upgrade-run.ts'
-import { runCleanup } from './upgrade-cleanup.ts'
+import { runCleanup, safeUpgradeWriters } from './upgrade-cleanup.ts'
 import type { CleanupResult } from './upgrade-cleanup.ts'
 import { detectInstructionTargets } from './onboarding.ts'
 
@@ -77,24 +77,26 @@ export function _resetUpgradeForTesting(): void {
   report = null
 }
 
-/**
- * The hygiene sweep, kept off the upgrade's critical path.
- *
- * It runs even when the plan is clean — backups and crash temps accumulate
- * *during* a version's life, not only across versions — but its outcome never
- * gates the version record: a locked backup on OneDrive must not re-run the
- * instruction deploy on every boot. Failure information stays in the report.
- */
-function sweepCleanup(cfg: PluginConfig, home: string): CleanupResult {
+function readOnly(cfg: PluginConfig): boolean {
+  return cfg.catchupMode === 'check' || cfg.catchupMode === 'invalid'
+}
+
+function sameWriteScope(cfg: PluginConfig, probe: Parameters<typeof planUpgrade>[0]): boolean {
+  const vaultPath = cfg.vaultPath && cfg.vaultPath !== '(not set)' ? cfg.vaultPath : null
+  return !readOnly(cfg) && vaultPath === probe.vaultPath && cfg.corePath === probe.corePath
+}
+
+function sweepCleanup(cfg: PluginConfig, probe: Parameters<typeof planUpgrade>[0]): CleanupResult | null {
+  if (!sameWriteScope(cfg, probe)) return null
   try {
     return runCleanup({
-      home,
-      vaultPath: cfg.vaultPath && cfg.vaultPath !== '(not set)' ? cfg.vaultPath : null,
-      instructionFiles: detectInstructionTargets(home).map((t) => t.path),
+      home: probe.home,
+      vaultPath: probe.vaultPath,
+      instructionFiles: probe.instructionFiles,
       installPath: INSTALL_ROOT,
     })
   } catch {
-    return { removed: [], failed: [], freedBytes: 0 }
+    return null
   }
 }
 
@@ -164,6 +166,7 @@ function deployRunner(cfg: PluginConfig) {
  * the module comment.
  */
 export async function reconcile(cfg: PluginConfig, home: string = homedir()): Promise<UpgradeReport | null> {
+  if (readOnly(cfg)) return null
   let probe
   try {
     probe = probeFor(cfg, home)
@@ -175,9 +178,7 @@ export async function reconcile(cfg: PluginConfig, home: string = homedir()): Pr
   const plan = planUpgrade(probe)
   report = { plan, result: null, cleanup: null }
   if (plan.clean) {
-    // Nothing to reconcile — the sweep still runs: backups and crash temps
-    // accumulate during a version's life, not only across versions.
-    report.cleanup = sweepCleanup(cfg, home)
+    report.cleanup = sweepCleanup(cfg, probe)
     return report
   }
 
@@ -186,6 +187,11 @@ export async function reconcile(cfg: PluginConfig, home: string = homedir()): Pr
   // now would pre-empt `memory_setup`'s consent flow. Let setup own that.
   if (plan.fromVersion === null && probe.vaultPath === null && !existsSync(join(home, '.unified-memory'))) {
     report = { plan, result: { ok: true, steps: [{ name: 'state', ok: true, detail: '尚未安装，交由 memory_setup 处理' }] }, cleanup: null }
+    return report
+  }
+
+  if (!safeUpgradeWriters(probe)) {
+    report.result = { ok: false, steps: [{ name: 'state', ok: false, detail: '升级目标无法安全确认，已跳过写入和清理' }] }
     return report
   }
 
@@ -210,13 +216,13 @@ export async function reconcile(cfg: PluginConfig, home: string = homedir()): Pr
     // reads the record this pass just wrote: it would answer `0.8.1 → 0.8.1`
     // and the transition the user actually went through would be erased from
     // the only place that ever showed it.
-    const fresh = replan(cfg, home)
+    const fresh = sameWriteScope(cfg, probe) ? replan(cfg, home) : null
     report = { plan: fresh === null ? plan : { ...fresh, fromVersion: plan.fromVersion }, result, cleanup: null }
   } catch {
     // The runner reports per-step failures itself; this catch is for a throw
     // it did not anticipate, which must not reach the host.
   }
-  report.cleanup = sweepCleanup(cfg, home)
+  report.cleanup = sweepCleanup(cfg, probe)
   return report
 }
 
@@ -249,7 +255,7 @@ function replan(cfg: PluginConfig, home: string): UpgradePlan | null {
  */
 export function startUpgradeReconcile(cfg: PluginConfig, home?: string): void {
   // A read-only DSH startup must not add vault templates or write its registry.
-  if (cfg.catchupMode === 'check' || cfg.catchupMode === 'invalid') return
+  if (readOnly(cfg)) return
   if (home === undefined && isTestProcess()) return
   const target = home ?? homedir()
   setImmediate(() => {

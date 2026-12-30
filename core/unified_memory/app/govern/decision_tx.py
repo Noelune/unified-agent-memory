@@ -20,9 +20,10 @@ from ...domain.conflict import entry_key
 from ...domain.policy import ADJUDICATED_FILE
 from ...infra.store import audit_rows, get_conn
 from ...infra.store.ledger import claim_row, superseding_claims
+from ...infra import write_guard
 from ...infra.vault import atomic_write, read_maybe, situation_dir
 from .oldfact import locate_active_fact
-from .queue import read_conflicts, record_adjudication, remove_conflict
+from .queue import read_conflicts, record_adjudication, remove_conflict, settle_linked_fact
 
 STAGES = ("prepared", "written", "logged", "ledger", "audited", "carriers", "dequeued", "archived")
 RECORD_ONLY_STAGES = ("prepared", "logged", "dequeued", "archived", "audited")
@@ -61,7 +62,7 @@ def load_decision(vault: Path, key: str) -> dict | None:
         return None
     except OSError as exc:
         raise DecisionUnreadableError("decision record cannot be read") from exc
-    if not stat.S_ISREG(info.st_mode):
+    if path.is_symlink() or not stat.S_ISREG(info.st_mode):
         raise DecisionUnreadableError("decision record is not a regular file")
     try:
         text = path.read_text(encoding="utf-8")
@@ -74,11 +75,24 @@ def load_decision(vault: Path, key: str) -> dict | None:
         raise DecisionUnreadableError("decision record is incomplete")
     if data["kind"] == "record-only" and not isinstance(data.get("entry"), dict):
         raise DecisionUnreadableError("decision record is incomplete")
+    if data['stage'] == 'stale' and data.get('verification'):
+        return None
+    if data.get('verification') and data['kind'] != 'record-only':
+        note = vault / data.get('note_rel', '')
+        if note.is_symlink() or not note.resolve().is_relative_to(vault.resolve()):
+            raise DecisionUnreadableError('invalid note reference')
     return data
 
 
 def save_decision(vault: Path, tx: dict) -> None:
     atomic_write(record_path(vault, tx["key"]), json.dumps(tx, ensure_ascii=False, indent=2) + "\n")
+
+
+def preserve_stale(vault: Path, tx: dict) -> None:
+    path = record_path(vault, tx['key'])
+    digest = hashlib.sha256(json.dumps(tx, sort_keys=True).encode()).hexdigest()
+    atomic_write(path.parent / 'stale' / f'{digest}.json', json.dumps(tx, ensure_ascii=False) + '\n')
+    save_decision(vault, {**tx, 'stage': 'stale'})
 
 
 def remove_decision(vault: Path, key: str, *, strict: bool = False) -> None:
@@ -165,7 +179,17 @@ def _transaction_id(tx: dict) -> str:
 
 def _stage_index(tx: dict) -> int:
     stage = tx.get("stage", "prepared")
-    return STAGES.index(stage) if stage in STAGES else 0
+    if stage not in STAGES:
+        raise DecisionUnreadableError('unknown decision stage')
+    return STAGES.index(stage)
+
+
+def recovery_version(tx: dict) -> str | None:
+    stages = RECORD_ONLY_STAGES if tx.get('kind') == 'record-only' else STAGES
+    verification = tx.get('verification')
+    if tx.get('stage') not in stages or not isinstance(verification, dict) or not verification.get('version'):
+        return None
+    return str(verification['version'])
 
 
 def _write_stage(vault: Path, note: Path, choice: str, tx: dict, refused) -> dict | None:
@@ -174,6 +198,7 @@ def _write_stage(vault: Path, note: Path, choice: str, tx: dict, refused) -> dic
     if digest == tx["after_sha"]:
         pass
     elif digest == tx["before_sha"]:
+        write_guard.check_document(vault, note)
         atomic_write(note, tx["after_text"])
     else:
         remove_decision(vault, tx["key"])
@@ -194,6 +219,7 @@ def _dequeue_stage(
         snapshot = str(tx.get("entry_snapshot", "") or "")
         if snapshot and entry_snapshot(queued) != snapshot:
             return refused(choice, "conflict-changed")
+        settle_linked_fact(vault, tx)
         remove_conflict_fn(vault, queued, locked=True)
     tx["stage"] = "dequeued"
     save_decision(vault, tx)
@@ -212,6 +238,11 @@ def _advance_projection_stages(
     hooks: tuple,
 ) -> int:
     _, ledger_after_replace, enqueue_carriers, record_decision_audit, _, _, _ = hooks
+    if tx.get('verification') and idx < stages.index('audited') and not audit_logged(vault, choice, why):
+        record_decision_audit(vault, entry, choice, why, operation=tx['key'],
+                              event_key=tx.get('audit_id') or tx['after_sha'])
+        if not audit_logged(vault, choice, why):
+            raise OSError('decision audit was not persisted')
     if idx < stages.index("logged"):
         transaction_id = _transaction_id(tx)
         if not adjudication_logged(vault, entry, choice, transaction_id=transaction_id):
@@ -225,12 +256,15 @@ def _advance_projection_stages(
     if idx < stages.index("ledger"):
         ledger_after_replace(
             vault, note, str(tx.get("old_claim_id", "")), str(tx.get("fresh_claim_id", "")),
+            **({'verification': tx['verification']} if tx.get('verification') else {}),
         )
         tx["stage"] = "ledger"
         save_decision(vault, tx)
         idx = stages.index("ledger")
     if idx < stages.index("audited"):
-        record_decision_audit(vault, entry, choice, why)
+        if not tx.get('verification'):
+            record_decision_audit(vault, entry, choice, why, operation=tx["key"],
+                                  event_key=tx.get("audit_id") or tx["after_sha"])
         tx["stage"] = "audited"
         save_decision(vault, tx)
         idx = stages.index("audited")
@@ -257,6 +291,14 @@ def execute_tx(
     key, note = tx["key"], Path(vault) / tx["note_rel"]
     idx, stages = _stage_index(tx), STAGES
     archive_settled_source, _, _, _, refused, relative_path, remove_conflict_fn = hooks
+    if tx.get('verification') and idx < stages.index('dequeued'):
+        queued = next((row for row in read_conflicts(vault) if key_for(row) == key), None)
+        if queued is not None and entry_snapshot(queued) != tx['entry_snapshot']:
+            return refused(choice, 'conflict-changed')
+        if not note.resolve().is_relative_to(vault.resolve()) or note.is_symlink():
+            return refused(choice, 'note-changed')
+        if hashlib.sha256(tx['after_text'].encode()).hexdigest() != tx['after_sha']:
+            return refused(choice, 'transaction-unreadable')
     if idx < stages.index("written"):
         result = _write_stage(vault, note, choice, tx, refused)
         if result is not None:

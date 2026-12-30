@@ -6,9 +6,50 @@ paths themselves are built by infra.vault on top of these constants.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
+from .adjudication import candidate_fact, parse_statement
+from .facts import _comparable
+from .markdown import collapse_whitespace, parse_stamp
+
+
+def fact_key(fact: str) -> str:
+    return hashlib.sha256(collapse_whitespace(candidate_fact(fact)[0]).encode()).hexdigest()
+
+
+FORGET_HOUR = 4
+FORGET_WEEKDAY = 0
+
+
+def weekly_anchor(now: datetime | None = None) -> date:
+    now = now or datetime.now()
+    anchor = now.date() - timedelta(days=now.weekday())
+    if now.weekday() == FORGET_WEEKDAY and now.hour < FORGET_HOUR:
+        anchor -= timedelta(days=7)
+    return anchor
+
+
+def forget_run_day(now: datetime) -> str:
+    if now.weekday() == FORGET_WEEKDAY and now.hour < FORGET_HOUR:
+        return weekly_anchor(now).isoformat()
+    return now.date().isoformat()
+
+
+def recallable(fact: str, blocked: set[str], day: str, *, status: str = 'active', raw: str = '') -> bool:
+    if (status != 'active' or not fact.strip() or candidate_fact(fact)[1]
+            or fact_key(fact) in blocked or fact_key(_comparable(fact)) in blocked):
+        return False
+    statement = parse_statement(fact)
+    if statement and not statement.current(date.fromisoformat(day)):
+        return False
+    written, _, expiry = parse_stamp(raw or fact)
+    if '｜有效至' in (raw or fact) and not expiry:
+        return False
+    return (not written or written <= day) and (not expiry or day < expiry)
 
 AGENT_CONTEXT = "50-Agent-Context"
 

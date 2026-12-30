@@ -372,7 +372,7 @@ def parse_write_stamp(line: str) -> tuple[str | None, str]:
     return created, source_agent(source)
 
 
-def doc_lines(text: str) -> list[tuple[str, str, str]]:
+def doc_lines(text: str, *, day: str | None = None) -> list[tuple[str, str, str]]:
     """Parse a canonical note into (status, bare_line, raw_line) tuples.
 
     A line under a heading that mentions 已取代/已失效/已废弃 (or superseded)
@@ -380,6 +380,8 @@ def doc_lines(text: str) -> list[tuple[str, str, str]]:
     (headings, prose, tables) are ignored.
     """
     out: list[tuple[str, str, str]] = []
+    for_recall = day is not None
+    day = day or time.strftime("%Y-%m-%d")
     heading = ""
     for raw in text.splitlines():
         stripped = _no_bom(raw.strip())
@@ -398,7 +400,8 @@ def doc_lines(text: str) -> list[tuple[str, str, str]]:
         status = (
             "superseded"
             if SUPERSEDED_HEADING_RE.search(heading)
-            or (valid_until is not None and valid_until <= time.strftime("%Y-%m-%d"))
+            or (for_recall and re.search(r'休眠|遗忘|待证|隔离|dormant|forgotten|quarantined', heading, re.I))
+            or (valid_until is not None and valid_until <= day)
             else "active"
         )
         out.append((status, bare, stripped))

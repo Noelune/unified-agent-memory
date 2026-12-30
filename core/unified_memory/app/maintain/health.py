@@ -8,16 +8,16 @@ Two commands live here:
            the derived SQLite index and ledger. It returns a machine-readable
            report plus a list of issues with a severity, so a cron job or an
            agent can decide what to do without scraping prose.
-  gc       removes only *derived* data: orphaned per-vault index databases,
-           access_log rows older than a retention window, and a bloated
-           concept graph. It never touches canonical notes, the inbox, the
-           session archives or the forget area. Dry-run by default.
+  gc       previews eligible stale retrieval and cache rows. Confirmed changes
+           keep recovery snapshots; unrelated indexes are report-only.
 
 Nothing here promotes, adjudicates, edits canonical notes or deletes user
 data. Both entry points are safe to call from a scheduler.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -36,13 +36,13 @@ from ...infra.store import (
     get_meta,
     index_counts,
     orphan_index_report,
-    prune_access_log,
-    prune_query_cache,
     vacuum_index,
 )
-from ...infra.store.ledger import refresh_ledger
+from ...infra.store.ledger import occurrence_doc, refresh_ledger
+from ...infra.store.maintain import StorageError, cleanup_rows, inspect_index
 from ...infra.vault import canonical_dir, ensure_vault, indexed_files as vault_indexed_files, unindexed_notes
-from ...app.govern.queue import read_conflicts
+from ...infra.conflicts import blocked_facts, read_conflicts
+from .duplicates import removal_plan
 
 ACCESS_RETENTION_DAYS = 180
 QUERY_CACHE_RETENTION_DAYS = 30
@@ -105,6 +105,8 @@ def _check_inbox(ctx: Path, report: dict) -> None:
         "oldestDays": round(_days_ago(oldest), 1) if oldest is not None else None,
         "files": [p.name for p in inbox_files],
     }
+    if "documents" in report:
+        report["inbox"]["versions"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inbox_files}
 
 
 def _check_canonical(
@@ -118,23 +120,26 @@ def _check_canonical(
     canonical_files = vault_indexed_files(vault) if indexed_paths is None else indexed_paths
     copies = sorted(p.name for p in ctx.glob("*.md") if is_conflict_copy(p.name))
     duplicates: list[dict] = []
+    try:
+        disputed = blocked_facts(vault)
+    except (OSError, ValueError, RuntimeError):
+        disputed = None
     for path in canonical_files:
-        seen: set[str] = set()
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line.startswith(("- ", "• ", "* ")):
-                continue
-            bare = bare_fact_line(line)
-            if not bare:
-                continue
-            if bare in seen:
-                duplicates.append({"doc": path.name, "line": redact(bare)})
-            seen.add(bare)
+        content = path.read_bytes()
+        if "documents" in report:
+            report["documents"][str(path)] = hashlib.sha256(content).hexdigest()
+        if disputed is None:
+            continue
+        lines = content.decode("utf-8", errors="replace").splitlines(keepends=True)
+        for position in removal_plan(lines, disputed):
+            duplicates.append({"doc": occurrence_doc(vault, path), "line": redact(bare_fact_line(lines[position]))})
+            if "documents" in report:
+                duplicates[-1]["path"] = str(path)
     unclassified = ctx / SITUATION_DIR / UNCLASSIFIED_FILE
     report["canonical"] = {
         "files": len(canonical_files),
         "conflictCopies": copies,
-        "duplicateLines": duplicates,
+        "duplicateLines": duplicates if disputed is not None else None,
         "unindexedNotes": unindexed_notes(vault, indexed_paths=canonical_files),
         # Count bullets the same way the duplicate scan above does. A bare
         # `startswith("-")` also matches a markdown `---` rule, so the note
@@ -157,6 +162,8 @@ def _check_canonical(
 def _check_conflicts(vault: Path, report: dict) -> None:
     """Fill the ``conflicts`` section, including queue age."""
     conflicts = read_conflicts(vault)
+    if "documents" in report:
+        report["conflictVersion"] = hashlib.sha256(json.dumps(conflicts, sort_keys=True).encode()).hexdigest()
     now = time.time()
     ages: list[float] = []
     for entry in conflicts:
@@ -177,32 +184,55 @@ def _check_conflicts(vault: Path, report: dict) -> None:
 
 def _check_embeddings(vault: Path, report: dict) -> None:
     """Fill the ``embeddings`` section."""
-    active = max(1, report["index"]["active"])
-    report["embeddings"] = {
-        "configured": False,
-        "coverage": round(report["index"]["vectors"] / active, 3),
-    }
+    index = report["index"]
+    total = index.get('eligibleVectors')
+    missing = index.get('missingVectors')
+    measurable = (bool(index.get('activeVersion')) and type(total) is int and type(missing) is int
+                  and 0 <= missing <= total and not index.get('stale') and not index.get('unreadable'))
+    configured = None
+    opened = None
     try:
-        report["embeddings"]["configured"] = embed_mod.configured()
+        configured = embed_mod.configured()
+        if configured:
+            opened = embed_mod.circuit_open()
     except Exception:  # noqa: BLE001 — diagnostics must never crash
         pass
+    reason = ""
+    if index.get('unreadable'):
+        reason = 'index-unreadable'
+    elif index.get("stale"):
+        reason = "index-stale"
+    elif not measurable:
+        reason = 'projection-unavailable'
+    elif configured is None or (configured and opened is None):
+        reason = 'provider-unavailable'
+    elif not configured:
+        reason = "not-configured"
+    elif opened:
+        reason = "circuit-open"
+    elif missing:
+        reason = "missing-vectors"
+    report["embeddings"] = {
+        'configured': configured, 'eligible': total if measurable else None,
+        'missing': missing if measurable and total else None, 'covered': total - missing if measurable else None,
+        'coverage': (total - missing) / total if measurable and total else None,
+        'activeVersion': index.get('activeVersion') if measurable else None,
+        'committedBatches': index.get('committedBatches') if measurable else None,
+        'committedRows': index.get('committedRows') if measurable else None,
+        "status": "degraded" if reason else "ready", "reason": reason,
+        "fallback": "unavailable" if not measurable else ("lexical" if reason else ""),
+    }
 
 
 def _check_orphans(vault: Path, report: dict) -> None:
     """Fill the ``orphanIndexes`` section (the one key added after the skeleton)."""
     orphaned = _orphan_indexes(vault)
-    # `gc` refuses to delete an orphan younger than ORPHAN_INDEX_DAYS, so a report
-    # that counts every orphan makes its own hint a no-op: the reader runs
-    # `memory gc --apply`, nothing is removed, and the item stays on the page
-    # saying the same thing tomorrow. Split the two, and let each one carry the
-    # command that actually applies to it.
-    prunable = [item for item in orphaned if item["ageDays"] >= ORPHAN_INDEX_DAYS]
-    report["orphanIndexes"] = {
-        "count": len(orphaned),
-        "bytes": sum(item["bytes"] for item in orphaned),
-        "files": [item["path"] for item in orphaned],
-        "prunable": len(prunable),
-        "newestAgeDays": min((item["ageDays"] for item in orphaned), default=None),
+    sizes = [item['bytes'] for item in orphaned]
+    ages = [item['ageDays'] for item in orphaned]
+    report['orphanIndexes'] = {
+        'count': len(orphaned), 'bytes': sum(sizes) if None not in sizes else None,
+        'files': [item['path'] for item in orphaned], 'prunable': 0, 'retained': len(orphaned),
+        'newestAgeDays': min(ages, default=None) if None not in ages else None,
     }
 
 
@@ -268,6 +298,9 @@ def _flag_inbox(report: dict) -> list[dict]:
 
 def _flag_duplicates(report: dict) -> list[dict]:
     duplicates = report["canonical"]["duplicateLines"]
+    if duplicates is None:
+        return [{**_issue("error", "dedup-unavailable", "Eligibility unavailable; canonical cleanup frozen."),
+                 'scope': 'canonical'}]
     if not duplicates:
         return []
     return [
@@ -282,13 +315,14 @@ def _flag_duplicates(report: dict) -> list[dict]:
 
 def _flag_coverage(report: dict) -> list[dict]:
     embeddings = report["embeddings"]
-    if embeddings["configured"] and embeddings["coverage"] < 0.5:
+    missing = embeddings.get('missing')
+    if embeddings['configured'] and missing and embeddings['reason'] in ('missing-vectors', 'circuit-open'):
         return [
             _issue(
                 "warn",
                 "embedding-coverage",
-                f"only {embeddings['coverage'] * 100:.0f}% of active memories have vectors",
-                "Run `memory embed`; hybrid search degrades to lexical until then.",
+                f"{missing} eligible memories lack vectors",
+                "Run `memory embed` to fill the measured gaps.",
             )
         ]
     return []
@@ -296,13 +330,13 @@ def _flag_coverage(report: dict) -> list[dict]:
 
 def _flag_bloat(report: dict) -> list[dict]:
     index = report["index"]
-    if index["bytes"] > BLOAT_BYTES:
+    if index.get("bytes", 0) > BLOAT_BYTES:
         return [
             _issue(
                 "warn",
                 "index-bloat",
                 f"index database is {index['bytes'] / 1e6:.0f} MB",
-                "Run `memory gc --apply` to checkpoint and vacuum.",
+                "Run `memory gc --apply --vacuum-only` to checkpoint and vacuum.",
             )
         ]
     return []
@@ -312,36 +346,10 @@ def _flag_orphans(report: dict) -> list[dict]:
     if not report["orphanIndexes"]["count"]:
         return []
     total = report["orphanIndexes"]["count"]
-    ready = report["orphanIndexes"]["prunable"]
-    waiting = total - ready
-    message = (
-        f"{total} orphan index database(s), "
-        f"{report['orphanIndexes']['bytes'] / 1e6:.1f} MB"
-    )
-    if waiting and ready:
-        message += f" — {ready} older than {ORPHAN_INDEX_DAYS} days, {waiting} newer"
-    elif waiting:
-        message += f" — all newer than {ORPHAN_INDEX_DAYS} days"
-    # Three cases, because two of them used to share a sentence that was
-    # only true for one: "removes the N that are old enough" reads as an
-    # instruction even when N is 0, and the reader has no way to know the
-    # command they just ran was a no-op by design.
-    if not waiting:
-        hint = "Run `memory gc --apply` to remove indexes whose vault no longer exists."
-    elif not ready:
-        hint = (
-            f"All {waiting} are younger than {ORPHAN_INDEX_DAYS} days, so the default "
-            "`memory gc --apply` keeps them — a vault can only be temporarily unavailable, "
-            "and deleting its index over a disconnected drive would be worse than the disk "
-            "it costs. To remove them now: `memory gc --apply --older-than 0`."
-        )
-    else:
-        hint = (
-            f"`memory gc --apply` removes the {ready} that are old enough; the other "
-            f"{waiting} are younger than {ORPHAN_INDEX_DAYS} days and are kept for the same "
-            "reason. To remove all of them now: `memory gc --apply --older-than 0`."
-        )
-    return [_issue("info", "orphan-indexes", message, hint)]
+    size = report['orphanIndexes']['bytes']
+    size_text = 'unknown size' if size is None else f'{size / 1e6:.1f} MB'
+    return [_issue("info", "orphan-indexes", f'{total} unconfirmed index database(s), {size_text}',
+                   'Report only. Preserve the database and related files for recovery regardless of age.')]
 
 
 def _flag_unclassified(report: dict) -> list[dict]:
@@ -387,11 +395,11 @@ def _issues(report: dict) -> list[dict]:
     return issues
 
 
-def doctor(vault: Path) -> dict:
+def doctor(vault: Path, *, refresh: bool = True) -> dict:
     """Return a complete health report.
 
-    Does not write canonical notes, but refreshes the derived index and ledger;
-    never raises on a bad index.
+    The interactive command refreshes projections. Background diagnosis must
+    measure gaps before any writes and independently remeasure after dispatch.
     """
     ensure_vault(vault)
     ctx = canonical_dir(vault)
@@ -406,64 +414,49 @@ def doctor(vault: Path) -> dict:
         "digest": {},
         "issues": [],
     }
-    indexed_paths = _check_index(vault, report)
+    if refresh:
+        indexed_paths = _check_index(vault, report)
+    else:
+        indexed_paths = vault_indexed_files(vault)
+        report["documents"] = {}
     _check_inbox(ctx, report)
     _check_canonical(ctx, vault, report, indexed_paths=indexed_paths)
     _check_conflicts(vault, report)
+    if not refresh:
+        report["index"] = inspect_index(vault, report["documents"])
     _check_embeddings(vault, report)
     _check_orphans(vault, report)
     report["issues"] = _issues(report)
+    if report["index"].get("unreadable"):
+        report["issues"].append(_issue("error", "index-unreadable", "Index could not be checked"))
+    elif report["index"].get("stale"):
+        report["issues"].append(_issue("warn", "index-stale", "Index differs from canonical notes"))
     report["ok"] = not any(issue["severity"] == "error" for issue in report["issues"])
     return report
 
 
-def gc(
-    vault: Path,
-    *,
-    apply: bool = False,
-    older_than_days: int = ORPHAN_INDEX_DAYS,
-    vacuum: bool = True,
-    prune_orphans: bool = True,
-) -> dict:
-    """Remove derived data only. Dry-run unless ``apply`` is true.
-
-    The rebuild_graph parameter and its report keys are gone (batch A): the
-    persisted concept graph had no readers — expand_search recomputes its
-    postings from memories in memory — so the capped 5000-edge table was pure
-    write amplification and the v8 migration drops it.
-    """
+def gc(vault: Path, *, apply: bool = False, older_than_days: int = ORPHAN_INDEX_DAYS,
+       vacuum: bool = True, prune_orphans: bool = True, plan: str | None = None,
+       vacuum_only: bool = False) -> dict:
     ensure_vault(vault)
-    db_path = store_index_db_for(vault)
-    cutoff = (datetime.now() - timedelta(days=older_than_days)).timestamp()
-    report: dict = {
-        "apply": apply,
-        "orphanIndexes": [],
-        "accessPruned": 0,
-        "queryCachePruned": 0,
-        "vacuumed": False,
-    }
-
-    if prune_orphans:
-        for item in _orphan_indexes(vault):
-            if Path(item["path"]).stat().st_mtime > cutoff:
-                continue
-            report["orphanIndexes"].append(item)
-    if apply:
-        for item in report["orphanIndexes"]:
-            target = Path(item["path"])
-            for suffix in ("", "-wal", "-shm"):
-                try:
-                    Path(str(target) + suffix).unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-    report["accessPruned"] = prune_access_log(vault, ACCESS_RETENTION_DAYS, apply)
-    report["queryCachePruned"] = prune_query_cache(vault, QUERY_CACHE_RETENTION_DAYS, apply)
-
-    if apply and vacuum:
-        report["vacuumed"] = vacuum_index(vault)
+    orphans = _orphan_indexes(vault) if prune_orphans else []
+    retention = {} if vacuum_only else {'access': ACCESS_RETENTION_DAYS, 'cache': QUERY_CACHE_RETENTION_DAYS}
+    try:
+        rows = cleanup_rows(vault, retention, apply=apply, expected=plan)
+    except (OSError, ValueError, RuntimeError, StorageError):
+        rows = {'status': 'unavailable', 'planned': None, 'changed': {}, 'retained': None,
+                'failed': ['index-unavailable'], 'restored': False}
+    report = {**rows, 'apply': apply, 'orphanIndexes': orphans, 'skipped': {'orphanIndexes': len(orphans)},
+              'accessPruned': rows['changed'].get('access'), 'queryCachePruned': rows['changed'].get('cache'),
+              'vacuumed': False, 'vacuumPlanned': vacuum}
+    if apply and vacuum and not report['failed']:
         try:
-            report["indexBytes"] = db_path.stat().st_size
-        except OSError:
-            pass
+            report['vacuumed'] = vacuum_index(vault)
+        except (OSError, RuntimeError, StorageError):
+            report['vacuumed'] = False
+        if not report['vacuumed']:
+            report['failed'].append('vacuum')
+            report['status'] = 'partial' if report.get('operation') else 'failed'
+        else:
+            report['status'] = 'verified'
     return report

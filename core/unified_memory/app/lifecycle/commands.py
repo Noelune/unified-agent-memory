@@ -26,11 +26,12 @@ from ...infra.vault import VaultMissing, canonical_dir, ensure_vault
 from ..govern.forget import forget_outcome
 from ..govern.promote import auto_promote_outcome
 from ..govern.review import review
+from ..maintain import dispatch
 from . import adapters as adapters_mod
 from . import archive_handoff
 from .contract import EXIT_USAGE, emit, error_info, run_verb
-from .maintenance import JOBS
-from .tasks import queue_view, retry
+from .maintenance import JOBS, submission_route
+from .tasks import OWNER_JOBS, RetryRoute, queue_view, retry
 from .validate import validate
 
 
@@ -108,7 +109,10 @@ def promote_summary(outcome: dict) -> tuple[str, dict]:
         "journal_recovered": outcome["journal_recovered"],
         "stamped": outcome["ran"],
     }
-    held = (outcome["held_conflict"] or outcome["changed"] or outcome["new_version_held"]
+    if outcome.get('held_evidence'):
+        data['held_evidence'] = outcome['held_evidence']
+        data['quarantined'] = outcome['quarantined']
+    held = (outcome["held_conflict"] or outcome.get('held_evidence') or outcome["changed"] or outcome["new_version_held"]
             or outcome["archive_failed"] or outcome["rejected"]
             or any(r["action"] in ("partial", "failed") for r in recovered))
     if held:
@@ -161,6 +165,37 @@ def cmd_queue(args: Namespace) -> int:
                     vault_hint=lambda: _vault(args))
 
 
+def retry_registry(vault: Path) -> dict[str, RetryRoute]:
+    routes = {"wake:" + job: RetryRoute(producer, job, "wake:" + job, "wake", evidence)
+              for job, (producer, evidence) in OWNER_JOBS.items()}
+    routes[archive_handoff.KIND] = archive_handoff.retry_route(vault)
+    routes['submit:receipt'] = submission_route(vault)
+    routes.update(dispatch.retry_routes(vault))
+    routes.update(adapters_mod.retry_routes(vault))
+    return routes
+
+
+def run_retries(vault: Path, *, key: str | None = None, now: float | None = None,
+                frozen: set[str] | None = None) -> tuple[str, dict]:
+    """Use the same stage registry and admission policy for CLI and scheduled work."""
+    blocked = set(frozen or ())
+    if "queue" in blocked:
+        return "frozen", {}
+    registry = retry_registry(vault)
+    safe = {kind for kind, route in registry.items() if route.boundary in ('read_only', 'recheck', 'candidate') and route.probe}
+    for kind, route in registry.items():
+        if route.boundary == 'post_commit' and 'sync' in blocked:
+            blocked.add(kind)
+        if route.boundary == 'wake' and route.owner in blocked:
+            blocked.add(kind)
+    if "inbox" in blocked:
+        blocked.add(archive_handoff.KIND)
+    if "index" in blocked:
+        blocked.add("embeddings")
+    return retry(vault, key=key, all_due=not key, handlers={}, now=now, registry=registry,
+                 safe_kinds=safe, blocked=blocked)
+
+
 def cmd_retry(args: Namespace) -> int:
     if not args.key and not (args.all_due and args.yes):
         print("memory retry: give a queue key, or --all-due --yes to retry every due item",
@@ -169,8 +204,7 @@ def cmd_retry(args: Namespace) -> int:
 
     def body():
         vault = _ready_vault(args)
-        handlers = {**adapters_mod.retry_handlers(vault), **archive_handoff.retry_handlers(vault)}
-        return retry(vault, key=args.key, all_due=args.all_due, handlers=handlers)
+        return run_retries(vault, key=args.key)
     return run_verb("retry", body, as_json=args.json, vault_hint=lambda: _vault(args))
 
 

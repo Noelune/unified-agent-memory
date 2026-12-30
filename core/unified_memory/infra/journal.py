@@ -32,6 +32,8 @@ import os
 import time
 from pathlib import Path
 
+from . import write_guard
+
 # Tests rebind this to a temp dir (the same pattern memory.INDEX_DB uses);
 # production default is under the user profile, next to the index databases.
 JOURNAL_BASE = Path.home() / ".unified-memory" / "journal"
@@ -103,7 +105,8 @@ def snapshot(changeset) -> dict[Path, str | None]:
     return {change.doc: _read_exact(change.doc) for change in changeset.changes}
 
 
-def write_intent(vault: Path, changeset, *, before: dict[Path, str | None] | None = None) -> int:
+def write_intent(vault: Path, changeset, *, before: dict[Path, str | None] | None = None,
+                 recovery: dict | None = None) -> int:
     """Record the planned changes BEFORE any file is touched. Returns its seq."""
     path = journal_path(vault)
     records = _read(path)
@@ -133,8 +136,34 @@ def write_intent(vault: Path, changeset, *, before: dict[Path, str | None] | Non
         ],
         "_path": path,
     }
+    if recovery is not None:
+        record['recovery'] = recovery
     _append(record)
+    if recovery is not None and pending_intent(vault) != {key: value for key, value in record.items() if key != '_path'}:
+        raise OSError('maintenance journal intent not confirmed')
     return record["seq"]
+
+
+def maintenance_scope(vault: Path) -> str:
+    info = vault.stat()
+    return hashlib.sha256(f'{vault.resolve()}:{info.st_dev}:{info.st_ino}'.encode()).hexdigest()
+
+
+def maintenance_history(vault: Path, operation: str) -> list[dict]:
+    records = _read(journal_path(vault))
+    history = []
+    for position, record in enumerate(records):
+        reference = record.get('recovery')
+        if not reference or operation not in (reference.get('operation'), reference.get('restores')):
+            continue
+        outcome = 'pending'
+        if position + 1 < len(records):
+            following = records[position + 1]
+            if following.get('intent_seq') != record['seq'] or following.get('kind') not in ('commit', 'rollback'):
+                raise ValueError('inconsistent maintenance journal')
+            outcome = following['kind']
+        history.append({**record, 'outcome': outcome})
+    return history
 
 
 def write_commit(vault: Path, intent_seq: int) -> None:
@@ -184,6 +213,8 @@ def _preflight_recovery(intent: dict) -> tuple[list[tuple[Path, str | None, str]
     conflicts: list[str] = []
     for change in intent["changes"]:
         doc = Path(change["doc"])
+        if change.get('op') == 'backup_doc':
+            continue
         before = change["before_text"]
         if not change.get("before_exists", bool(before)):
             before = None
@@ -215,6 +246,15 @@ def recover(vault: Path) -> dict:
     intent = pending_intent(vault)
     if intent is None:
         return {"recovered": False, "restored": 0}
+    if intent.get('recovery'):
+        if intent['recovery'].get('scope') != maintenance_scope(vault):
+            raise RuntimeError('journal recovery conflict: vault identity changed')
+        for change in intent['changes']:
+            doc = Path(change['doc'])
+            if (not change.get('before_exists') or change.get('op') != 'rewrite_doc'
+                    or not doc.is_relative_to(vault) or '..' in doc.parts
+                    or doc.resolve() != vault.resolve() / doc.relative_to(vault)):
+                raise RuntimeError('journal recovery conflict: maintenance scope changed')
     undo, conflicts = _preflight_recovery(intent)
     if conflicts:
         raise RuntimeError(
@@ -223,6 +263,8 @@ def recover(vault: Path) -> dict:
             "Manually restore each path to its exact recorded before or after state "
             "(including absence for a new file), retry the command, then merge the saved edits."
         )
+    for doc, _, _ in undo:
+        write_guard.check_document(vault, doc)
     for doc, before, after_sha in undo:
         try:
             if _fingerprint(doc.read_bytes()) != after_sha:

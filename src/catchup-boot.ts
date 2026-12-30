@@ -27,7 +27,7 @@ import type { PluginConfig } from './types.ts'
 /** What the catch-up core invocation must look like, for tests. */
 export type CatchupRunner = (
   cfg: PluginConfig,
-) => Promise<{ ok: boolean; output: string; error?: string }>
+) => Promise<{ ok: boolean; output: string; error?: string; kind?: string }>
 
 /** Re-check cadence. The stamps make extra checks free; this only bounds how
  * long a missed run can go unnoticed on an app that never restarts. */
@@ -60,6 +60,106 @@ export interface CatchupState {
 let lastState: CatchupState = { ran: false, detail: null, at: null, failed: false }
 
 let started = false
+let owner: PluginConfig | undefined
+let scope: string | undefined
+let generation = 0
+let timer: ReturnType<typeof setTimeout> | undefined
+let launch: ReturnType<typeof setImmediate> | undefined
+let watchdog: ReturnType<typeof setTimeout> | undefined
+let nextWake: number | null = null
+let wake: (() => void) | undefined
+let activePass = false
+
+type Check = { runId: string; finishedAt: string; result: 'complete' | 'partial' | 'failed'; scope: 'due' | 'patrol' }
+interface Runtime {
+  state: 'running' | 'idle' | 'failed' | 'timeout'
+  startedAt: number | null
+  finishedAt: number | null
+  mode: 'check' | 'write' | null
+  taskDueAt: string | null
+  check: Check | null
+}
+let runtime: Runtime | null = null
+
+function scopeOf(cfg: PluginConfig) {
+  const configPath = 'coreConfigPath' in cfg ? cfg.coreConfigPath : null
+  return JSON.stringify([cfg.vaultPath, cfg.agentName, cfg.pythonPath, cfg.corePath, configPath,
+    cfg.catchupMode, process.env.UNIFIED_MEMORY_INDEX_DB])
+}
+
+export function refreshCatchupScope(cfg: PluginConfig) {
+  if (owner !== cfg || scope === scopeOf(cfg)) return
+  scope = scopeOf(cfg)
+  generation++
+  clearTimeout(watchdog)
+  clearTimeout(timer)
+  timer = undefined
+  runtime = null
+  nextWake = null
+  lastState = { ran: false, detail: null, at: null, failed: false }
+  armWake()
+}
+
+function armWake(taskDueAt: string | null = null) {
+  if (!wake) return
+  clearTimeout(timer)
+  const now = Date.now()
+  const due = taskDueAt && validTime(taskDueAt) ? Date.parse(taskDueAt) : Number.NaN
+  const fallback = now + RECHECK_MS
+  const existing = nextWake !== null && nextWake > now ? nextWake : fallback
+  const target = Number.isFinite(due) && due > now ? Math.min(due, existing) : existing
+  nextWake = target
+  timer = setTimeout(() => {
+    timer = undefined
+    wake?.()
+  }, Math.max(0, target - now))
+  timer.unref?.()
+}
+
+function iso(time: number | null) {
+  return time === null ? null : new Date(time).toISOString()
+}
+
+function validTime(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)
+    && Number.isFinite(Date.parse(value))
+}
+
+function receipt(output: string, start: number, end: number) {
+  try {
+    const report = JSON.parse(output)
+    if (report.source === 'lifecycle_once') return null
+    const mode: Runtime['mode'] = report.effectiveMode === 'check' || report.effectiveMode === 'write'
+      ? report.effectiveMode : null
+    const check = report.check as Check | undefined
+    const valid = mode && check && typeof check.runId === 'string' && /^[\w-]{1,80}$/.test(check.runId)
+      && validTime(check.finishedAt) && Date.parse(check.finishedAt) >= start && Date.parse(check.finishedAt) <= end
+      && check.scope === (mode === 'check' ? 'due' : 'patrol') && ['complete', 'partial', 'failed'].includes(check.result)
+    return { mode, check: valid ? check : null, taskDueAt: validTime(report.taskDueAt) ? report.taskDueAt : null }
+  } catch {
+    return null
+  }
+}
+
+export function catchupObservation(cfg: PluginConfig) {
+  if (owner) refreshCatchupScope(owner)
+  if ((!timer && !activePass) || !cfg.vaultPath || cfg.catchupMode === 'invalid' || scope !== scopeOf(cfg)) return null
+  const now = Date.now()
+  const heartbeat = runtime?.finishedAt ?? runtime?.startedAt ?? null
+  const expired = heartbeat !== null && (now < heartbeat || now - heartbeat >= RECHECK_MS
+    || (runtime?.startedAt != null && heartbeat < runtime.startedAt) || nextWake === null || now >= nextWake
+    || (runtime?.state === 'running' && now - heartbeat >= CATCHUP_TIMEOUT_MS))
+  const state = expired ? 'stale' : runtime?.state ?? null
+  return {
+    source: 'plugin', state, mode: expired ? null : runtime?.mode ?? null,
+    doing: state === 'running' ? 'catchup' : null,
+    lastDoing: expired && runtime?.state === 'running' ? 'catchup' : null,
+    reason: expired ? 'heartbeat_expired' : state === 'failed' ? 'catchup_failed' : state === 'timeout' ? 'catchup_timeout' : null,
+    startedAt: iso(runtime?.startedAt ?? null), finishedAt: iso(runtime?.finishedAt ?? null), heartbeatAt: iso(heartbeat),
+    nextDueAt: !expired && nextWake !== null && nextWake > now ? iso(nextWake) : null,
+    taskDueAt: expired ? null : runtime?.taskDueAt ?? null, check: runtime?.check ?? null,
+  }
+}
 
 /**
  * What `startMemoryCatchup` decided. Only `started` schedules a pass; the
@@ -73,48 +173,77 @@ export function catchupSummary(): string | null {
 }
 
 /** The whole last-pass record, for the status payload. */
-export function catchupState(): CatchupState {
+export function catchupState(cfg?: PluginConfig): CatchupState {
+  if (cfg && scope !== scopeOf(cfg)) return { ran: false, detail: null, at: null, failed: false }
   return { ...lastState }
 }
 
-export function _resetCatchupForTesting(): void {
+export function stopMemoryCatchup(cfg?: PluginConfig): void {
+  if (cfg && owner !== cfg) return
+  generation++
+  clearTimeout(timer)
+  if (launch) clearImmediate(launch)
+  clearTimeout(watchdog)
+  timer = launch = watchdog = undefined
+  wake = undefined
+  activePass = false
+  owner = scope = undefined
+  runtime = null
+  nextWake = null
   started = false
   lastState = { ran: false, detail: null, at: null, failed: false }
 }
 
+export function _resetCatchupForTesting(): void {
+  stopMemoryCatchup()
+}
+
 /** Run `python -m unified_memory.catchup --json` via the real core. */
-const defaultRunner: CatchupRunner = async (cfg) => {
+const defaultRunner = async (cfg: PluginConfig, onSpawn?: () => void) => {
   const env = cfg.catchupMode === 'check' ? { UNIFIED_MEMORY_CATCHUP_MODE: 'check' } : undefined
   return runCore(cfg, cfg.catchupMode === 'check' ? ['--check', '--json'] : ['--json'], {
     module: 'unified_memory.catchup',
     timeoutMs: CATCHUP_TIMEOUT_MS,
+    onSpawn,
     env,
     keepOutputOnFailure: true,
   })
 }
 
 async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
-  const at = new Date().toISOString()
-  try {
-    const result = await runner(cfg)
-    if (result.ok) {
-      // The report is JSON (`{"promote":{...},"forget":{...},...}`), so the
-      // "last line" this used to keep was the whole document rendered as one
-      // unreadable line. Summarise the parts a reader asks about instead.
-      lastState = { ran: true, detail: summarize(result.output), at, failed: false }
-      return
-    }
-    lastState = {
-      ran: true,
-      detail: result.output.trim()
-        ? summarize(result.output, true)
-        : (result.error ?? 'catch-up failed').split('\n')[0],
-      at,
-      failed: true,
-    }
-  } catch (err) {
-    lastState = { ran: true, detail: `catch-up failed: ${String(err).split('\n')[0]}`, at, failed: true }
+  const passId = ++generation
+  const start = Date.now()
+  const current = () => passId === generation && scope === scopeOf(cfg)
+  const previous = runtime?.check ?? null
+  const onSpawn = () => {
+    if (current()) runtime = { state: 'running', startedAt: Date.now(), finishedAt: null, mode: null, taskDueAt: null, check: previous }
   }
+  const timeout = () => {
+    if (!current()) return
+    generation++
+    const end = Date.now()
+    runtime = { state: 'timeout', startedAt: runtime?.state === 'running' ? runtime.startedAt : null,
+      finishedAt: end, mode: null, taskDueAt: null, check: previous }
+    lastState = { ran: true, failed: true, at: iso(end), detail: 'catch-up timed out' }
+  }
+  watchdog = setTimeout(timeout, CATCHUP_TIMEOUT_MS)
+  watchdog.unref?.()
+  let result: Awaited<ReturnType<CatchupRunner>>
+  try {
+    if (runner !== defaultRunner) onSpawn()
+    result = await (runner === defaultRunner ? defaultRunner({ ...cfg }, onSpawn) : runner({ ...cfg }))
+  } catch (err) {
+    result = { ok: false, output: '', error: `catch-up failed: ${String(err).split('\n')[0]}` }
+  }
+  if (!current()) return
+  clearTimeout(watchdog)
+  const end = Date.now()
+  if (result.kind === 'timeout' || end - start >= CATCHUP_TIMEOUT_MS) return timeout()
+  const evidence = receipt(result.output, runtime?.state === 'running' ? runtime.startedAt ?? start : start, end)
+  runtime = { state: result.ok ? 'idle' : 'failed', startedAt: runtime?.state === 'running' ? runtime.startedAt : null,
+    finishedAt: end, mode: evidence?.mode ?? null, taskDueAt: evidence?.taskDueAt ?? null, check: evidence?.check ?? previous }
+  lastState = { ran: true, failed: !result.ok, at: iso(end), detail: result.ok || result.output.trim()
+    ? summarize(result.output, !result.ok) : (result.error ?? 'catch-up failed').split('\n')[0] }
 }
 
 /**
@@ -165,18 +294,32 @@ function summarize(stdout: string, includeRetry = false): string {
 export function startMemoryCatchup(cfg: PluginConfig, runner: CatchupRunner = defaultRunner): CatchupStart {
   if (started) return 'already-started'
   started = true
-  if (!cfg.vaultPath) return 'no-vault'
-  if (cfg.catchupMode === 'invalid') {
+  owner = cfg
+  scope = scopeOf(cfg)
+  const blocked = () => {
+    if (!cfg.vaultPath) return 'no-vault'
+    if (cfg.catchupMode !== 'invalid') return
     lastState = { ran: false, failed: true, detail: 'catchupMode must be write or check', at: null }
     return 'invalid-mode'
   }
+  const reason = blocked()
+  if (reason) return reason
   if (runner === defaultRunner && isTestProcess()) return 'skipped-test-process'
   const tick = (): void => {
-    void pass(cfg, runner)
+    refreshCatchupScope(cfg)
+    if (blocked()) return
+    if (activePass) return
+    activePass = true
+    void pass(cfg, runner).then(() => {
+      activePass = false
+      if (owner === cfg && scope === scopeOf(cfg)) armWake(runtime?.taskDueAt ?? null)
+    }, () => {
+      activePass = false
+      if (owner === cfg && scope === scopeOf(cfg)) armWake()
+    })
   }
-  setImmediate(tick)
-  const timer = setInterval(tick, RECHECK_MS)
-  const handle = timer as unknown as { unref?: () => void }
-  if (typeof handle.unref === 'function') handle.unref()
+  wake = tick
+  launch = setImmediate(tick)
+  armWake()
   return 'started'
 }

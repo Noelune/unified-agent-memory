@@ -1,8 +1,29 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { readStatusSnapshot } from '../src/status-snapshot.ts'
+import { buildAutonomyPayload } from '../src/route-autonomy.ts'
+import { runCore } from '../src/utils.ts'
 import { buildStatusPayload } from '../src/status-payload.ts'
 import type { PluginConfig } from '../src/types.ts'
 
 const ui = { currentVersion: '0.8.1', latestVersion: null, updateAvailable: null }
+
+vi.mock('../src/utils.ts', () => ({ runCore: vi.fn() }))
+
+describe('inbox measurements', () => {
+  it.each([
+    [{ inboxPending: 0 }, 0, undefined], [{ inboxPending: 3 }, 3, undefined],
+    [{}, null, 'not_reported'], [{ inboxPending: '0' }, null, 'invalid_count'],
+    [{ inboxPending: -2 }, null, 'invalid_count'], [{ inboxPending: 1.5 }, null, 'invalid_count'],
+  ] as const)('keeps measurements separate from unknown counts: %j', async (inbox, pending, reason) => {
+    const data = { memories: { count: 4, vectors: 2 }, index: { fts5: true }, ...inbox }
+    vi.mocked(runCore).mockResolvedValueOnce({ ok: true, output: JSON.stringify({ ok: true, command: 'status', data }) })
+    const snapshot = await readStatusSnapshot(cfg())
+    const { stats } = buildStatusPayload(cfg(), ui, snapshot.stats)
+    expect(stats).toMatchObject({ memories: 4, vectors: 2, pending })
+    expect(stats?.pendingReason).toBe(reason)
+    expect(buildAutonomyPayload(snapshot, 'off', { scope: 'local' }).health.oldestBacklogHours).toBeNull()
+  })
+})
 
 function cfg(overrides: Partial<PluginConfig> = {}): PluginConfig {
   return {

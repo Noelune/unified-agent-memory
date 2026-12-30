@@ -152,7 +152,6 @@ class PropagationTest(unittest.TestCase):
         ])
         update_index(self.vault)
         from unified_memory.infra.store import get_conn
-        from unified_memory.infra.store import claims as claims_mod
 
         conn = get_conn(self.vault)
         try:
@@ -162,8 +161,6 @@ class PropagationTest(unittest.TestCase):
         finally:
             conn.close()
         record_access(self.vault, [cited["id"]], event="used")
-        # forget_stats matches on (doc, line) with a line-only fallback; the
-        # index stores the full path, so make sure the sweep sees the count.
         hits = scan_propagation(self.vault, "备份目录是 C:/backups")
         self.assertEqual(
             [hit["new"] for hit in hits],

@@ -34,14 +34,22 @@ import os
 import sys
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
+from uuid import uuid4
 
 from . import forgetter, promoter
+from .app.govern import adjudication, forget
+from .domain.policy import FORGET_HOUR, FORGET_WEEKDAY, forget_run_day, weekly_anchor
 from .app.ingest import digest as digest_mod
-from .app.lifecycle.commands import promote_summary
+from .app.lifecycle import maintenance, progress, tasks
+from .app.lifecycle.commands import promote_summary, run_retries
+from .app.maintain import dispatch
 from .app.maintain.backfill import ensure_backfilled
 from .app.maintain.drift_verify import verify_drift
+from .infra import taskqueue
 from .infra.config import ConfigError, read_active_config, resolve_vault, use_config
 from .infra.schedule import mark_schedule_run, read_schedule_state
+from .infra.store import update_index
+from .infra.store.audit import execution_batch
 from .infra.vault import ensure_vault
 
 DRIFT_DAILY_LIMIT = 10  # provenance facts re-checked per day (LLM cost ceiling)
@@ -64,21 +72,6 @@ def catchup_mode(config: dict[str, str] | None = None) -> str:
         return "invalid"
     return "check" if "check" in (configured, env) else "write"
 PROMOTE_HOUR = 3   # daily promotion fires at 03:00 local
-FORGET_HOUR = 4    # weekly forgetting fires Monday 04:00 local
-FORGET_WEEKDAY = 0  # Monday
-
-
-def weekly_anchor(now: dt.datetime | None = None) -> dt.date:
-    """The Monday whose 04:00 forget run is the one currently owed.
-
-    On a Monday before 04:00 this week's run is not due yet, so the anchor is
-    still the previous Monday.
-    """
-    now = now or dt.datetime.now()
-    anchor = (now - dt.timedelta(days=now.weekday())).date()
-    if now.weekday() == FORGET_WEEKDAY and now.hour < FORGET_HOUR:
-        anchor -= dt.timedelta(days=7)
-    return anchor
 
 
 def _parse_day(value: str | None) -> dt.date | None:
@@ -90,15 +83,40 @@ def _parse_day(value: str | None) -> dt.date | None:
         return None
 
 
+def _task_due_at(schedule: dict) -> str | None:
+    deadline = schedule.get("next_due_ts")
+    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+        return None
+    try:
+        return dt.datetime.fromtimestamp(deadline, dt.timezone.utc).isoformat(timespec="milliseconds")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def due(vault: Path, now: dt.datetime | None = None) -> dict:
     """Which lifecycle jobs are overdue right now.
 
-    Promotion is due unless it already ran today (the daily job has no
-    "time of day" requirement for the catch-up: after 03:00 any moment is a
-    valid substitute). Forgetting is due unless it ran on/after the current
-    weekly anchor.
+    Promotion follows the daily stamp plus new inbox versions. Forgetting
+    is due unless it ran on/after the current weekly anchor.
     """
     now = now or dt.datetime.now()
+    report = _scheduled(vault, now)
+    if not report["promote"]:
+        try:
+            report["promote"] = progress.plan(vault, now.date().isoformat(), daily=False) is not None
+        except (OSError, ValueError):
+            report.update(promote=True, promote_error="progress-unavailable")
+    report['adjudicate'] = adjudication.adjudication_due(vault, now)
+    try:
+        schedule = {}
+        report["retry"] = tasks.due(vault, now.timestamp(), schedule=schedule)
+        report["taskDueAt"] = _task_due_at(schedule)
+    except taskqueue.QueueCorrupt:
+        report.update(retry=False, retry_error="queue-corrupt")
+    return report
+
+
+def _scheduled(vault: Path, now: dt.datetime) -> dict:
     state = read_schedule_state(vault)
     last_promote = _parse_day(state.get("last_promote"))
     last_forget = _parse_day(state.get("last_forget"))
@@ -112,84 +130,251 @@ def due(vault: Path, now: dt.datetime | None = None) -> dict:
     }
 
 
-def _run_promote_job(vault: Path, now: dt.datetime | None) -> dict:
-    outcome = promoter.auto_promote_outcome(vault)
-    status, data = promote_summary(outcome)
-    if outcome["ran"] and now is not None:
-        mark_schedule_run(vault, "promote", day=now.date().isoformat())
+def _run_promote_job(vault: Path, plan: dict) -> dict:
+    progress.save(vault, plan)
+    try:
+        outcome = promoter.auto_promote_outcome(vault)
+        status, data = promote_summary(outcome)
+        if outcome["ran"] and plan["day"] != dt.date.today().isoformat():
+            mark_schedule_run(vault, "promote", day=plan["day"])
+        progress.finish(vault, plan, outcome, status)
+    except Exception:
+        progress.save(vault, {**plan, "status": "failed"})
+        raise
     return {
         "status": "partial" if status == "partial" else "ran",
+        "trigger": plan["trigger"],
         "rejected": outcome["rejected"],
         **data,
     }
 
 
-def run(vault: Path, now: dt.datetime | None = None, config: dict[str, str] | None = None) -> dict:
-    """Run the overdue jobs, each isolated so one failure costs only itself.
-
-    The jobs are exactly what the missed cron would have executed:
-    `promoter --auto` then `forgetter --apply` (both stamp the schedule state
-    themselves on success). The report keeps the failure detail verbatim so a
-    caller (the dsh plugin, a bare cron, an agent) can surface it.
-
-    Batch D7 (default-enabled participation layer) adds two always-on steps,
-    each isolated the same way: the one-time Claim Ledger backfill and the
-    hook-queue drain (session transcripts → digest → inbox), so the
-    participation layer works without any manual opt-in.
-    """
-    ensure_vault(vault)
-    config_snapshot = read_active_config() if config is None else config
-    report = due(vault, now=now)
-    report["jobs"] = {}
-    for job in ("promote", "forget"):
-        if not report[job]:
-            report["jobs"][job] = {"status": "skipped", "detail": "not due"}
-            continue
-        try:
-            if job == "promote":
-                report["jobs"][job] = _run_promote_job(vault, now)
-            else:
-                forgetter.demote(vault, dry_run=False)
-                mark_schedule_run(vault, job, day=(now or dt.datetime.now()).strftime("%Y-%m-%d"))
-                report["jobs"][job] = {"status": "ran"}
-        except Exception as exc:  # noqa: BLE001 — the other job must still run
-            report["jobs"][job] = {"status": "failed", "detail": str(exc)}
-    # One-time block-id backfill (marker-guarded; a no-op after the first run).
+def _check_due(vault: Path, now: dt.datetime | None = None) -> dict:
+    run_id = uuid4().hex
     try:
-        backfill_report = ensure_backfilled(vault)
-        report["backfill"] = (
-            {"status": "ran", "lines": backfill_report["lines"]} if backfill_report is not None
-            else {"status": "skipped", "detail": "already done"}
-        )
-    except Exception as exc:  # noqa: BLE001 — must never fail the catchup
-        report["backfill"] = {"status": "failed", "detail": str(exc)}
-    # Hook-queue drain: session transcripts → transcript adapter → digest.
-    try:
-        if digest_mod.digest_enabled_from_config(config_snapshot):
-            report["queue"] = digest_mod.digest(vault, source="queue")
-        else:
-            report["queue"] = {"status": "skipped", "detail": "digest disabled in config"}
-    except Exception as exc:  # noqa: BLE001 — must never fail the catchup
-        report["queue"] = {"status": "failed", "detail": str(exc)}
-    # Daily drift verification (3B): stamp-gated, LLM cost bounded — see
-    # _run_drift_job for the retry-on-transport-failure semantics.
-    try:
-        _run_drift_job(vault, report, now)
-    except Exception as exc:  # noqa: BLE001 — must never fail the catchup
-        report["drift"] = {"status": "failed", "detail": str(exc)}
+        report = due(vault, now)
+    except (OSError, ValueError, taskqueue.QueueCorrupt):
+        return {"effectiveMode": "check", "error": "due-unavailable",
+                "check": dispatch.finished_check(run_id, "failed", "due")}
+    partial = report.get("promote_error") or report.get("retry_error")
+    report["effectiveMode"] = "check"
+    report["check"] = dispatch.finished_check(run_id, "partial" if partial else "complete", "due")
     return report
 
 
-def _run_drift_job(vault: Path, report: dict, now) -> None:
+def _jobs_complete(report: dict) -> bool:
+    jobs = report["jobs"]
+    queue = report.get("queue", {})
+    parts = [jobs.get(name, {}) for name in ("promote", "forget", "retry", "adjudicate")]
+    parts.extend((report.get("backfill", {}), report.get("drift", {})))
+    return not (report.get("retryFrozen")
+               or report.get('archive', {}).get('incomplete')
+               or any(part.get("status") not in ("ran", "skipped", "ok", "nothing_due", "ready")
+                      or part.get("stamped") is False or part.get("failed") for part in parts)
+               or not queue or queue.get("status") not in (None, "skipped", "ok", "ran")
+               or any(queue.get(key) for key in ("skipped", "failed", "deferred", "unavailable", "errors")))
+
+
+def _check_result(report: dict) -> dict | None:
+    jobs = report["jobs"]
+    doctor = jobs["doctor"]
+    check = doctor.get("check")
+    if not check:
+        return None
+    if check["result"] == "failed" or doctor["status"] == "failed":
+        return {**check, "result": "failed"}
+    partial = (check["result"] != "complete" or doctor.get("issues") != 0 or not _jobs_complete(report)
+               or jobs.get("vectors", {}).get("status") != "ready"
+               or any(case.get("status") not in ("verified", "not-reproduced") for case in doctor.get("cases", [])))
+    return {**check, "result": "partial" if partial else "complete"}
+
+
+def _retry_jobs(vault: Path, clock: dt.datetime, frozen: set[str], report: dict) -> None:
+    try:
+        status, data = run_retries(vault, now=clock.timestamp(), frozen=frozen)
+        report["taskDueAt"] = _task_due_at(data)
+        if any(item.get("result") == "frozen" for item in data.get("results", [])):
+            report["retryFrozen"] = True
+        counts = {name: data.get(name, 0) for name in ("ok", "failed", "probes", "reclassified")}
+        report["jobs"]["retry"] = {"status": status, **counts}
+    except Exception as exc:
+        report["jobs"]["retry"] = {"status": "failed", "detail": type(exc).__name__}
+
+
+@execution_batch
+def run(vault: Path, now: dt.datetime | None = None, config: dict[str, str] | None = None) -> dict:
+    """Run the overdue jobs, each isolated so one failure costs only itself.
+
+    Inbox events also wake promotion between daily runs. Adjudication runs after
+    the producers, regardless of their stamps, on evidence changes or a
+    review deadline. An unresolved fact is not a technical job failure.
+    """
+    config_snapshot = read_active_config() if config is None else config
+    mode = catchup_mode(config_snapshot)
+    if mode == "check":
+        return _check_due(vault, now)
+    if mode != "write":
+        raise ValueError("invalid catchup mode")
+    ensure_vault(vault)
+    clock = now or dt.datetime.now()
+    report = _scheduled(vault, clock)
+    report["effectiveMode"] = mode
+    report["jobs"] = {}
+
+    def govern(routes: set[str], frozen: set[str]) -> dict:
+        report.update(_scheduled(vault, clock))
+        try:
+            report.update(maintenance.reconcile_capture(vault, config_snapshot, frozen))
+        except Exception as exc:
+            report.update(queue={'status': 'failed', 'detail': type(exc).__name__},
+                          coverage=None, archive={'blocked': True, 'incomplete': True})
+        if report['archive']['blocked']:
+            frozen = frozen | {'promote'}
+        plan = None
+        if not frozen & {"promote", "canonical", "inbox"}:
+            try:
+                plan = progress.plan(vault, clock.date().isoformat(), daily=report["promote"], routed="promote" in routes)
+                report["promote"] = plan is not None
+            except (OSError, ValueError) as exc:
+                report["jobs"]["promote"] = {"status": "failed", "detail": type(exc).__name__}
+        _retry_jobs(vault, clock, frozen, report)
+        _govern(vault, clock, config_snapshot, report, routes, frozen, plan)
+        drift = report["drift"]
+        return {"promote": report["jobs"]["promote"]["status"],
+                "jobsComplete": _jobs_complete(report), "runReason": "catchup",
+                "adjudicate": report["jobs"]["adjudicate"]["status"],
+                "verify-drift": drift["status"],
+                "driftModelCalls": 0 if drift["status"] in ("skipped", "frozen") else drift.get("llmChecked")}
+
+    try:
+        report["jobs"]["doctor"] = dispatch.run(vault, clock, govern)
+        report["jobs"]["vectors"] = report["jobs"]["doctor"]["embeddings"]
+    except Exception as exc:
+        for job in ("promote", "forget", "adjudicate"):
+            report["jobs"].setdefault(job, {"status": "skipped", "detail": "patrol unavailable"})
+        report.setdefault("adjudicate", False)
+        report["jobs"]["doctor"] = {"status": "failed", "detail": type(exc).__name__}
+        if getattr(exc, "check_receipt", None):
+            report["jobs"]["doctor"]["check"] = exc.check_receipt
+        report["jobs"]["vectors"] = {"status": "degraded", "reason": "patrol-unavailable", "fallback": "unavailable"}
+    report["check"] = _check_result(report)
+    return report
+
+
+def _owner_failure(vault: Path, job: str, version: str, stage: str, now: dt.datetime) -> None:
+    try:
+        tasks.wake_failure(vault, job, tasks.wake_payload(vault, job, version, stage), now.timestamp())
+    except (OSError, taskqueue.QueueCorrupt):
+        print('recovery queue unavailable; owner progress retained', file=sys.stderr)
+
+
+def _forget_job(vault: Path, now: dt.datetime) -> None:
+    period = weekly_anchor(now).isoformat()
+    current = progress.stage(vault, 'forget', period)
+    if not current.get('applied'):
+        clock = forget.scheduled_clock.set(now)
+        try:
+            forgetter.demote(vault, dry_run=False)
+        except OSError as error:
+            if getattr(error, 'forget_applied', False):
+                progress.checkpoint(vault, 'forget', period, applied=True)
+            raise
+        finally:
+            forget.scheduled_clock.reset(clock)
+        progress.checkpoint(vault, 'forget', period, applied=True)
+    mark_schedule_run(vault, 'forget', day=forget_run_day(now))
+
+
+def _govern(vault: Path, now: dt.datetime, config_snapshot: dict, report: dict,
+            routes: set[str], frozen: set[str], plan: dict | None) -> None:
+    for job in ("promote", "forget"):
+        if job in report["jobs"]:
+            continue
+        if (job in frozen or "canonical" in frozen or (job == "promote" and "inbox" in frozen)
+                or (job == 'forget' and frozen & {'index', 'conflicts', 'adjudicate'})):
+            report["jobs"][job] = {"status": "frozen"}
+            continue
+        try:
+            if not report[job]:
+                report["jobs"][job] = {"status": "skipped", "detail": "not due"}
+            elif job == "promote":
+                report["jobs"][job] = _run_promote_job(vault, plan)
+            else:
+                _forget_job(vault, now)
+                report["jobs"][job] = {"status": "ran"}
+            if job == 'forget':
+                review = forget.review_dormant(vault, now)
+                if review.get('checked'):
+                    report['jobs'][job] = {'status': 'ran', **review}
+            if job == 'promote' and plan and report['jobs'][job].get('stamped') is False:
+                _owner_failure(vault, job, progress.plan_version(plan), 'progress', now)
+            else:
+                tasks.settle_wakes(vault, job, now=now.timestamp())
+        except Exception as exc:  # noqa: BLE001 — the other job must still run
+            if job == 'forget' or plan:
+                version = weekly_anchor(now).isoformat() if job == 'forget' else progress.plan_version(plan)
+                _owner_failure(vault, job, version, 'progress', now)
+            report["jobs"][job] = {"status": "failed", "detail": str(exc)}
+    _run_auxiliary(vault, now, config_snapshot, report, routes, frozen)
+    if frozen & {"adjudicate", "conflicts", "canonical"}:
+        report["adjudicate"] = False
+        report["jobs"]["adjudicate"] = {"status": "frozen"}
+        return
+    try:
+        outcome = adjudication.consume_conflicts(vault, now)
+        report['jobs']['adjudicate'] = outcome
+        report['adjudicate'] = bool(outcome['checked'])
+    except Exception as exc:
+        report['adjudicate'] = True
+        report['jobs']['adjudicate'] = {'status': 'failed', 'detail': str(exc)}
+
+
+def _run_auxiliary(vault: Path, now: dt.datetime | None, config_snapshot: dict, report: dict,
+                   routes: set[str], frozen: set[str]) -> None:
+    try:
+        if frozen & {"canonical", "backfill", "index"}:
+            report["backfill"] = {"status": "frozen"}
+        else:
+            projection = progress.stage(vault, 'backfill', 'ids').get('projection')
+            backfill_report = None if projection else ensure_backfilled(vault)
+            if projection or (backfill_report and backfill_report["lines"]):
+                progress.checkpoint(vault, 'backfill', 'ids', projection=True)
+                update_index(vault, force=True)
+                progress.checkpoint(vault, 'backfill', 'ids', projection=False)
+            tasks.settle_wakes(vault, 'backfill', now=now.timestamp())
+            report["backfill"] = (
+                {"status": "ran", "lines": backfill_report["lines"]} if backfill_report is not None
+                else {"status": "skipped", "detail": "already done"}
+            )
+    except Exception as exc:  # noqa: BLE001 — must never fail the catchup
+        _owner_failure(vault, 'backfill', 'ids', 'projection' if projection else 'progress', now)
+        report["backfill"] = {"status": "failed", "detail": str(exc)}
+    # Daily drift verification (3B): stamp-gated, LLM cost bounded — see
+    # _run_drift_job for the retry-on-transport-failure semantics.
+    try:
+        if frozen & {"drift", "conflicts"}:
+            report["drift"] = {"status": "frozen"}
+        else:
+            _run_drift_job(vault, report, now, requested="verify-drift" in routes)
+            if report['drift']['status'] == 'partial':
+                _owner_failure(vault, 'drift', now.date().isoformat(), 'verify', now)
+            else:
+                tasks.settle_wakes(vault, 'drift', now=now.timestamp())
+    except Exception as exc:  # noqa: BLE001 — must never fail the catchup
+        _owner_failure(vault, 'drift', now.date().isoformat(), 'verify', now)
+        report["drift"] = {"status": "failed", "detail": str(exc)}
+
+
+def _run_drift_job(vault: Path, report: dict, now, *, requested: bool = False) -> None:
     """Verify provenance facts against their sources once a day (3B), bounded
     at DRIFT_DAILY_LIMIT facts/day — the LLM cost ceiling. An LLM-transport
     failure does NOT consume the day (the next catchup retries), while a
     genuine run does."""
     today = (now or dt.datetime.now()).strftime("%Y-%m-%d")
-    if read_schedule_state(vault).get("last_drift") == today:
+    if not requested and read_schedule_state(vault).get("last_drift") == today:
         report["drift"] = {"status": "skipped", "detail": "already run today"}
         return
-    drift_report = verify_drift(vault, apply=True, limit=DRIFT_DAILY_LIMIT)
+    drift_report = verify_drift(vault, apply=True, limit=DRIFT_DAILY_LIMIT, period=today)
     report["drift"] = {"status": "ran", **{
         key: drift_report[key]
         for key in ("checked", "prefiltered", "llmChecked", "llmErrors",
@@ -208,9 +393,13 @@ def _print_report(report: dict, as_json: bool) -> None:
     if as_json:
         print(json.dumps(report, ensure_ascii=False))
         return
-    for job in ("promote", "forget"):
+    for job in ("promote", "forget", "adjudicate", "retry", "doctor", "vectors"):
+        if job not in report and job not in report.get("jobs", {}):
+            continue
         outcome = report["jobs"][job] if "jobs" in report else {"status": "due" if report[job] else "not due"}
         detail = f" — {outcome['detail']}" if outcome.get("detail") else ""
+        if job == "vectors" and outcome.get("reason"):
+            detail = f" — {outcome['reason']}; fallback={outcome['fallback']}"
         if "promoted" in outcome:
             detail = (f" — {outcome['promoted']} promoted, {outcome['duplicates']} duplicates, "
                       f"{outcome['conflicts']} conflicts")
@@ -246,19 +435,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": exc.code, "detail": str(exc)}, ensure_ascii=False) if args.json
               else f"catchup: {exc.code}: {exc}", file=sys.stderr)
         return 3
-    if mode == "check":
-        report = due(vault)
+    if mode == "check" or args.check:
+        report = _check_due(vault)
         if not args.check:
             report["mode"] = "read_only"
-    elif args.check:
-        report = due(vault)
     else:
         with redirect_stdout(io.StringIO()) if args.json else nullcontext():
             report = run(vault, config=config_snapshot)
     _print_report(report, args.json)
     retry = any(job["status"] == "failed" or job.get("stamped") is False
                 for job in report.get("jobs", {}).values())
-    return 1 if retry else 0
+    return 1 if retry or (report.get("check") or {}).get("result") == "failed" else 0
 
 
 if __name__ == "__main__":

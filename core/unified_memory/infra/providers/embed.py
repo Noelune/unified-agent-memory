@@ -30,9 +30,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from ..vector_scope import _can_embed, vector_filter
 from ..config import parse_config, resolve_vault
 from ..schedule import run_command
 from ..store import (
+    index_counts,
     pending_vector_rows,
     query_cache_get,
     query_cache_put,
@@ -40,7 +42,7 @@ from ..store import (
     update_index,
     vector_search_rows,
 )
-from ...domain.markdown import cjk_tokens, looks_like_credential, redact
+from ...domain.markdown import cjk_tokens
 
 EMBED_URL = "https://api.siliconflow.cn/v1/embeddings"
 EMBED_MODEL = "Qwen/Qwen3-Embedding-4B"
@@ -64,7 +66,6 @@ API_KEY_ENV = "SILICONFLOW_API_KEY"
 
 # Minimal token budget below which we do not even try (no point sending a
 # 1-token query to a 4B embedding model).
-MIN_TEXT_LEN = 2
 
 _failures = 0
 _circuit_open_until = 0.0
@@ -141,14 +142,6 @@ def get_api_key() -> str:
 
 def configured() -> bool:
     return bool(get_api_key())
-
-
-def _can_embed(text: str) -> bool:
-    return (
-        len((text or "").strip()) >= MIN_TEXT_LEN
-        and not looks_like_credential(text)
-        and redact(text) == text
-    )
 
 
 def _request_body(texts: list[str]) -> bytes:
@@ -247,34 +240,51 @@ def cosine(a: list[float], b: list[float]) -> float:
 # --------------------------------------------------------------------------
 
 
-def embed_missing(vault: Path, limit: int = 400, update: bool = True) -> dict:
-    """Embed memory lines that lack a vector yet.
-
-    Returns {"ok": bool, "embedded": int, "total": int, "reason": str}. On any
-    provider failure returns ok=False with a short reason (caller decides
-    whether to surface it). Never raises.
-
-    ``update=False`` lets a caller that just ran ``index.update_index`` skip
-    the second full digest scan.
-    """
+def embed_missing(vault: Path, limit: int | None = None, update: bool = True, *, active_only: bool = True) -> dict:
+    """Drain missing vectors in bounded pages. A caller limit counts eligible rows only."""
+    result = {"ok": False, "embedded": 0, "total": 0, "batches": 0, "reason": "", "fallback": "lexical"}
     if not configured():
-        return {"ok": False, "embedded": 0, "total": 0, "reason": "no SiliconFlow API key (set SILICONFLOW_API_KEY or ~/.unified-memory/secrets.yaml)"}
+        return {**result, "reason": "no SiliconFlow API key"}
+    if circuit_open():
+        return {**result, "reason": "provider circuit open"}
     if update:
-        update_index(vault)  # self-healing: memories must exist before we embed
-    pending = pending_vector_rows(vault, limit)
-    rows = [row for row in pending if _can_embed(row["line"])]
-    if not rows:
-        reason = "no eligible memory lines" if pending else "all memory lines already embedded"
-        return {"ok": True, "embedded": 0, "total": len(pending), "reason": reason}
-    vectors: list[list[float]] = []
-    for start in range(0, len(rows), BATCH_SIZE):
-        batch = rows[start : start + BATCH_SIZE]
-        result = embed_texts([r["line"] for r in batch])
-        if result is None or len(result) != len(batch):
-            return {"ok": False, "embedded": start, "total": len(pending), "reason": "embedding provider failed mid-batch"}
-        vectors.extend(result)
-    save_vectors(vault, [(row["id"], vector_to_blob(vec)) for row, vec in zip(rows, vectors)])
-    return {"ok": True, "embedded": len(rows), "total": len(pending), "reason": ""}
+        update_index(vault, force=True)
+    version = index_counts(vault)['activeVersion']
+    if not version:
+        return {**result, 'reason': 'projection unavailable', 'fallback': 'unavailable'}
+    result['activeVersion'] = version
+    after = ""
+    while True:
+        page = pending_vector_rows(vault, BATCH_SIZE, active_only=active_only, after=after)
+        eligible = vector_filter(vault)
+        batch = [row for row in page if eligible(row["line"])]
+        if limit is not None and limit >= 0:
+            batch = batch[:max(0, limit - result["total"])]
+        if batch:
+            result["total"] += len(batch)
+            try:
+                vectors = embed_texts([row["line"] for row in batch])
+            except (OSError, ValueError, TypeError):
+                vectors = None
+            if vectors is None or len(vectors) != len(batch):
+                return {**result, "reason": "embedding provider failed mid-batch"}
+            eligible = vector_filter(vault)
+            items = [(row["id"], vector_to_blob(vector)) for row, vector in zip(batch, vectors)
+                     if eligible(row["line"])]
+            saved = save_vectors(vault, items, version=version,
+                                 revisions={row['id']: row['version'] for row in batch})
+            result["embedded"] += saved
+            if saved:
+                result["batches"] += 1
+        if limit is not None and 0 <= limit <= result["total"]:
+            result["reason"] = "batch limit reached"
+            break
+        if len(page) < BATCH_SIZE:
+            break
+        after = page[-1]["id"]
+    if not result["total"]:
+        result["reason"] = "no eligible gaps"
+    return {**result, "ok": True, "fallback": ""}
 
 
 QUERY_CACHE_TTL_DAYS = 7
@@ -343,8 +353,11 @@ def vector_search(vault: Path, query_vec: list[float], limit: int = 8) -> list[d
     Returns the top-``limit`` active memories with a ``score`` in 0..1.
     """
     rows = vector_search_rows(vault)
+    eligible = vector_filter(vault)
     scored: list[dict] = []
     for row in rows:
+        if not eligible(row["line"]):
+            continue
         vec = blob_to_vector(row["vector"])
         if len(vec) != len(query_vec):
             continue
@@ -366,13 +379,13 @@ def vector_search(vault: Path, query_vec: list[float], limit: int = 8) -> list[d
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="memory embed", description="enrich the memory index with semantic vectors")
     parser.add_argument("--vault", default=None, help="vault path (default: config/env)")
-    parser.add_argument("--limit", type=int, default=400, help="max memory lines to embed per run")
+    parser.add_argument("--limit", type=int, help="max eligible lines to embed (default: all batches)")
     args = parser.parse_args(argv)
 
     vault = Path(args.vault) if args.vault else resolve_vault()
     result = embed_missing(vault, limit=args.limit)
     if not result["ok"]:
-        print(f"embed: {result['reason']}")
+        print(f"embed: {result['reason']}; {result['embedded']} saved; lexical fallback")
         raise SystemExit(1)
     print(f"embed: {result['embedded']} line(s) embedded ({result['total']} total pending → {result['reason'] or 'done'})")
 

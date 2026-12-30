@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-from .markdown import bare_fact_line
+from .markdown import bare_fact_line, with_claim_id
 
 
 # A "supersession" fact replaces an existing one (version bump, migration,
@@ -89,7 +89,7 @@ def append_active_facts(text: str, new_lines: list[str]) -> str:
     return "\n".join(head) + "\n"
 
 
-def move_to_superseded(text: str, matches: Callable[[str], bool]) -> str:
+def move_to_superseded(text: str, matches: Callable[[str], bool], *, claim_id: str = '') -> str:
     """Move the first fact line ``matches`` accepts under the history section.
 
     The index rebuild marks lines under a history heading as ``superseded``, so
@@ -112,7 +112,7 @@ def move_to_superseded(text: str, matches: Callable[[str], bool]) -> str:
         kept.append(ln)
     if removed is None:
         return text
-    removed_stripped = removed.rstrip()
+    removed_stripped = with_claim_id(removed, claim_id) if claim_id else removed.rstrip()
     section_idx = next(
         (i for i, ln in enumerate(kept) if HISTORY_HEADING_RE.match(ln)),
         None,

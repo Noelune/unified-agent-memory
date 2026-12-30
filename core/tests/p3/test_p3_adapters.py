@@ -64,7 +64,7 @@ class AdapterRuntimeTest(unittest.TestCase):
         self.cfg = str(self.root.write_config())
 
     def fake(self, name, fn, **kw):
-        adapters.register(_spec(name, **kw), fn, replace=True)
+        adapters.register(_spec(name, **kw), fn, replace=True, probe=lambda vault: True)
         self.addCleanup(adapters.unregister, name)
 
     def test_skeletons_are_unavailable_and_never_queued(self):
@@ -77,13 +77,13 @@ class AdapterRuntimeTest(unittest.TestCase):
         self.fake("slow", lambda v, r: time.sleep(2) or {"synced": 1}, timeout=0.2)
         self.fake("liar", lambda v, r: {"wrong": 1})
         out = adapters.invoke(self.root.vault, "slow", {"event": "e1"})
-        self.assertEqual((out["status"], out["error_class"], out["queued"]), ("failed", "transient", "retryable"))
+        self.assertEqual((out["status"], out["error_class"], out["queued"]), ("failed", "transient", "quarantined"))
         out = adapters.invoke(self.root.vault, "liar", {"event": "e1"})
         self.assertEqual((out["error_class"], out["queued"]), ("permanent", "failed_permanent"))
         out = adapters.invoke(self.root.vault, "liar", {})
         self.assertIn("missing", out["message"])
 
-    def test_remote_failure_keeps_the_local_promotion_and_is_retryable(self):
+    def test_remote_failure_keeps_the_local_promotion_and_is_quarantined(self):
         state = {"up": False, "calls": 0}
 
         def remote(_vault, request):
@@ -97,22 +97,17 @@ class AdapterRuntimeTest(unittest.TestCase):
         self.assertEqual((code, env["status"]), (4, "partial"))
         self.assertEqual(env["data"]["promoted"], 3)
         sync = env["data"]["adapters"][0]
-        self.assertEqual((sync["status"], sync["queued"]), ("failed", "retryable"))
+        self.assertEqual((sync["status"], sync["queued"]), ("failed", "quarantined"))
         self.assertNotIn(str(self.root.vault), sync["message"])
         prefs = (self.root.vault / s.CTX / "我的偏好摘要.md").read_text(encoding="utf-8")
         self.assertIn(s.NEW_FACTS[0], prefs, "the local write stays committed")
 
         state["up"] = True
-        code, out, _ = s.run_main("--config", self.cfg, "retry", sync["key"], "--json")
-        self.assertEqual(code, 0, out)  # backoff has not passed yet: nothing_due
-        self.assertEqual(s.envelope(out)["data"]["results"][0]["result"], "backoff")
         status, data = tasks.retry(self.root.vault, key=sync["key"], all_due=False,
                                    handlers=adapters.retry_handlers(self.root.vault), now=time.time() + 3600)
-        self.assertEqual(status, "ok")
-        calls = state["calls"]
-        self.assertEqual(adapters.invoke(self.root.vault, "fake-sync", {
-            "event": "promote", "promoted": 3, "sources": ["codex-20261222-100000-01.md"]})["skipped"], "already_done")
-        self.assertEqual(state["calls"], calls, "a succeeded request is not re-sent")
+        self.assertEqual((status, data["results"][0]["result"], data["results"][0]["status"]),
+                         ("failed", "refused", tasks.QUARANTINED))
+        self.assertEqual(state["calls"], 1, "an uncertain delivery is not re-sent")
         self.assertIn(s.NEW_FACTS[0], (self.root.vault / s.CTX / "我的偏好摘要.md").read_text(encoding="utf-8"))
 
     def test_read_only_adapter_cannot_be_a_sync_target_and_vice_versa(self):

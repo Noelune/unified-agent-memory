@@ -16,7 +16,8 @@ from unified_memory.infra.store import update_index
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory import catchup, forgetter, promoter
 from unified_memory.app.govern import promote as promote_mod
-from unified_memory.infra import config, hookstate
+from unified_memory.app.lifecycle import progress
+from unified_memory.infra import config, hookstate, taskqueue
 from unified_memory.infra.schedule import mark_schedule_run, read_schedule_state
 from unified_memory.infra.vault import canonical_dir, canonical_path, read_maybe
 
@@ -72,11 +73,80 @@ class DueTest(unittest.TestCase):
         self.assertFalse(report["forget"])
 
 class RunTest(unittest.TestCase):
+    def test_weekly_stamp_failure_never_replays_committed_demotion(self):
+        with patch.object(forgetter, 'demote') as demote:
+            with patch.object(catchup, 'mark_schedule_run', side_effect=OSError()), self.assertRaises(OSError):
+                catchup._forget_job(self.vault, WEDNESDAY)
+            catchup._forget_job(self.vault, WEDNESDAY + dt.timedelta(minutes=5))
+            demote.assert_called_once()
+        self.assertFalse(catchup.due(self.vault, WEDNESDAY)['forget'])
+
+    def test_legacy_transaction_cannot_be_restarted_at_the_body_write(self):
+        from unified_memory.app.govern import decision_tx
+        tx = {'stage': 'unknown', 'verification': {'version': 'old'}}
+        self.assertIsNone(decision_tx.recovery_version(tx))
+        self.assertIsNone(decision_tx.recovery_version({'stage': 'prepared'}))
+        with self.assertRaises(decision_tx.DecisionUnreadableError):
+            decision_tx._stage_index(tx)
+
     def setUp(self):
         self.vault = make_scratch_vault()
 
     def tearDown(self):
         destroy_scratch(self.vault)
+
+    def test_effective_check_mode_has_a_due_only_receipt_and_never_starts_patrol(self):
+        for configured, imposed in [('write', 'check'), ('check', 'write')]:
+            with patch.dict(os.environ, {catchup.CATCHUP_MODE_ENV: imposed}), \
+                    patch.object(catchup, 'ensure_vault', side_effect=AssertionError), \
+                    patch.object(catchup.dispatch, 'run', side_effect=AssertionError):
+                report = catchup.run(self.vault, WEDNESDAY, {catchup.CATCHUP_MODE_KEY: configured})
+            self.assertEqual(report['effectiveMode'], 'check')
+            self.assertNotIn('jobs', report)
+            self.assertEqual(report['check']['scope'], 'due')
+            self.assertIsNotNone(dt.datetime.fromisoformat(report['check']['finishedAt']).utcoffset())
+            self.assertFalse(catchup.dispatch.state_path(self.vault).exists())
+
+    def test_due_only_failure_has_a_receipt_but_interruption_is_not_a_finished_check(self):
+        with patch.object(catchup, 'due', side_effect=OSError()):
+            report = catchup._check_due(self.vault)
+        self.assertEqual(report['check']['result'], 'failed')
+        self.assertNotIn('promote', report)
+        with patch.object(catchup, 'due', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            catchup._check_due(self.vault)
+
+    def test_retry_deadline_is_distinct_from_the_plugin_wakeup_and_respects_backoff(self):
+        now = WEDNESDAY.timestamp()
+        queue = {'items': {name: {'kind': name, 'status': catchup.tasks.RETRYABLE, 'next_after_ts': now + wait}
+                           for name, wait in [('first', 30), ('second', 90)]},
+                 'circuits': {'first': {'open_until_ts': now + 120}}}
+        with patch.object(taskqueue, 'load', return_value=queue):
+            report = catchup._check_due(self.vault, WEDNESDAY)
+        self.assertEqual(dt.datetime.fromisoformat(report['taskDueAt']).timestamp(), now + 90)
+        self.assertNotIn('nextDueAt', report)
+
+    def test_check_verdict_requires_all_same_run_jobs_and_verified_cases(self):
+        check = catchup.dispatch.finished_check('run-a', 'complete')
+        doctor = {'status': 'ran', 'cases': [], 'issues': 0, 'check': check}
+        jobs = {name: {'status': 'ran'} for name in ('promote', 'forget', 'adjudicate', 'retry')}
+        jobs.update(doctor=doctor, vectors={'status': 'ready'})
+        report = {'jobs': jobs, 'backfill': {'status': 'skipped'}, 'drift': {'status': 'ran'}, 'queue': {'skipped': []}}
+        self.assertEqual(catchup._check_result(report), check)
+        for section, change in [(report, {'queue': {'skipped': ['failed extraction']}}),
+                                (report, {'queue': {'status': 'failed'}}), (jobs, {'vectors': {'status': 'degraded'}}),
+                                (jobs, {'promote': {'status': 'frozen'}}), (doctor, {'cases': [{'status': 'pending'}]})]:
+            with patch.dict(section, change):
+                self.assertEqual(catchup._check_result(report), {**check, 'result': 'partial'})
+        with patch.dict(doctor, {'check': None}):
+            self.assertIsNone(catchup._check_result(report))
+
+    def test_patrol_failure_is_a_terminal_check_but_failure_before_patrol_is_not(self):
+        with patch.object(catchup.dispatch.health, 'doctor', side_effect=OSError()):
+            failed = catchup.run(self.vault, WEDNESDAY, {})
+        self.assertEqual(failed['check']['result'], 'failed')
+        self.assertEqual(failed['check'], failed['jobs']['doctor']['check'])
+        with patch.object(catchup.dispatch, 'run', side_effect=TimeoutError()):
+            self.assertIsNone(catchup.run(self.vault, WEDNESDAY, {})['check'])
 
     def test_run_fires_exactly_the_overdue_jobs(self):
         called = []
@@ -89,6 +159,8 @@ class RunTest(unittest.TestCase):
                 patch.object(forgetter, "demote", side_effect=lambda v, dry_run: called.append(("forget", dry_run))):
             report = catchup.run(self.vault, now=WEDNESDAY)
         self.assertEqual(called, ["promote", ("forget", False)])
+        self.assertEqual(report['effectiveMode'], 'write')
+        self.assertEqual(report['check']['runId'], report['jobs']['doctor']['check']['runId'])
         self.assertEqual(report["jobs"]["promote"]["status"], "ran")
         self.assertEqual(report["jobs"]["promote"]["promoted"], 0)
         self.assertEqual(report["jobs"]["promote"]["duplicates"], 0)
@@ -125,6 +197,134 @@ class RunTest(unittest.TestCase):
         self.assertIn("staging server runs on 127.0.0.1:8080", read_maybe(canonical_path(self.vault, "env")))
         self.assertEqual(read_schedule_state(self.vault)["last_promote"], "2026-10-28")
 
+class PromotionProgressTest(unittest.TestCase):
+    def setUp(self):
+        self.vault = make_scratch_vault()
+        self.addCleanup(destroy_scratch, self.vault)
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {taskqueue.STATE_ENV: state}))
+        self.enterContext(patch.object(catchup.digest_mod, "digest_enabled", return_value=False))
+        self.source = canonical_dir(self.vault) / "Agent提交区" / "tester-20261028-01.md"
+        self.path = progress.state_path(self.vault)
+
+    def receipt(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_same_day_event_is_read_only_until_run_and_archived_once(self):
+        mark_schedule_run(self.vault, "promote", day="2026-10-28")
+        self.source.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+        self.assertTrue(catchup.due(self.vault, WEDNESDAY)["promote"])
+        self.assertFalse(self.path.exists())
+        self.assertTrue(self.source.exists())
+        report = catchup.run(self.vault, WEDNESDAY, config={})
+        self.assertEqual(report["jobs"]["promote"]["trigger"], "event")
+        receipt = self.receipt()
+        self.assertEqual(receipt["tasks"][0]["status"], "archived")
+        self.assertNotIn(self.source.name, str(receipt))
+        self.assertNotIn("new-path", str(receipt))
+        self.assertFalse(self.source.exists())
+        self.assertFalse(catchup.due(self.vault, WEDNESDAY)["promote"])
+        self.assertEqual(catchup.run(self.vault, WEDNESDAY, config={})["jobs"]["promote"]["status"], "skipped")
+        self.assertEqual(self.receipt(), receipt)
+
+    def test_concurrent_agent_submissions_are_archived_once_with_provenance(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        mark_schedule_run(self.vault, 'promote', '2026-10-28')
+        submissions = {
+            self.source: '环境路径是 C:/example/new-path',
+            self.source.with_name('other-20261028-01.md'): '备份目录是 C:/example/backups',
+        }
+        start = Barrier(len(submissions), timeout=5)
+
+        def submit(source):
+            start.wait()
+            source.write_text(f'- {submissions[source]}\n', encoding='utf-8')
+
+        with ThreadPoolExecutor(max_workers=len(submissions)) as workers:
+            list(workers.map(submit, submissions))
+
+        catchup.run(self.vault, WEDNESDAY)
+        receipt = self.receipt()
+        self.assertEqual([task['status'] for task in receipt['tasks']], ['archived', 'archived'])
+        self.assertEqual(len({task['operation'] for task in receipt['tasks']}), 2)
+        target = canonical_path(self.vault, 'env')
+        text = read_maybe(target)
+        for source, fact in submissions.items():
+            self.assertFalse(source.exists())
+            self.assertEqual(text.count(fact), 1)
+            self.assertTrue(any(fact in line and source.name in line for line in text.splitlines()))
+
+        self.assertEqual(catchup.run(self.vault, WEDNESDAY)['jobs']['promote']['status'], 'skipped')
+        self.assertEqual(self.receipt(), receipt)
+        self.assertEqual(read_maybe(target), text)
+
+    def test_held_version_waits_for_daily_patrol_but_edit_wakes_immediately(self):
+        env = canonical_path(self.vault, "env")
+        env.write_text(read_maybe(env) + "\n- 同步端口为 8443（写入 2026-01-01｜来源：Agent提交区/old.md）\n", encoding="utf-8")
+        self.source.write_text("- 同步端口为 9443\n- 备份目录是 C:/example/backups\n", encoding="utf-8")
+        catchup.run(self.vault, WEDNESDAY, config={})
+        daily = self.receipt()
+        self.assertEqual((daily["trigger"], daily["status"]), ("daily", "partial"))
+        self.assertEqual(daily["tasks"][0]["status"], "held")
+        self.assertTrue(self.source.exists())
+        self.assertFalse(catchup.due(self.vault, WEDNESDAY)["promote"])
+        tomorrow = WEDNESDAY + dt.timedelta(days=1)
+        self.assertTrue(catchup.due(self.vault, tomorrow)["promote"])
+        self.source.write_text("- 同步端口为 9444\n", encoding="utf-8")
+        self.assertTrue(catchup.due(self.vault, WEDNESDAY)["promote"])
+        catchup.run(self.vault, WEDNESDAY, config={})
+        self.assertNotEqual(self.receipt()["tasks"][0]["operation"], daily["tasks"][0]["operation"])
+
+    def test_failed_event_and_daily_retry_share_operation(self):
+        mark_schedule_run(self.vault, "promote", day="2026-10-28")
+        self.source.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+
+        def fail(vault):
+            self.assertEqual(self.receipt()["status"], "running")
+            raise RuntimeError("test interruption")
+
+        with patch.object(promoter, "auto_promote_outcome", side_effect=fail):
+            report = catchup.run(self.vault, WEDNESDAY, config={})
+        self.assertEqual(report["jobs"]["promote"]["status"], "failed")
+        self.assertEqual(report["jobs"]["promote"]["detail"], "test interruption")
+        failed = self.receipt()
+        self.assertEqual((failed["trigger"], failed["status"]), ("event", "failed"))
+        self.assertTrue(catchup.due(self.vault, WEDNESDAY)["promote"])
+        catchup.run(self.vault, WEDNESDAY + dt.timedelta(days=1), config={})
+        retry = self.receipt()
+        self.assertEqual((retry["trigger"], retry["tasks"][0]["status"]), ("daily", "archived"))
+        self.assertEqual(failed["tasks"][0]["operation"], retry["tasks"][0]["operation"])
+
+    def test_interrupted_pass_wakes_recovery_even_when_inbox_is_empty(self):
+        mark_schedule_run(self.vault, "promote", day="2026-10-28")
+        self.source.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
+        with patch.object(progress, "finish", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            catchup.run(self.vault, WEDNESDAY, config={})
+        self.assertFalse(self.source.exists())
+        self.assertEqual(self.receipt()["status"], "running")
+        self.assertTrue(catchup.due(self.vault, WEDNESDAY)["promote"])
+        report = catchup.run(self.vault, WEDNESDAY, config={})
+        self.assertEqual(report["jobs"]["promote"]["promoted"], 0)
+        self.assertFalse(catchup.due(self.vault, WEDNESDAY)["promote"])
+
+    def test_retry_output_wakes_next_pass_without_rerunning_the_daily_job(self):
+        mark_schedule_run(self.vault, "promote", day="2026-10-28")
+
+        def produce(vault, **kwargs):
+            self.source.write_text("- 环境路径是 C:/example/retry\n", encoding="utf-8")
+            return "ok", {"ok": 1}
+
+        with patch.object(catchup, "run_retries", side_effect=produce):
+            report = catchup.run(self.vault, WEDNESDAY, config={})
+        self.assertEqual(report["jobs"]["promote"]["status"], "skipped")
+        self.assertTrue(catchup.due(self.vault, WEDNESDAY)["promote"])
+        report = catchup.run(self.vault, WEDNESDAY, config={})
+        self.assertEqual(report["jobs"]["promote"]["trigger"], "event")
+        self.assertFalse(self.source.exists())
+
+
 class PromoteOutcomeTest(unittest.TestCase):
     def setUp(self):
         self.vault = make_scratch_vault()
@@ -148,7 +348,7 @@ class PromoteOutcomeTest(unittest.TestCase):
 
         return patch.object(promote_mod, "review", side_effect=review_then_edit)
 
-    def _run_json(self, *, retry):
+    def _run_json(self, *, retry, new_event=False):
         output = io.StringIO()
         with redirect_stdout(output):
             code = catchup.main(["--vault", str(self.vault), "--json"])
@@ -160,7 +360,7 @@ class PromoteOutcomeTest(unittest.TestCase):
         due = catchup.due(self.vault, now=WEDNESDAY)
         with self.subTest(check="schedule"):
             self.assertEqual(due["last_promote"], "2026-10-27" if retry else "2026-10-28")
-            self.assertEqual(due["promote"], retry)
+            self.assertEqual(due["promote"], retry or new_event)
             self.assertFalse(due["forget"])
         stdout = output.getvalue()
         self.assertTrue(stdout.lstrip().startswith("{"), stdout)
@@ -254,7 +454,7 @@ class PromoteOutcomeTest(unittest.TestCase):
         good = self.source.with_name("tester-20261028-02.md")
         good.write_text("- 备份目录是 C:/example/backups\n", encoding="utf-8")
         with self._edit_after_review():
-            job = self._run_json(retry=False)
+            job = self._run_json(retry=False, new_event=True)
         self.assertEqual(job["status"], "partial")
         self.assertIs(job["rejected"], False)
         self.assertEqual(job["promoted"], 1)
@@ -355,9 +555,26 @@ class QueueSwitchTest(unittest.TestCase):
 
     def test_explicitly_enabled_queue_consumes_once(self):
         report = self._invoke()
-        self.consume.assert_called_once_with(self.vault, source="queue")
+        self.consume.assert_called_once_with(self.vault, source="queue", budget=2)
         self.extract.assert_called_once()
         self.assertEqual(report["queue"]["written"], 1)
+
+    def test_capture_precedes_same_day_promotion_and_missing_manifest_does_not_scan(self):
+        mark_schedule_run(self.vault, 'promote')
+        with patch.object(catchup.digest_mod, '_archive_files', side_effect=AssertionError('unapproved scan')):
+            report = self._invoke()
+        self.assertIsNone(report['coverage']['expected'])
+        self.assertEqual(report['jobs']['promote']['status'], 'ran')
+        self.assertTrue(report['jobs']['promote']['archived'])
+
+    def test_unconfirmed_candidate_does_not_wake_promotion_until_receipt_recovery(self):
+        mark_schedule_run(self.vault, 'promote')
+        with patch.object(catchup.digest_mod, 'record_audit', return_value=False):
+            first = self._invoke()
+        self.assertEqual(first['jobs']['promote']['status'], 'frozen')
+        self.promote.assert_not_called()
+        self.assertEqual(self._invoke()['jobs']['promote']['status'], 'ran')
+        self.extract.assert_called_once()
 
     def test_check_is_read_only_with_pending_queue(self):
         before = self._queue_state()
@@ -365,6 +582,8 @@ class QueueSwitchTest(unittest.TestCase):
         for selected in (self.enabled, self.disabled):
             with self.subTest(config=selected.name):
                 report = self._invoke("--check", "--config", str(selected))
+                self.assertEqual(report['effectiveMode'], 'check')
+                self.assertEqual(report['check']['scope'], 'due')
                 self.assertTrue(report["promote"] and report["forget"])
                 self.promote.assert_not_called()
                 self.forget.assert_not_called()
@@ -434,6 +653,14 @@ if __name__ == "__main__":
 
 
 class CatchupDriftTest(unittest.TestCase):
+    def test_same_day_retry_does_not_recheck_completed_source_versions(self):
+        self._seed(count=2)
+        with patch('unified_memory.app.maintain.drift_verify.chat_completion', side_effect=['支持', None, '支持']) as model:
+            first = catchup.run(self.vault, now=WEDNESDAY, config={})
+            second = catchup.run(self.vault, now=WEDNESDAY + dt.timedelta(hours=1), config={})
+            self.assertEqual((first['drift']['status'], second['drift']['status']), ('partial', 'ran'))
+            self.assertEqual(model.call_count, 3)
+
     """The daily drift job: stamp-gated, bounded, retry-on-transport."""
 
     def setUp(self):
@@ -490,6 +717,13 @@ class CatchupDriftTest(unittest.TestCase):
             report = catchup.run(self.vault, now=dt.datetime(2026, 11, 8, 9, 0))
         self.assertEqual(report["drift"]["status"], "skipped")
         llm.assert_not_called()
+        self.assertEqual(catchup.dispatch.snapshot(self.vault)["modelCalls"], {"drift": 0})
+
+    def test_snapshot_distinguishes_unknown_drift_cost_from_no_calls(self):
+        with patch.object(catchup, "verify_drift", side_effect=RuntimeError("interrupted")):
+            report = catchup.run(self.vault, now=dt.datetime(2026, 11, 8, 3, 0), config={})
+        self.assertEqual(report["drift"]["status"], "failed")
+        self.assertIsNone(catchup.dispatch.snapshot(self.vault)["modelCalls"]["drift"])
 
     def test_transport_failure_does_not_consume_the_day(self):
         self._seed(count=1)
@@ -500,6 +734,7 @@ class CatchupDriftTest(unittest.TestCase):
             report = catchup.run(self.vault, now=dt.datetime(2026, 11, 8, 3, 0))
         self.assertEqual(report["drift"]["status"], "partial")
         self.assertEqual(report["drift"]["llmErrors"], 1)
+        self.assertEqual(catchup.dispatch.snapshot(self.vault)["modelCalls"]["drift"], 1)
         self.assertNotEqual(read_schedule_state(self.vault).get("last_drift"), "2026-11-08")
         # The next catchup retries the same day.
         with patch(
@@ -518,3 +753,4 @@ class CatchupDriftTest(unittest.TestCase):
             report = catchup.run(self.vault, now=dt.datetime(2026, 11, 8, 3, 0))
         self.assertEqual(report["drift"]["checked"], catchup.DRIFT_DAILY_LIMIT)
         self.assertEqual(llm.call_count, catchup.DRIFT_DAILY_LIMIT)
+        self.assertEqual(catchup.dispatch.snapshot(self.vault)["modelCalls"]["drift"], llm.call_count)

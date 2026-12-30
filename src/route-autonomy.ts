@@ -1,0 +1,161 @@
+import { activityPage } from './activity-page.ts'
+import type { catchupObservation } from './catchup-boot.ts'
+import type { DoctorPayload } from './route-doctor.ts'
+import type { StatusSnapshot } from './status-snapshot.ts'
+import type { PluginConfig } from './types.ts'
+
+export const AUTONOMY_PATH = '/api/dsh-unified-agent-memory/autonomy'
+
+const INDEX_VERIFY_SECONDS = 24 * 60 * 60
+const impacts = new Map([
+  ['index', '索引与检索'], ['embeddings', '向量检索'], ['canonical', '正文质量'], ['inbox', '待处理提交'],
+  ['conflicts', '争议处理'], ['drift', '事实核验'], ['sync', '同步冲突'], ['classification', '事实分类'],
+  ['index-scope', '索引范围'], ['orphans', '索引保留'],
+])
+
+function indexCondition({ index, observation }: StatusSnapshot) {
+  if (!index) return 'unavailable'
+  if (index.missingFiles || index.staleFiles) return 'incomplete'
+  if (index.missingFiles === null || index.staleFiles === null) return 'coverage_unknown'
+  if (!observation) return 'verification_unknown'
+  if (index.verifiedAt === null) return index.empty ? 'empty' : 'verification_unknown'
+  const age = Date.parse(observation.generatedAt) / 1000 - index.verifiedAt
+  if (age < 0) return 'invalid_time'
+  return age >= INDEX_VERIFY_SECONDS ? 'verification_expired' : 'verified'
+}
+
+function indexAnomalies({ index }: StatusSnapshot) {
+  const findings = []
+  if (index?.missingFiles) findings.push({ code: 'index-missing-files', impact: 'incomplete_retrieval' })
+  if (index?.staleFiles) findings.push({ code: 'index-stale-files', impact: 'stale_retrieval' })
+  if (index?.fts5 === false) findings.push({ code: 'fts5-unavailable', impact: 'full_text_unavailable' })
+  return findings.length
+    ? findings.map(finding => ({ ...finding, since: null, action: null, verdict: null }))
+    : null
+}
+
+export function buildAutonomyPayload(
+  snapshot: StatusSnapshot,
+  configuredMode: PluginConfig['catchupMode'],
+  request: { scope: string; url?: string },
+  runtime: ReturnType<typeof catchupObservation> = null,
+  doctor: DoctorPayload | null = null,
+) {
+  const { source, observation, index } = snapshot
+  const evidence = source === 'status' ? observation?.coverage : null
+  const coverage = !evidence ? null : !evidence.complete ? '仅覆盖已接入来源／全局覆盖未知'
+    : evidence.expected === 0 ? '本期无适用项'
+      : `${evidence.from} 至 ${evidence.to}：已闭环 ${evidence.closed}/${evidence.expected} 个来源版本`
+  const live = source === 'status' || source === 'index_unavailable' ? runtime : null
+  const saved = doctor?.ok && !doctor.stale && (source === 'status' || source === 'index_unavailable') ? doctor.patrol : null
+  const patrol = saved && (!live?.check || (live.check.scope === 'patrol' && live.check.runId === saved.runId
+    && Date.parse(live.check.finishedAt) === Date.parse(saved.finishedAt) && live.check.result === saved.result)) ? saved : null
+  const check = live?.check ?? patrol
+  const verdict = check?.result === 'failed' ? '检查失败' : check?.result === 'partial' ? '检查部分完成'
+    : check?.result === 'complete' ? '检查通过' : null
+  const condition = indexCondition(snapshot)
+  const effective = condition === 'verified' || condition === 'empty'
+    ? observation?.active ?? null : null
+  const inventory = snapshot.inventory
+  const comparable = !!inventory?.comparable && effective !== null && inventory.effectiveFacts !== null
+    && inventory.effectiveFacts <= effective
+  const health = inventory ? { ...inventory, effective, comparable, effectiveFacts: comparable ? inventory.effectiveFacts : null }
+    : { effective, isolated: null, disputed: null, dormant: null, oldestBacklogHours: null }
+  const page = observation?.activity ? activityPage(observation.activity, request.scope, request.url) : null
+  const activity = page?.activity ?? null
+  const signals = indexAnomalies(snapshot)
+  const fromPatrol = patrol && (patrol.incidents.length > 0 || (!signals && patrol.result === 'complete'))
+  const anomalies = fromPatrol ? patrol.incidents.map(entry => ({ ...entry, impact: impacts.get(entry.scope) ?? null })) : signals
+  const unknown: Record<string, string> = {
+    'system.inspectionModelCalls': 'inspection_model_calls_unknown',
+    'health.isolated': 'not_reported',
+    'health.disputed': 'not_reported',
+    'health.dormant': 'not_reported',
+    'health.oldestBacklogHours': 'queue_times_unavailable',
+    recall: 'no_attributed_recall_window',
+    'recall.degraded': 'vector_degradation_unknown',
+    'recall.feedbackCoverage': 'feedback_coverage_unknown',
+  }
+  if (!evidence?.complete) unknown['system.coverage'] = 'capture_coverage_unknown'
+  if (!observation) unknown.generatedAt = unknown.batchId = 'no_index_snapshot'
+  if (!live) unknown.system = 'runtime_not_reported'
+  if (!check) unknown['system.lastCheckAt'] = unknown['system.lastCheckResult'] = 'no_finished_check'
+  if (!observation?.activityCoveredSince) unknown.activityCoveredSince = 'continuous_range_unavailable'
+  if (!observation?.lastChangeAt) unknown.lastChangeAt = 'committed_change_unknown'
+  if (!activity) unknown.activity = page?.activityPage.gap ? 'cursor_gap' : 'audit_unavailable'
+  else if (activity.length) {
+    if (activity.some(event => event.id === null)) unknown['activity[].id'] = 'invalid_audit_id'
+    if (activity.some(event => !event.batchId)) unknown['activity[].batchId'] = 'execution_batch_unavailable'
+    if (activity.some(event => event.reason === null)) unknown['activity[].reason'] = 'reason_unavailable'
+    if (activity.some(event => !event.at)) unknown['activity[].at'] = 'invalid_audit_time'
+  }
+  if (!fromPatrol) unknown.anomalies = signals ? 'index_signals_only' : doctor?.reason ?? 'no_matching_patrol'
+  if (anomalies?.some(item => !item.since)) unknown['anomalies[].since'] = 'no_incident_history'
+  if (anomalies?.some(item => !item.action)) unknown['anomalies[].action'] = 'no_linked_receipt'
+  if (anomalies?.some(item => !item.verdict)) unknown['anomalies[].verdict'] = 'no_linked_receipt'
+  if (effective === null) unknown['health.effective'] = observation?.active == null ? 'active_count_unavailable' : condition
+  for (const key of ['isolated', 'disputed', 'dormant'] as const) {
+    if (health[key] !== null) delete unknown[`health.${key}`]
+    else if (inventory) unknown[`health.${key}`] = 'incomplete_fact_mapping'
+  }
+  if (inventory && inventory.backlogState !== 'unknown') delete unknown['health.oldestBacklogHours']
+  if (!comparable) unknown['health.effectiveFacts'] = 'incomparable_inventory'
+  const recall = source === 'status' && configuredMode === 'write' ? snapshot.recall : null
+  if (recall) {
+    delete unknown.recall
+    if (recall.injected === null) unknown['recall.injected'] = 'host_receipt_unavailable'
+    if (recall.adopted === null) unknown['recall.adopted'] = 'adoption_unconfirmed'
+    if (recall.feedbackCoverage !== null) delete unknown['recall.feedbackCoverage']
+    if (!recall.bySource) unknown['recall.bySource'] = 'source_attribution_unavailable'
+    if (recall.degraded !== null) delete unknown['recall.degraded']
+    else unknown['recall.degraded'] = recall.initiated ? 'incomplete_recall_observation' : 'no_applicable_requests'
+  }
+  return {
+    ok: source !== 'invalid_snapshot' && source !== 'read_failed' && source !== 'scope_changed',
+    generatedAt: observation?.generatedAt ?? null,
+    batchId: observation?.batchId ?? null,
+    activityCoveredSince: observation?.activityCoveredSince ?? null,
+    lastChangeAt: observation?.lastChangeAt ?? null,
+    system: {
+      mode: live?.mode ?? null,
+      state: source === 'unconfigured' ? 'unconfigured' : live?.state ?? null,
+      doing: live?.doing ?? null,
+      lastDoing: live?.lastDoing ?? null,
+      reason: source === 'unconfigured' || source === 'vault_missing' ? source : live?.reason ?? patrol?.reason ?? null,
+      runtimeSource: live?.source ?? null,
+      startedAt: live?.startedAt ?? null,
+      finishedAt: live?.finishedAt ?? null,
+      heartbeatAt: live?.heartbeatAt ?? null,
+      lastCheckId: check?.runId ?? null,
+      lastCheckAt: check?.finishedAt ?? null,
+      lastCheckResult: verdict && check?.scope === 'due' ? `仅核对到期任务：${verdict}` : verdict,
+      nextDueAt: live?.nextDueAt ?? null,
+      taskDueAt: live?.taskDueAt ?? null,
+      coverage,
+      ...(evidence ? { coverageEvidence: evidence } : {}),
+      inspectionModelCalls: null,
+      configuredMode,
+    },
+    activity,
+    activityPage: page?.activityPage ?? null,
+    anomalies,
+    anomalyCheckId: fromPatrol ? patrol.runId : null,
+    health,
+    recall: recall ?? { initiated: null, injected: null, degraded: null, adopted: null, feedbackCoverage: null },
+    sources: {
+      anomalies: fromPatrol ? 'doctor_patrol' : signals ? 'index_signals' : null,
+      status: source,
+      snapshot: observation ? 'index_read_transaction' : null,
+      audit: page ? 'recent_local_records' : null,
+      effective: effective === null ? null : 'index_active_rows',
+      inventoryVersion: inventory?.inventory.version ?? null,
+      inventoryScope: inventory?.inventory.scopeId ?? null,
+      inventoryIndexVersion: observation?.indexVersion ?? null,
+      recallScope: recall?.window.scopeId ?? null,
+      recallIndexVersion: recall?.window.indexVersion ?? null,
+      indexCondition: condition,
+      indexVerifiedAt: index?.verifiedAt ?? null,
+    },
+    unknown,
+  }
+}

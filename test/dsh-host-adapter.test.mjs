@@ -69,6 +69,7 @@ test('runs against an isolated home that names no vault', () => {
 /** Every exact HTTP route the host half registers, in registration order. */
 const ROUTE_PATHS = [
   '/api/dsh-unified-agent-memory/status',
+  '/api/dsh-unified-agent-memory/autonomy',
   '/api/dsh-unified-agent-memory/search',
   '/api/dsh-unified-agent-memory/preview',
   '/api/dsh-unified-agent-memory/note',
@@ -76,19 +77,12 @@ const ROUTE_PATHS = [
   // submission inbox and answers `outside-inbox` for a canonical note, so the
   // two name spaces need two routes.
   '/api/dsh-unified-agent-memory/doc',
-  // The two answers to the 待确认 queue. `/accept` promotes ONE submission
-  // (the yes the queue used to lack); `/decide` rules on ONE conflict — 取代 /
-  // 保留旧 / 共存. Both are per-row on purpose: the vault-wide `--apply` behind
-  // a per-row button would decide the other rows too while looking like it
-  // decided one.
   '/api/dsh-unified-agent-memory/accept',
   '/api/dsh-unified-agent-memory/decide',
   '/api/dsh-unified-agent-memory/dismiss',
   '/api/dsh-unified-agent-memory/stats',
   // The core's own issue list, behind the health pane's verdict.
   '/api/dsh-unified-agent-memory/doctor',
-  // The host-backed settings form reads effective values and writes overrides
-  // through the host config editor; it is registered after the read-only panel routes.
   '/api/dsh-unified-agent-memory/settings',
   // The sidebar badge's install. The only route that mutates the PROFILE rather
   // than the vault: it hands the version to the host's plugin manager, so this
@@ -198,6 +192,51 @@ test('registers every exact HTTP route for the browser half', () => {
 })
 
 // ── Degraded mode ───────────────────────────────────────────────────
+
+test('the built plugin rejects retired writes and never runs a check for missing snapshots', async () => {
+  const { ctx, routeList } = makeContext()
+  plugin.apply(ctx, { vaultPath: fixtureVault })
+  const before = isolation.spawns.length
+  for (const action of ['accept', 'dismiss', 'decide', 'doctor', 'doctor']) {
+    const route = routeList.find(item => item.path.endsWith(`/${action}`))
+    const reading = action === 'doctor'
+    const result = {}
+    await route.handler({
+      method: reading ? 'GET' : 'POST', socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'localhost' },
+      on() { assert.fail('retired route read the body') },
+    }, {
+      writeHead(code) { result.code = code },
+      end(body) { result.body = JSON.parse(body) },
+    })
+    assert.equal(result.code, reading ? 200 : 405)
+    assert.equal(result.body.ok, false)
+    assert.equal(reading ? result.body.status : result.body.reason, reading ? 'unavailable' : 'read-only')
+  }
+  assert.equal(isolation.spawns.length, before)
+})
+
+test('the built plugin keeps settings readable but rejects writes without a settings service', async () => {
+  const { ctx, routeList } = makeContext()
+  const warnings = []
+  ctx.logger = { warn: (message) => warnings.push(message) }
+  plugin.apply(ctx, { recallLimit: 8 })
+  const route = routeList.find((item) => item.path.endsWith('/settings'))
+  const request = async (method) => {
+    const result = {}
+    await route.handler({ method, socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'localhost' } }, {
+      writeHead(code) { result.code = code },
+      end(body) { result.body = JSON.parse(body) },
+    })
+    return result
+  }
+  const put = await request('PUT')
+  assert.equal(put.code, 405)
+  assert.match(put.body.error, /已迁移/)
+  const get = await request('GET')
+  assert.equal(get.code, 200)
+  assert.equal(get.body.fields.find((field) => field.key === 'recallLimit').value, 8)
+  assert.equal(warnings.length, 1)
+})
 
 test('answers with a setup guide instead of failing when no vault is configured', () => {
   // Run in a child process with a scrubbed HOME so the core-config fallback

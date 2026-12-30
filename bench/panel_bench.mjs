@@ -12,13 +12,14 @@
  *   - cache TTL expiry + 8 concurrent /status requests for one vault
  *   - sequential cache hits within the TTL
  *   - switching vaults (cache must be keyed per config, not one global slot)
- *   - /dismiss write followed by /status refresh (write invalidates cache)
+ *   - retired /dismiss leaves the inbox and cached /status unchanged
  *   - core failure + concurrent failure + retry after recovery
  *
  * Every scenario produces >= 30 raw samples by default. Output is a JSON
  * report; no threshold is applied here.
  */
 import { build } from 'esbuild'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -227,7 +228,7 @@ async function main() {
   Date.now = () => realNow() + clockOffset
   try {
     mkdirSync(join(root, 'profile'), { recursive: true })
-    const python = process.env.UNIFIED_MEMORY_PYTHON || 'python'
+    const python = process.env.UNIFIED_MEMORY_PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
     const corePath = join(REPO, 'core')
     const vaultA = makeVault(join(root, 'vault-a'), {
       '常用路径与环境.md': ['同步端口为 9443', '生产服务器地址是 203.0.113.10'],
@@ -235,9 +236,14 @@ async function main() {
     const vaultB = makeVault(join(root, 'vault-b'), {
       '我的偏好摘要.md': ['偏好简短回答', '偏好中文输出', '不喜欢术语堆砌'],
     })
-    const vaultC = makeVault(join(root, 'vault-c'), {
-      '写后刷新测试.md': ['写后刷新事实端口为 9555'],
-    })
+    const submission = { name: 'bench_pending.md', body: '- pending submission\n' }
+    const vaultC = makeVault(join(root, 'vault-c'), {}, [submission])
+    process.env.UNIFIED_MEMORY_INDEX_DB = join(root, 'index.db')
+    for (const vault of [vaultA, vaultB, vaultC]) {
+      execFileSync(python, ['-B', '-m', 'unified_memory.memory', 'status', '--json'], {
+        env: { ...process.env, PYTHONPATH: corePath, UNIFIED_MEMORY_VAULT: vault }, stdio: 'ignore',
+      })
+    }
     const flaky = makeFlakyCore(join(root, 'flaky-core'))
     const plugin = await bundleEntry(root)
     plugin._resetStatsCacheForTesting()
@@ -333,41 +339,32 @@ async function main() {
       withinTtlWrong.push((matches(rB, truthB) ? 0 : 1) + (matches(rA, truthA) ? 0 : 1))
     }
 
-    // ---- 3. Write route refreshes /status without waiting for the TTL ----
     plugin._resetStatsCacheForTesting()
     const routesC = boot(plugin, cfgC)
     const statusC = routesC.get(STATUS_PATH)
     const dismissC = routesC.get(DISMISS_PATH)
     const inboxDir = join(vaultC, '50-Agent-Context', 'Agent提交区')
-    const writeMs = []
-    const writeBeforePending = []
-    const writeAfterPending = []
-    const writeAfterSpawns = []
-    const writeDismissOk = []
-    const writeRefreshed = []
+    const refusalMs = []
+    const refusalSpawns = []
+    const preserved = []
     for (let i = 0; i < samples; i += 1) {
       clockOffset += 31_000
-      const name = `bench_write_${String(i).padStart(2, '0')}.md`
-      writeFileSync(join(inboxDir, name), `- 写后刷新新增事实 ${i}\n`, 'utf8')
-      spawnLog.length = 0
       const before = await callRoute(statusC)
-      writeBeforePending.push(before.json?.stats?.pending ?? null)
+      spawnLog.length = 0
+      const start = performance.now()
       const dismissed = await callRoute(dismissC, {
         method: 'POST',
         url: DISMISS_PATH,
         headers: { origin: `http://${LOCAL_HOST}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name: submission.name }),
       })
-      writeDismissOk.push(dismissed.json?.ok === true)
-      spawnLog.length = 0
-      const t0 = performance.now()
       const after = await callRoute(statusC)
-      writeMs.push(round(performance.now() - t0))
-      writeAfterSpawns.push(spawnLog.length)
-      const pendingAfter = after.json?.stats?.pending ?? null
-      writeAfterPending.push(pendingAfter)
-      writeRefreshed.push(
-        before.json?.stats?.pending === 1 && after.code === 200 && pendingAfter === 0,
+      refusalMs.push(round(performance.now() - start))
+      refusalSpawns.push(spawnLog.length)
+      preserved.push(
+        dismissed.code === 405 && dismissed.json?.ok === false && spawnLog.length === 0
+          && before.json?.stats?.pending === 1 && after.code === 200 && after.json?.stats?.pending === 1
+          && readFileSync(join(inboxDir, submission.name), 'utf8') === submission.body,
       )
     }
 
@@ -445,14 +442,11 @@ async function main() {
           summary: summary(withinTtlMs),
         },
       },
-      write_after_refresh: {
-        samples_ms: writeMs,
-        before_pending: writeBeforePending,
-        after_pending: writeAfterPending,
-        status_after_spawns: writeAfterSpawns,
-        dismiss_ok: writeDismissOk,
-        refreshed: writeRefreshed,
-        summary: summary(writeMs),
+      retired_write: {
+        samples_ms: refusalMs,
+        spawns: refusalSpawns,
+        preserved,
+        summary: summary(refusalMs),
       },
       failure_retry: {
         fail_ms: failMs,
@@ -488,10 +482,9 @@ async function main() {
         within_ttl_wrong_stats: withinTtlWrong.reduce((a, b) => a + b, 0),
         within_ttl_max_spawns: Math.max(...withinTtlSpawns),
       },
-      write_after_refresh: {
-        refreshed_count: writeRefreshed.filter(Boolean).length,
-        after_spawns_min: Math.min(...writeAfterSpawns),
-        after_spawns_max: Math.max(...writeAfterSpawns),
+      retired_write: {
+        preserved_count: preserved.filter(Boolean).length,
+        max_spawns: Math.max(...refusalSpawns),
       },
       failure_retry: {
         fail_spawns_min: Math.min(...failSpawns),

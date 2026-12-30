@@ -13,6 +13,7 @@ import os
 import stat
 import sys
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import ctypes
@@ -35,6 +36,7 @@ from .journal import write_commit as _journal_write_commit
 from .journal import write_intent as _journal_write_intent
 from .errors import VaultMissing
 from .lock import file_lock
+from . import write_guard
 
 
 def canonical_dir(vault: Path) -> Path:
@@ -155,7 +157,7 @@ def ensure_vault(vault: Path) -> None:
         )
 
 
-def atomic_write(path: Path, text: str) -> None:
+def atomic_write(path: Path, text: str, *, expected: bytes | None = None) -> None:
     """Write via temp file + rename so concurrent readers never see partial content.
 
     The temp file is flushed and fsynced before the rename (batch B): without
@@ -169,6 +171,8 @@ def atomic_write(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        if expected is not None and (path.is_symlink() or path.read_bytes() != expected):
+            raise RuntimeError('target changed before replacement')
         os.replace(tmp, path)
     except BaseException:
         # A failed replace (read-only target, locked file) must not leave a
@@ -473,7 +477,8 @@ def _apply_locked(vault: Path, changeset):
     # read would be guessing.
     for _ in range(2):
         before = _journal_snapshot(changeset)
-        if all(change.matches_snapshot(before[change.doc]) for change in changeset.changes):
+        if ((changeset.validate is None or changeset.validate())
+                and all(change.matches_snapshot(before[change.doc]) for change in changeset.changes)):
             break
         if changeset.replan is None:
             raise RuntimeError(
@@ -489,12 +494,30 @@ def _apply_locked(vault: Path, changeset):
     changed = [c for c in changeset.changes if c.after_text != c.before_text]
     if not changed:
         return changeset
-    seq = _journal_write_intent(vault, changeset, before=before)
     for change in changed:
-        if change.op == "backup_doc":
-            change.doc.parent.mkdir(parents=True, exist_ok=True)
-        elif change.op != "rewrite_doc":
-            raise ValueError(f"unknown change op {change.op!r}")
-        atomic_write(change.doc, change.after_text)
+        write_guard.check_document(vault, change.doc)
+    recovery = None
+    if changeset.prepare_snapshot is not None:
+        recovery = changeset.prepare_snapshot()
+        changed = [change for change in changed if change.op != 'backup_doc']
+        if (not recovery or not changed or not changeset.validate or not changeset.validate()
+                or any(before[change.doc] != change.before_text for change in changed)):
+            raise RuntimeError('maintenance scope changed before intent')
+    if any(change.op != 'rewrite_doc' for change in changed):
+        raise ValueError('unsupported change without verified snapshot')
+    plan = replace(changeset, changes=tuple(changed)) if recovery else changeset
+    seq = _journal_write_intent(vault, plan, before=before, recovery=recovery)
+    for change in changed:
+        write_guard.check_document(vault, change.doc)
+        if change.doc.resolve() != vault.resolve() / change.doc.relative_to(vault):
+            raise RuntimeError('target path changed before replacement')
+        original = before[change.doc]
+        if original is None:
+            if not atomic_create(change.doc, change.after_text):
+                raise RuntimeError('target appeared before publication')
+        else:
+            atomic_write(change.doc, change.after_text, expected=original.encode('utf-8'))
+    if any(change.doc.read_bytes() != change.after_text.encode('utf-8') for change in changed):
+        raise OSError('target verification failed before commit')
     _journal_write_commit(vault, seq)
     return changeset

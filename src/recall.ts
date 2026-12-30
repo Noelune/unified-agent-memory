@@ -51,6 +51,8 @@
  * @module src/recall
  */
 
+import { createHash, randomUUID } from 'node:crypto'
+import { snapshotPaths } from './snapshot-paths.ts'
 import type { PluginConfig } from './types.ts'
 import { buildSearchArgv, encodeUntrusted, runCore } from './utils.ts'
 
@@ -296,9 +298,68 @@ export function disciplineInstructions(producer: string): string {
 // ── Hook ─────────────────────────────────────────────────────────────
 
 /** Shape of the hook dependencies; swapped out in tests. */
+export interface RecallTrace {
+  scopeId: string
+  agentId: string
+  requestId: string
+  startedAt: string
+}
+
+type Delivery = 'blocked' | 'offered' | 'confirmed' | 'rejected' | 'search_failed' | 'recheck_failed' | 'host_failed'
+type HostFeedback = { adopted?: boolean; injectedSources?: ('canonical' | 'knowledge')[] }
+
+function hostFeedback(receipt: Record<string, unknown>): HostFeedback | undefined {
+  const categories = Array.isArray(receipt.injectedSources)
+    ? [...new Set(receipt.injectedSources.filter((item): item is 'canonical' | 'knowledge' =>
+      item === 'canonical' || item === 'knowledge'))] : []
+  if (!categories.length && typeof receipt.adopted !== 'boolean') return
+  return { ...(typeof receipt.adopted === 'boolean' ? { adopted: receipt.adopted } : {}),
+    ...(categories.length ? { injectedSources: categories } : {}) }
+}
+
+const observers = new WeakMap<PluginConfig, { since: number; pending: number }>()
+const anonymousRequests = new WeakMap<object, string>()
+
+export function resetRecallObservation(cfg: PluginConfig) {
+  if (observers.has(cfg)) observers.set(cfg, { since: Date.now(), pending: 0 })
+}
+
+export function recallObservedSince(cfg: PluginConfig) {
+  const observer = observers.get(cfg)
+  return observer && !observer.pending && cfg.recall !== 'off' && cfg.catchupMode === 'write'
+    ? new Date(observer.since).toISOString() : ''
+}
+
+function traceFor(cfg: PluginConfig, payload: PreStepPayload, messages: unknown[], started: number): RecallTrace | undefined {
+  if (cfg.catchupMode !== 'write' || !cfg.vaultPath) return
+  try {
+    const scopeId = snapshotPaths(cfg.vaultPath).vaultId
+    const message = [...messages].reverse().find(item => extractUserText(item)) as { id?: string }
+    let request = payload.turnId || payload.requestId || message.id
+    if (!request) {
+      request = anonymousRequests.get(message) ?? randomUUID()
+      anonymousRequests.set(message, request)
+      resetRecallObservation(cfg)
+    }
+    const digest = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+    const agentId = digest(scopeId, payload.agentId || cfg.agentName)
+    return { scopeId, agentId, requestId: digest(agentId, payload.sessionId ?? '', request),
+      startedAt: new Date(started).toISOString() }
+  } catch {
+    resetRecallObservation(cfg)
+    return
+  }
+}
+
+function observationEnv(trace?: RecallTrace) {
+  return { UNIFIED_MEMORY_RECALL_MODE: trace ? 'write' : '', UNIFIED_MEMORY_RECALL_TRACE: trace ? JSON.stringify(trace) : '' }
+}
+
 export interface RecallDeps {
   /** Run one search and return the raw core stdout ('' when it failed). */
-  search: (query: string, limit: number, signal?: AbortSignal) => Promise<string>
+  search: (query: string, limit: number, signal?: AbortSignal, trace?: RecallTrace) => Promise<string>
+  recheck?: (proposal: string, signal?: AbortSignal, trace?: RecallTrace) => Promise<string>
+  receipt?: (trace: RecallTrace, stage: Delivery, feedback?: HostFeedback) => Promise<boolean>
   /** Log a degradation. Never throws. */
   warn: (reason: string) => void
   /** Plugin package name, used for the producer-owned source kind. */
@@ -313,6 +374,10 @@ export interface RecallDeps {
 /** Shape of the `agent/pre-step` payload this module reads. */
 export interface PreStepPayload {
   step?: number
+  agentId?: string
+  sessionId?: string
+  turnId?: string
+  requestId?: string
   messages?: unknown
   signal?: AbortSignal
 }
@@ -370,7 +435,44 @@ export function previousRecallShortIds(messages: unknown): string[] {
  */
 export function makeRecallHandler(cfg: PluginConfig, deps: RecallDeps) {
   return async function recallHook(payload: PreStepPayload, next?: () => unknown): Promise<unknown> {
-    const advance = () => (typeof next === 'function' ? next() : undefined)
+    const vault = cfg.vaultPath
+    let trace: RecallTrace | undefined
+    let observer: ReturnType<typeof observers.get>
+    let stage: Delivery = 'search_failed'
+    let messageId: string | undefined
+    let feedback: HostFeedback | undefined
+    const advance = async () => {
+      try {
+        const result = typeof next === 'function' ? await next() : undefined
+        if (messageId && trace) {
+          const receipt = (result as { recallReceipt?: Record<string, unknown> } | null)?.recallReceipt
+          if (receipt?.messageId === messageId && typeof receipt.injected === 'boolean'
+            && (receipt.scopeId === undefined || receipt.scopeId === trace.scopeId)
+            && (receipt.agentId === undefined || receipt.agentId === trace.agentId || receipt.agentId === (payload.agentId || cfg.agentName))
+            && (receipt.requestId === undefined || receipt.requestId === trace.requestId || receipt.requestId === payload.requestId)
+            && (receipt.turnId === undefined || receipt.turnId === payload.turnId)
+            && (receipt.sessionId === undefined || receipt.sessionId === payload.sessionId)) {
+            stage = receipt.injected ? 'confirmed' : 'rejected'
+            if (receipt.injected) feedback = hostFeedback(receipt)
+          }
+        }
+        return result
+      } catch (error) {
+        if (messageId) stage = 'host_failed'
+        throw error
+      } finally {
+        if (trace && deps.receipt) {
+          try {
+            if (cfg.vaultPath !== vault || cfg.catchupMode !== 'write' || cfg.recall === 'off'
+              || !await deps.receipt(trace, stage, feedback)) resetRecallObservation(cfg)
+          } catch {
+            resetRecallObservation(cfg)
+          } finally {
+            if (observer) observer.pending--
+          }
+        }
+      }
+    }
     try {
       // Only turn start. Later steps see the messages this one injected.
       if (payload?.step !== 1) return advance()
@@ -378,7 +480,6 @@ export function makeRecallHandler(cfg: PluginConfig, deps: RecallDeps) {
       // Nothing is configured yet: the tools answer with the setup guide, and a
       // recall attempt would spawn a doomed subprocess on every single turn.
       if (!cfg.vaultPath) return advance()
-
       const messages = payload.messages
       if (!Array.isArray(messages) || messages.length === 0) return advance()
       const query = latestUserText(messages)
@@ -408,10 +509,34 @@ export function makeRecallHandler(cfg: PluginConfig, deps: RecallDeps) {
         (m) => (m as { source?: { form?: unknown } } | null)?.source?.form === INSTRUCTIONS_FORM,
       )
 
-      const stdout = await deps.search(query.slice(0, QUERY_CAP), cfg.recallLimit, payload.signal)
+      const started = Date.now()
+      const stillCurrent = () => cfg.vaultPath === vault && !payload.signal?.aborted &&
+        Date.now() >= started && Date.now() - started < cfg.recallTimeoutMs
+      if (cfg.vaultPath !== vault || payload.signal?.aborted) {
+        deps.warn('recall skipped: vault changed')
+        return advance()
+      }
+      if (deps.receipt) {
+        trace = traceFor(cfg, payload, messages, started)
+        observer = observers.get(cfg)
+        if (trace && observer) observer.pending++
+      }
+      const proposal = await deps.search(query.slice(0, QUERY_CAP), cfg.recallLimit, payload.signal, trace)
+      if (proposal) stage = 'blocked'
+      if (!stillCurrent() || (proposal && !deps.recheck)) {
+        deps.warn('recall skipped: stale or unverifiable result')
+        return advance()
+      }
+      if (proposal) stage = 'recheck_failed'
+      const stdout = proposal && deps.recheck ? await deps.recheck(proposal, payload.signal, trace) : ''
+      if (proposal) stage = 'blocked'
+      if (!stillCurrent()) {
+        deps.warn('recall skipped: vault changed or result expired')
+        return advance()
+      }
       const recalled = buildRecallText(compressRecall(stdout, cfg.recallMaxChars), query)
 
-      const injected: unknown[] = []
+      const injected: ReturnType<typeof createInjectedMessage>[] = []
       if (recalled !== '') {
         injected.push(createInjectedMessage(RECALL_FORM, recalled, deps.producer))
       }
@@ -429,6 +554,10 @@ export function makeRecallHandler(cfg: PluginConfig, deps: RecallDeps) {
         return advance()
       }
       messages.splice(0, 0, ...injected)
+      if (recalled !== '') {
+        messageId = injected[0].id
+        stage = 'offered'
+      }
       return advance()
     } catch (error) {
       // A recall bug must never take the turn down with it.
@@ -449,20 +578,49 @@ export function defaultRecallDeps(cfg: PluginConfig, producer: string, warn: (re
   return {
     producer,
     warn,
-    async search(query, limit, signal) {
+    async search(query, limit, signal, trace) {
       const result = await runCore(
         cfg,
-        buildSearchArgv(query, { limit, hybrid: true }),
-        { timeoutMs: cfg.recallTimeoutMs, signal },
+        ['search', '--recall', 'prepare', ...buildSearchArgv(query, { limit, hybrid: true }).slice(1)],
+        { timeoutMs: cfg.recallTimeoutMs, signal, env: observationEnv(trace) },
       )
       if (!result.ok) {
         // `kind` distinguishes "python is not installed" from "the index is
         // broken" from "it took too long", which is the difference between a
         // one-line fix and an afternoon.
-        warn(`search failed (${result.kind ?? 'error'}): ${result.error ?? 'no detail'}`)
+        warn(`search failed (${result.kind ?? 'error'})`)
         return ''
       }
       return result.output
+    },
+    async recheck(proposal, signal, trace) {
+      let request
+      try {
+        request = JSON.parse(proposal)
+      } catch {
+        throw new Error('unverifiable recall response')
+      }
+      const age = Date.now() - request?.issued
+      if (trace && request?.observed !== true) resetRecallObservation(cfg)
+      if (!Number.isSafeInteger(request?.issued) || age < 0 || age >= cfg.recallTimeoutMs ||
+          !Array.isArray(request.items) || request.items.length > cfg.recallLimit ||
+          !request.items.every((pair: unknown) => Array.isArray(pair) && pair.length === 2 &&
+            pair.every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))) {
+        throw new Error('invalid or expired recall proposal')
+      }
+      if (!request.items.length) return ''
+      const result = await runCore(cfg, ['search', '--hybrid', '--recall', 'recheck', '--', proposal],
+        { timeoutMs: cfg.recallTimeoutMs - age, signal, env: observationEnv(trace) })
+      if (!result.ok || Date.now() - request.issued >= cfg.recallTimeoutMs) {
+        throw new Error('recall recheck failed or expired')
+      }
+      return result.output
+    },
+    async receipt(trace, stage, feedback) {
+      const result = await runCore(cfg, ['search', '--hybrid', '--recall', 'receipt', '--', stage],
+        { timeoutMs: Math.min(2000, cfg.recallTimeoutMs), env: { ...observationEnv(trace),
+          UNIFIED_MEMORY_RECALL_FEEDBACK: stage === 'confirmed' && feedback ? JSON.stringify(feedback) : '' } })
+      return result.ok
     },
     async markUsed(shorts) {
       // Fire-and-forget by contract: a failed citation report must never
@@ -503,4 +661,5 @@ export function installRecall(
   }
   const resolved: RecallDeps = { ...defaultRecallDeps(cfg, producer, warn), ...deps, producer }
   ctx.on('agent/pre-step', makeRecallHandler(cfg, resolved))
+  observers.set(cfg, { since: Date.now(), pending: 0 })
 }

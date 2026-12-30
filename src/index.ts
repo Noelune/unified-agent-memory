@@ -58,32 +58,34 @@ import type { Context } from '@deepseek-ai/cordis'
 import { profileNameOf, resolveConfig, runCore } from './utils.ts'
 import { registerAll } from './tools.ts'
 import type { ApprovalLike } from './tools.ts'
-import { installRecall } from './recall.ts'
+import { installRecall, recallObservedSince, resetRecallObservation } from './recall.ts'
 import { startUpdateWatch, getUpdateInfo, readInstalledVersion } from './updater.ts'
 import { buildStatusPayload } from './status-payload.ts'
+import { createHash } from 'node:crypto'
+import { readStatusSnapshot, unavailableSnapshot } from './status-snapshot.ts'
+import type { StatusSnapshot } from './status-snapshot.ts'
+import { AUTONOMY_PATH, buildAutonomyPayload } from './route-autonomy.ts'
 import { ONBOARDING_SCOPE, consentSatisfied, readOnboardingState } from './onboarding.ts'
 import { guard, guardWrite, queryParam, readBody, sendJson } from './routes.ts'
 import type { RouteReq, RouteRes } from './routes.ts'
-import { SEARCH_PATH, clampSearchLimit, handleSearch } from './route-search.ts'
+import { SEARCH_PATH, clampSearchLimit, handleSearch, unavailableSearch } from './route-search.ts'
 import {
   NOTE_PATH, PREVIEW_PATH, PREVIEW_VIEWS, clampPreviewLimit, handleNote, handlePreview,
 } from './route-preview.ts'
 import { DOC_PATH, handleDoc } from './route-doc.ts'
-import { DOCTOR_PATH, handleDoctor } from './route-doctor.ts'
-import { ACCEPT_PATH, handleAccept, parseAcceptBody } from './route-accept.ts'
-import { DECIDE_PATH, handleDecide, parseDecideBody } from './route-decide.ts'
-import { DISMISS_PATH, handleDismiss, parseDismissBody } from './route-dismiss.ts'
+import { DOCTOR_PATH, createDoctorReader } from './route-doctor.ts'
+import { ACCEPT_PATH } from './route-accept.ts'
+import { DECIDE_PATH } from './route-decide.ts'
+import { DISMISS_PATH } from './route-dismiss.ts'
 import { STATS_PATH, buildStatsArgs, shapeStatsResult } from './route-stats.ts'
 import { UPDATE_PATH, applyUpdate } from './route-update.ts'
 import type { PluginManagerLike } from './route-update.ts'
-import {
-  SETTINGS_PATH, buildSettingsPayload, prepareSettingsPatch,
-} from './route-settings.ts'
+import { SETTINGS_MIGRATED, SETTINGS_PATH, buildSettingsPayload, resolveSettingsLayers } from './route-settings.ts'
+import { Config, NS, installSettingsSection, validate } from './settings-namespace.ts'
 import { startUpgradeReconcile, upgradeInfo } from './upgrade-boot.ts'
-import { catchupState, startMemoryCatchup } from './catchup-boot.ts'
+import { catchupObservation, catchupState, refreshCatchupScope, startMemoryCatchup, stopMemoryCatchup } from './catchup-boot.ts'
 import type { PluginConfig } from './types.ts'
-import type { StatusStats } from './status-payload.ts'
-export const name = 'dsh-unified-agent-memory'
+export const name = NS
 
 /**
  * Required Cordis services — ONLY `tools`.
@@ -141,18 +143,6 @@ interface StatusRoute {
   auth?: 'anonymous' | 'required' | 'deny'
 }
 
-interface ConfigEditorLike {
-  edit(
-    entry: unknown,
-    change: (current: Record<string, unknown>) => Record<string, unknown>,
-  ): Promise<unknown>
-}
-
-interface ConfigEditorContextLike {
-  get?: (name: string) => unknown
-  fiber?: { entry?: unknown }
-}
-
 // ── Read-only stats ─────────────────────────────────────────────────
 
 /**
@@ -163,11 +153,11 @@ interface ConfigEditorContextLike {
  */
 const STATS_TTL_MS = 30_000
 
-interface StatsCacheEntry { at: number; value: StatusStats }
+interface StatsCacheEntry { at: number; value: StatusSnapshot }
 
 const statsCache = new Map<string, StatsCacheEntry>()
-const statsInFlight = new Map<string, Promise<StatusStats | null>>()
-const statsEpoch = new Map<string, number>()
+const statsInFlight = new Map<string, Promise<StatusSnapshot>>()
+let statsGeneration = 0
 
 /**
  * Cache identity: the reading describes the vault, so the vault path is the
@@ -175,39 +165,30 @@ const statsEpoch = new Map<string, number>()
  * vaults must never reuse the previous vault's reading.
  */
 function statsCacheKey(cfg: PluginConfig): string {
-  return cfg.vaultPath
+  return JSON.stringify([cfg.vaultPath, cfg.agentName, process.env.UNIFIED_MEMORY_INDEX_DB])
 }
 
-/**
- * Read live counts from the core for the `/status` route.
- *
- * Degrades to null — never throws — because a broken or unconfigured core must
- * not turn a status read into a 500. The route's try/catch is for serialisation
- * failures, so nothing here is allowed to trip it.
- *
- * `data.memories` is null when the core itself degrades; that is a null result
- * too, not a zeroed one.
- *
- * Concurrent readers that miss the cache share one in-flight core spawn; a
- * failed read is never cached and its in-flight entry is dropped so the next
- * poll retries. Writes invalidate the key (and bump its epoch so a read that
- * was already in flight cannot repopulate the cache with pre-write data).
- */
-async function readStats(cfg: PluginConfig): Promise<StatusStats | null> {
+function snapshotScope(cfg: PluginConfig): string {
+  return `${statsGeneration}:${statsCacheKey(cfg)}`
+}
+
+function panelScope(cfg: PluginConfig): string {
+  return createHash('sha256').update(snapshotScope(cfg)).digest('hex')
+}
+
+async function readSnapshot(cfg: PluginConfig): Promise<StatusSnapshot> {
   const key = statsCacheKey(cfg)
   const now = Date.now()
   const cached = statsCache.get(key)
-  if (cached !== undefined && now - cached.at < STATS_TTL_MS) return cached.value
+  if (cached !== undefined && now >= cached.at && now - cached.at < STATS_TTL_MS) return cached.value
   const inFlight = statsInFlight.get(key)
   if (inFlight !== undefined) return inFlight
 
-  const epoch = statsEpoch.get(key) ?? 0
+  const generation = statsGeneration
   const request = (async () => {
-    const value = await readStatsUncached(cfg)
-    // Only a real reading is cached; a degradation must be retried next poll.
-    if (value !== null && (statsEpoch.get(key) ?? 0) === epoch) {
-      statsCache.set(key, { at: now, value })
-    }
+    const value = await readStatusSnapshot({ ...cfg }, recallObservedSince(cfg))
+    if (generation !== statsGeneration || statsCacheKey(cfg) !== key) return unavailableSnapshot('scope_changed')
+    if (value.stats !== null || value.observation !== null) statsCache.set(key, { at: now, value })
     return value
   })()
   statsInFlight.set(key, request)
@@ -218,16 +199,9 @@ async function readStats(cfg: PluginConfig): Promise<StatusStats | null> {
   }
 }
 
-function invalidateStatsCache(cfg: PluginConfig): void {
-  const key = statsCacheKey(cfg)
-  statsCache.delete(key)
-  statsEpoch.set(key, (statsEpoch.get(key) ?? 0) + 1)
-  statsInFlight.delete(key)
-}
 
 function clearStatsCache(): void {
-  const keys = new Set<string>([...statsCache.keys(), ...statsInFlight.keys()])
-  for (const key of keys) statsEpoch.set(key, (statsEpoch.get(key) ?? 0) + 1)
+  statsGeneration++
   statsCache.clear()
   statsInFlight.clear()
 }
@@ -237,52 +211,35 @@ export function _resetStatsCacheForTesting(): void {
   clearStatsCache()
 }
 
-async function readStatsUncached(cfg: PluginConfig): Promise<StatusStats | null> {
-  try {
-    const r = await runCore(cfg, ['status', '--json', '--snapshot'])
-    if (!r.ok) return null
-
-    const data = (JSON.parse(r.output) as { data?: Record<string, unknown> }).data
-    const memories = data?.memories as { count?: unknown; vectors?: unknown } | null | undefined
-    if (!memories) return null
-
-    const count = Number(memories.count)
-    const vectors = Number(memories.vectors)
-    // A non-numeric count means the core changed shape under us; degrade to
-    // null rather than shipping NaN (which JSON-serialises to null anyway and
-    // would surface as a confusing "NaN" in the panel).
-    if (!Number.isFinite(count) || !Number.isFinite(vectors)) return null
-
-    const index = data?.index as { fts5?: unknown } | null | undefined
-    // `inboxPending` degrades exactly like count/vectors: an absent field is a
-    // legitimate 0 (a fresh vault has no submissions), but a present yet
-    // non-finite one is a corrupt reading and must null the whole object rather
-    // than be flattened to 0 — "0 pending" and "unreadable" are different facts.
-    const pendingRaw = data?.inboxPending ?? 0
-    const pending = Number(pendingRaw)
-    if (!Number.isFinite(pending)) return null
-
-    return {
-      memories: count,
-      vectors,
-      pending,
-      indexOk: Boolean(index?.fts5),
-    }
-  } catch {
-    // Unparseable core output, a spawn failure, a timeout — all mean "no
-    // counts", which is a legitimate answer for a status endpoint.
-    return null
-  }
-}
-
 // ── Plugin entry ────────────────────────────────────────────────────
 
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
   // The profile name decides the write prefix, and it has to come from the
   // host: `DSH_PROFILE` is injected into model shell commands, never into this
   // process, so `resolveConfig` cannot find it on its own.
-  const hostProfile = profileNameOf(ctx)
-  const cfg = resolveConfig(config, { profile: hostProfile })
+  const options = { profile: profileNameOf(ctx) }
+  let settingsConfig = config
+  let readSettings = () => settingsConfig
+  const cfg = resolveConfig(config, options)
+  const refreshConfig = (raw = readSettings()) => {
+    const next = resolveConfig(raw, options)
+    settingsConfig = { ...raw }
+    if (next.coreConfigPath === undefined) delete cfg.coreConfigPath
+    Object.assign(cfg, next)
+    resetRecallObservation(cfg)
+    refreshCatchupScope(cfg)
+    clearStatsCache()
+  }
+  installSettingsSection(ctx, NS, Config, config, {
+    validate,
+    setSource(source) {
+      const read = typeof source === 'function' ? source : () => source
+      const layers = resolveSettingsLayers(read(), options)
+      readSettings = read
+      return layers
+    },
+    onChange: refreshConfig,
+  })
 
   // ---- Optional approval service (memory_setup asks through it) ----
   // `ctx.inject(deps, cb)` is Cordis' plugin() under the hood: the callback gets
@@ -316,10 +273,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     approval: () => approvalRef,
     // setup writes a vault and a config; the live tools must stop reporting
     // "not configured" without requiring a restart.
-    reload: () => {
-      Object.assign(cfg, resolveConfig(config, { profile: hostProfile }))
-      clearStatsCache()
-    },
+    reload: () => refreshConfig(settingsConfig),
   })
 
   // ---- Automatic pre-turn recall (the merged discipline layer) ----
@@ -346,7 +300,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // dsh is the lifecycle owner: when the OS schedules fired while this app was
   // not running, replay them now and on an hourly re-check. Nothing due means
   // nothing runs, so the cost of an idle check is one JSON read in the core.
-  startMemoryCatchup(cfg)
+  const catchupStart = startMemoryCatchup(cfg)
+  if (catchupStart !== 'already-started' && typeof ctx.effect === 'function') {
+    ctx.effect(() => () => stopMemoryCatchup(cfg))
+  }
 
   // ---- HTTP routes consumed by the browser client half ----
   // `webServer` is resolved, not declared: a profile that mounts no HTTP server
@@ -425,7 +382,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         try {
           const ui = getUpdateInfo()
           // Read-only core call; null on any failure. Never throws.
-          const stats = await readStats(cfg)
+          const scope = snapshotScope(cfg)
+          const reading = await readSnapshot(cfg)
+          const { stats, observation } = scope === snapshotScope(cfg) ? reading : unavailableSnapshot('scope_changed')
           // Whether first-run setup is done for the vault in use right now —
           // a grant for a different vault does not count (consent is per-vault).
           const granted = consentSatisfied(readOnboardingState(), {
@@ -435,7 +394,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           // What the last reconcile pass found. Null until it has planned —
           // the normal state for the first few hundred ms after boot, which
           // the panel renders as "checking" rather than as "failed".
-          sendJson(res, 200, buildStatusPayload(cfg, ui, stats, { granted }, upgradeInfo(), catchupState()))
+          sendJson(res, 200, buildStatusPayload(cfg, ui, stats, { granted }, upgradeInfo(), catchupState(cfg), observation))
         } catch {
           // Serialization failure — respond with 500 so the client
           // doesn't hang. This guard exists because JSON.stringify
@@ -444,6 +403,22 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           sendJson(res, 500, { ok: false, error: 'internal error' })
         }
       })()
+    },
+  })
+
+  registerRoute({
+    kind: 'exact',
+    auth: 'anonymous',
+    path: AUTONOMY_PATH,
+    async handler(req, res) {
+      if (!guard(req, res, ['GET', 'HEAD'])) return
+      const scope = snapshotScope(cfg)
+      const reading = await readSnapshot(cfg)
+      const doctor = scope === snapshotScope(cfg) && (reading.source === 'status' || reading.source === 'index_unavailable')
+        ? await readDoctor() : null
+      const snapshot = scope === snapshotScope(cfg) ? reading : unavailableSnapshot('scope_changed')
+      const runtime = scope === snapshotScope(cfg) ? catchupObservation(cfg) : null
+      sendJson(res, 200, { ...buildAutonomyPayload(snapshot, cfg.catchupMode, { scope, url: req.url }, runtime, doctor), scopeId: panelScope(cfg) })
     },
   })
 
@@ -480,7 +455,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         // malformed date degrades to a normal "now" search instead of an
         // empty failure, which is the honest reading of a typo in a date.
         const asOf = queryParam(req.url, 'asOf')
-        sendJson(res, 200, await handleSearch(cfg, query, hybrid, limit, asOf))
+        const scope = snapshotScope(cfg)
+        const result = await handleSearch({ ...cfg }, query, hybrid, limit, asOf)
+        sendJson(res, 200, { ...(scope === snapshotScope(cfg) ? result : unavailableSearch(query)), scopeId: panelScope(cfg) })
       })()
     },
   })
@@ -514,7 +491,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           return
         }
         const limit = clampPreviewLimit(queryParam(req.url, 'limit'))
-        sendJson(res, 200, await handlePreview(cfg, view, limit))
+        const scope = snapshotScope(cfg)
+        const preview = await handlePreview({ ...cfg }, view, limit)
+        sendJson(res, 200, scope === snapshotScope(cfg) ? preview : {
+          ok: false, view, status: 'error', reason: 'scope_changed', count: 0, items: [],
+        })
       })()
     },
   })
@@ -582,150 +563,17 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
   })
 
-  // ---- HTTP accept route: the positive half of the inbox queue ----
-  // POST-only, one file per call. `promoter --apply` is vault-wide (it executes
-  // the whole pending-list snapshot), so wiring a per-row 收录 button to it
-  // would accept every other row while looking like it accepted one. This route
-  // promotes exactly the named submission and retires exactly that file.
-  //
-  // Same guards as /dismiss for the same reasons: `guardWrite` (a write route an
-  // exact path never routes through the host's /api auth), the name whitelisted
-  // before the core is spawned, and status 200/409 chosen by the core's business
-  // answer rather than by whether the process exited cleanly.
-  registerRoute({
-    kind: 'exact',
-    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
-    // it now answers 503 unless a live Peer authenticated the request. These
-    // routes are deliberately not Peer-gated — they carry their own fence
-    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
-    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
-    // documented local CLI usage has no browser Peer at all. Declaring
-    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
-    // stops adding a gate this plugin never relied on and the plugin's own
-    // guard remains the only one.
-    auth: 'anonymous',
-    path: ACCEPT_PATH,
-    handler(req, res) {
-      if (!guardWrite(req, res)) return
-      return (async () => {
-        let raw: string
-        try {
-          raw = await readBody(req)
-        } catch {
-          sendJson(res, 413, { ok: false, error: 'body too large' })
-          return
-        }
-        const name = parseAcceptBody(raw)
-        if (!name) {
-          sendJson(res, 400, { ok: false, error: 'invalid name' })
-          return
-        }
-        const result = await handleAccept(cfg, name)
-        if (result.ok) invalidateStatsCache(cfg)
-        sendJson(res, result.ok ? 200 : 409, result)
-      })()
-    },
-  })
-
-  // ---- HTTP decide route: rule on one queued conflict ----
-  // The third writing route, and the one the 待处理 page actually needs. A
-  // conflict is a fact an agent wanted to remember that contradicts something
-  // already in memory; the core queues it (`情境信息/事实冲突待裁决.md`) instead
-  // of guessing, and `decide` applies one of three rulings. Same guards as the
-  // other two writes. `跳过` is refused at the parser: it dequeues the entry
-  // and suppresses the fact forever, which is not something a button should be
-  // able to do under the name "skip".
-  registerRoute({
-    kind: 'exact',
-    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
-    // it now answers 503 unless a live Peer authenticated the request. These
-    // routes are deliberately not Peer-gated — they carry their own fence
-    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
-    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
-    // documented local CLI usage has no browser Peer at all. Declaring
-    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
-    // stops adding a gate this plugin never relied on and the plugin's own
-    // guard remains the only one.
-    auth: 'anonymous',
-    path: DECIDE_PATH,
-    handler(req, res) {
-      if (!guardWrite(req, res)) return
-      return (async () => {
-        let raw: string
-        try {
-          raw = await readBody(req)
-        } catch {
-          sendJson(res, 413, { ok: false, error: 'body too large' })
-          return
-        }
-        const body = parseDecideBody(raw)
-        if (!body) {
-          sendJson(res, 400, { ok: false, error: 'invalid key or choice' })
-          return
-        }
-        const result = await handleDecide(cfg, body.key, body.choice)
-        if (result.ok) invalidateStatsCache(cfg)
-        sendJson(res, result.ok ? 200 : 409, result)
-      })()
-    },
-  })
-
-  // ---- HTTP dismiss route: retire one inbox entry without promoting it ----
-  // POST-only, and narrow by construction: the core's `dismiss` moves one inbox
-  // entry into `已处理/` — it never deletes and never rewrites a note, and the
-  // canonical store stays read-only. The name is whitelisted here before the
-  // core is spawned (the core repeats the check; doing it here turns a hostile
-  // name into a 400 instead of a wasted process), and the route deliberately
-  // does NOT use the read routes' ['GET','HEAD'] guard.
-  //
-  // Status: 200 when the entry moved, 409 when the core refused it (not-found,
-  // outside-inbox, …) — the request was well-formed, it just could not be
-  // carried out. 400 is reserved for a body this layer itself rejects, and a
-  // failed core call degrades to `{ok:false}` inside handleDismiss rather than
-  // becoming a 500; only a serialisation failure in sendJson can 500.
-  //
-  // `guardWrite`, not `guard`: this is one of the two routes that write, and an
-  // exact route never reaches the host's `/api` prefix auth, so loopback alone
-  // would let a hostile page drive it (CSRF / DNS rebinding). Cross-site → 403
-  // before the core is ever spawned.
-  registerRoute({
-    kind: 'exact',
-    // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
-    // it now answers 503 unless a live Peer authenticated the request. These
-    // routes are deliberately not Peer-gated — they carry their own fence
-    // (`guard`/`guardWrite` in routes.ts: loopback caller, loopback Host,
-    // allow-listed method, plus Origin/Sec-Fetch-Site on writes), and the
-    // documented local CLI usage has no browser Peer at all. Declaring
-    // `anonymous` therefore preserves the pre-0.3.0 exposure exactly: the host
-    // stops adding a gate this plugin never relied on and the plugin's own
-    // guard remains the only one.
-    auth: 'anonymous',
-    path: DISMISS_PATH,
-    handler(req, res) {
-      if (!guardWrite(req, res)) return
-      return (async () => {
-        let raw: string
-        try {
-          raw = await readBody(req)
-        } catch {
-          // Over the 2048-byte cap for a single filename: caller's fault.
-          sendJson(res, 413, { ok: false, error: 'body too large' })
-          return
-        }
-        const name = parseDismissBody(raw)
-        if (!name) {
-          // Absent, empty, non-string or unsafe name — all malformed input,
-          // never a vault fact. Refusing here also keeps a traversal name from
-          // reaching the core.
-          sendJson(res, 400, { ok: false, error: 'invalid name' })
-          return
-        }
-        const result = await handleDismiss(cfg, name)
-        if (result.ok) invalidateStatsCache(cfg)
-        sendJson(res, result.ok ? 200 : 409, result)
-      })()
-    },
-  })
+  for (const path of [ACCEPT_PATH, DECIDE_PATH, DISMISS_PATH]) {
+    registerRoute({
+      kind: 'exact',
+      auth: 'anonymous',
+      path,
+      handler(req, res) {
+        if (!guardWrite(req, res)) return
+        sendJson(res, 405, { ok: false, reason: 'read-only', error: 'method not allowed' }, { Allow: '' })
+      },
+    })
+  }
 
   // ---- HTTP stats route: the read-only aggregate feed ----
   // Registered last so the existing endpoints keep their positions. Read-only
@@ -762,14 +610,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       })()
     },
   })
-  // ---- HTTP doctor route: the findings behind the health verdict ----
-  // Read-only, and the only endpoint that asks the core for its issue list.
-  // Registered after /stats for the same reason /stats came last: existing
-  // routes keep their registration order, and nothing here can shadow them.
-  //
-  // The payload is answered 200 even when the core is unreachable — `status`
-  // carries that, and `issues: []` with `status: 'unavailable'` is emphatically
-  // not the same thing as a clean bill, which the pane renders as "未读取到".
+  const readDoctor = createDoctorReader(cfg, () => snapshotScope(cfg))
   registerRoute({
     kind: 'exact',
     // DSH 0.2.2-rc.2 made `auth` default to `required`: a registration without
@@ -783,115 +624,26 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     // guard remains the only one.
     auth: 'anonymous',
     path: DOCTOR_PATH,
-    handler(req, res) {
+    async handler(req, res) {
       if (!guard(req, res, ['GET', 'HEAD'])) return
-      return (async () => {
-        try {
-          sendJson(res, 200, await handleDoctor(cfg))
-        } catch {
-          sendJson(res, 500, { ok: false, status: 'unavailable', issues: [], counts: null })
-        }
-      })()
+      sendJson(res, 200, await readDoctor())
     },
   })
-  let settingsSaving = false
-  let settingsConfig = config
   registerRoute({
     kind: 'exact',
     auth: 'anonymous',
     path: SETTINGS_PATH,
     handler(req, res) {
-      if (req.method === 'GET' || req.method === 'HEAD') {
-        if (!guard(req, res, ['GET', 'HEAD'])) return
-        sendJson(res, 200, buildSettingsPayload(settingsConfig, { profile: hostProfile }))
+      if (req.method === 'PUT') {
+        if (!guardWrite(req, res, ['PUT'])) return
+        sendJson(res, 405, { ok: false, error: SETTINGS_MIGRATED }, { Allow: 'GET, HEAD' })
         return
       }
-      if (!guardWrite(req, res, ['PUT'])) return
-      return (async () => {
-        let raw: string
-        try {
-          raw = await readBody(req, 16_384)
-        } catch {
-          sendJson(res, 413, { ok: false, error: 'body too large' })
-          return
-        }
-        const prepared = prepareSettingsPatch(raw)
-        if ('error' in prepared) {
-          sendJson(res, 400, prepared)
-          return
-        }
-        if (settingsSaving) {
-          sendJson(res, 409, { ok: false, error: '设置正在保存，请稍后重试' })
-          return
-        }
-        const configContext = ctx as unknown as ConfigEditorContextLike
-        let configEditor: ConfigEditorLike | undefined
-        let entry: unknown
-        try {
-          const candidate = configContext.get?.('configEditor')
-          if (candidate && typeof (candidate as { edit?: unknown }).edit === 'function') {
-            configEditor = candidate as ConfigEditorLike
-          }
-          entry = configContext.fiber?.entry
-        } catch {
-          configEditor = undefined
-          entry = undefined
-        }
-        if (!configEditor || entry === undefined || entry === null) {
-          sendJson(res, 409, { ok: false, error: '宿主不支持插件配置写入' })
-          return
-        }
-        let changedConfig: Record<string, unknown> | undefined
-        let changeFailure: { status: 400 | 409; body: { ok: false; error: string; field?: string } } | undefined
-        try {
-          settingsSaving = true
-          await configEditor.edit(entry, (current) => {
-            const patch = prepared.applyTo(current)
-            if (!patch.ok) {
-              changeFailure = { status: 400, body: patch }
-              throw new Error('invalid settings patch')
-            }
-            const currentEffective = resolveConfig(current, { profile: hostProfile })
-            const nextEffective = resolveConfig(patch.config, { profile: hostProfile })
-            if (nextEffective.catchupMode === 'write' && currentEffective.catchupMode !== 'write' && !prepared.confirmWrite) {
-              changeFailure = {
-                status: 409,
-                body: { ok: false, error: '请确认生命周期写入模式', field: 'catchupMode' },
-              }
-              throw new Error('settings write confirmation required')
-            }
-            changedConfig = patch.config
-            return patch.config
-          })
-          if (changeFailure) {
-            sendJson(res, changeFailure.status, changeFailure.body)
-            return
-          }
-          if (!changedConfig) {
-            sendJson(res, 409, { ok: false, error: '宿主配置编辑器未应用变更' })
-            return
-          }
-          settingsConfig = changedConfig
-          clearStatsCache()
-          sendJson(res, 200, buildSettingsPayload(changedConfig, { profile: hostProfile }))
-        } catch {
-          if (changeFailure) {
-            sendJson(res, changeFailure.status, changeFailure.body)
-          } else {
-            sendJson(res, 409, { ok: false, error: '宿主配置写入失败' })
-          }
-        } finally {
-          settingsSaving = false
-        }
-      })()
+      if (!guard(req, res, ['GET', 'HEAD'])) return
+      sendJson(res, 200, buildSettingsPayload(settingsConfig, options))
     },
   })
   // ---- HTTP update route: what the sidebar badge clicks into ----
-  // POST + `guardWrite`: this is the fourth writing route, and the only one that
-  // changes what code will run on the NEXT boot. A hostile page must not be able
-  // to trigger it with a forged form post, so it gets the same CSRF fence as
-  // /decide and /dismiss.
-  //
   // The body is read and discarded. The route takes no arguments on purpose:
   // the only decision it could accept is "which version", and the answer to that
   // is whatever the updater's last registry read says. A caller-supplied version

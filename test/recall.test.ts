@@ -52,7 +52,7 @@ function userMessage(text: string, extra: Record<string, unknown> = {}) {
 function deps(result = '') {
   const search = vi.fn(async (_query: string, _limit: number, _signal?: AbortSignal) => result)
   const warn = vi.fn()
-  return { search, warn, producer: PRODUCER }
+  return { search, recheck: async (proposal: string) => proposal, warn, producer: PRODUCER }
 }
 
 const HIT = [
@@ -357,7 +357,7 @@ describe('makeRecallHandler: failure is never the turn\'s failure', () => {
     const warn = vi.fn()
     const next = vi.fn()
     const frozen = Object.freeze([userMessage('我的偏好是什么')])
-    const handler = makeRecallHandler(cfg(), { search: async () => HIT, warn, producer: PRODUCER })
+    const handler = makeRecallHandler(cfg(), { ...deps(HIT), warn })
     await handler({ step: 1, messages: frozen }, next)
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('frozen'))
     expect(next).toHaveBeenCalled()

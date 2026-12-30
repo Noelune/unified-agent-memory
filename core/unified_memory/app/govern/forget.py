@@ -24,18 +24,38 @@ and never deletes anything. The raw session archives are untouched.
 """
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
+import json
 import math
 import re
 import time
+from collections import Counter
+from contextvars import ContextVar
 from pathlib import Path
+from uuid import uuid4
 
-from ...domain.markdown import bare_fact_line, is_versioned, parse_stamp
+from ...domain.adjudication import parse_statement
+from ...domain.markdown import bare_fact_line, claim_id_of, doc_lines, is_versioned, parse_stamp
 from ...domain.model import Change, ChangeSet
-from ...domain.policy import CANONICAL_DOCS, PROTECTED_TOPICS, classify_type, salience_for
-from ...infra import vault as vault_mod
+from ...domain.policy import (CANONICAL_DOCS, PROTECTED_TOPICS, classify_type, fact_key, forget_run_day,
+                              recallable, salience_for, weekly_anchor)
+from ...infra import journal, vault as vault_mod
+from ...infra import write_guard
+from ...infra.conflicts import blocked_facts
 from ...infra.schedule import mark_schedule_run
 from ...infra.store import ReadonlyForgetStats, forget_stats, index_state, record_audit
+from ...infra.store.audit import execution_batch
+from ...infra.store.readonly import recall_exclusions
 from ...infra.vault import canonical_dir, ensure_vault, forget_dir, read_maybe
+from ..maintain import recovery
+from . import evidence
+
+scheduled_clock = ContextVar('forget_clock', default=None)
+
+
+def _now() -> dt.datetime:
+    return scheduled_clock.get() or dt.datetime.fromtimestamp(time.time())
 
 # Scoring knobs.
 FORGET_THRESHOLD = 0.25   # demote when score drops below this
@@ -60,7 +80,7 @@ def parse_line(line: str) -> dict:
     # importance/access reinforcement was silently ignored for every line.
     bare = bare_fact_line(line)
     written, _source, valid_until = parse_stamp(line)
-    used = 0
+    used = None
     last_used = None
     u = USAGE_RE.search(line)
     if u:
@@ -90,13 +110,7 @@ def memory_score(importance: float, used_count: int, age_days: float) -> float:
     return min(1.0, importance * decay + reinforcement)
 
 
-def _index_stats(vault: Path, doc: str, bare: str) -> tuple[float, int, str] | None:
-    """Return (importance, used_count, last_access_at) for a memory line.
-
-    Thin adapter over infra.store.claims.forget_stats, which holds the SQL
-    (B2). Kept because demote reads like scoring logic, not storage.
-    """
-    return forget_stats(vault, doc, bare)
+_index_stats = forget_stats
 
 
 def _days_since(value: str, now: float) -> float | None:
@@ -110,20 +124,76 @@ def _days_since(value: str, now: float) -> float | None:
         return None
 
 
-def _line_score(vault: Path, path: Path, parsed: dict, age_days: float, today: float, stats_fn) -> float:
-    """Score one eligible line (index stats first, keyword salience fallback)."""
+def _line_score(vault: Path, path: Path, parsed: dict, age_days: float, today: float, stats_fn) -> float | None:
     stats = stats_fn(vault, str(path), parsed["bare"])
-    if stats is not None:
-        importance, used, last_access = stats
-    else:
-        importance = salience_for(classify_type(parsed["bare"]))
-        used = parsed["used"]
-        last_access = ""
-    # Ebbinghaus-style reinforcement: a recently recalled fact has not
-    # "gone unused", even if it was written long ago.
-    touched_age = _days_since(last_access, today)
+    if stats is None and parsed['used'] is None:
+        return None
+    importance, used, last_used = stats or (salience_for(classify_type(parsed['bare'])), parsed['used'], '')
+    if parsed['used'] is not None:
+        used = max(used, parsed['used'])
+        last_used = max(last_used, parsed['last_used'] or '')
+    touched_age = _days_since(last_used, today)
     effective_age = min(age_days, touched_age) if touched_age is not None else age_days
     return memory_score(importance, used, effective_age)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _exact(path: Path) -> str:
+    try:
+        return path.read_bytes().decode('utf-8')
+    except FileNotFoundError:
+        return ''
+
+
+def dormancy_state(vault: Path, doc: Path) -> dict:
+    path = recovery.dormancy_path(vault, doc)
+    text = _exact(path)
+    if not text:
+        return {'status': '状态未知', 'items': {}}
+    state = json.loads(text)
+    if recovery.committed_target(vault, state['operation'], path).after_text != text:
+        raise ValueError('dormancy record changed')
+    return state
+
+
+def dormant_facts(vault: Path) -> dict[str, str]:
+    """Map committed B17 receipts, never parse or enumerate archive contents."""
+    identities = {}
+    if not forget_dir(vault).is_dir() or forget_dir(vault).resolve() != vault.resolve() / forget_dir(vault).relative_to(vault):
+        raise ValueError('forget scope unavailable')
+    for doc_id, name in CANONICAL_DOCS.items():
+        if doc_id == 'index':
+            continue
+        doc = canonical_dir(vault) / name
+        archive = forget_dir(vault) / name
+        path = recovery.dormancy_path(vault, doc)
+        if archive.is_symlink() or (archive.exists() and not archive.is_file()):
+            raise ValueError('invalid forget target')
+        if not path.is_file() or not path.stat().st_size:
+            if archive.exists() and archive.stat().st_size:
+                raise ValueError('unmapped legacy dormancy')
+            continue
+        state = dormancy_state(vault, doc)
+        if state['status'] != 'tracked' or not archive.is_file() or not archive.stat().st_size:
+            raise ValueError('incomplete dormancy mapping')
+        for identity, item in state['items'].items():
+            if item['status'] == 'active':
+                continue
+            if (item['status'] != 'dormant' or not re.fullmatch('[0-9a-f]{64}', item['fact'])
+                    or not re.fullmatch('[0-9a-f]{64}', item['version'])
+                    or not re.fullmatch('[0-9a-f]{16}|[0-9a-f]{64}', identity)):
+                raise ValueError('invalid dormant identity')
+            if identity in identities and identities[identity] != item['fact']:
+                raise ValueError('ambiguous dormant version')
+            identities[identity] = item['fact']
+    return identities
+
+
+def _identity(doc: Path, line: str) -> str:
+    return claim_id_of(line) or _digest(doc.name + '\x1f' + bare_fact_line(line))
 
 
 def _forget_candidates(vault: Path, stats_fn=None) -> list[tuple[Path, str]]:
@@ -136,15 +206,33 @@ def _forget_candidates(vault: Path, stats_fn=None) -> list[tuple[Path, str]]:
     ensure_vault(vault)
     stats_fn = stats_fn or _index_stats
     ctx = canonical_dir(vault)
-    today = time.time()
+    now = _now()
+    day = now.date().isoformat()
+    today = now.timestamp()
     candidates: list[tuple[Path, str]] = []
+    blocked = blocked_facts(vault)
     for doc_id, name in CANONICAL_DOCS.items():
         if doc_id == "index":
             continue  # the index is a table of contents, not a fact store
         path = ctx / name
-        for raw in read_maybe(path).splitlines():
-            line = raw.rstrip()
-            if not line.strip().startswith("-"):
+        if write_guard.document_frozen(vault, path) or path.resolve() != vault.resolve() / path.relative_to(vault):
+            continue
+        rows = doc_lines(read_maybe(path), day=day)
+        if not rows:
+            continue
+        states = dormancy_state(vault, path)['items']
+        anchors = {claim_id_of(line) for _, _, line in rows if claim_id_of(line)}
+        inactive, retired = recall_exclusions(vault, path, anchors, day)
+        identities = Counter(_identity(path, line) for _, _, line in rows)
+        occurrences = Counter(bare for _, bare, _ in rows)
+        for status, bare, line in rows:
+            identity = _identity(path, line)
+            previous = states.get(identity, {})
+            if (not line.startswith('- ') or identities[identity] != 1 or occurrences[bare] != 1
+                    or bare in inactive or identity in retired
+                    or not recallable(bare, blocked, day, status=status, raw=line)
+                    or previous.get('status') == 'dormant'
+                    or (previous.get('version') == _digest(line) and previous.get('protectUntil', '') > day)):
                 continue
             parsed = parse_line(line)
             # ｜有效至 marks a historical version, not current truth. It is
@@ -153,11 +241,11 @@ def _forget_candidates(vault: Path, stats_fn=None) -> list[tuple[Path, str]]:
                 continue
             if PROTECTED_RE.search(parsed["bare"]) or not parsed["written"]:
                 continue
-            written_ts = time.mktime(time.strptime(parsed["written"], "%Y-%m-%d"))
-            age_days = (today - written_ts) / 86400
-            if age_days < MIN_AGE_DAYS:
+            age_days = _days_since(parsed['written'], today)
+            if age_days is None or age_days < MIN_AGE_DAYS:
                 continue
-            if _line_score(vault, path, parsed, age_days, today, stats_fn) >= FORGET_THRESHOLD:
+            score = _line_score(vault, path, parsed, age_days, today, stats_fn)
+            if score is None or score >= FORGET_THRESHOLD:
                 continue
             candidates.append((path, line))
     return candidates
@@ -171,70 +259,208 @@ def _readonly_candidates(vault: Path) -> list[tuple[Path, str]]:
         stats.close()
 
 
-def plan_forget(vault: Path, candidates: list[tuple[Path, str]]) -> ChangeSet:
-    """Read-only: build the ChangeSet demote() would apply.
+def _state_change(vault: Path, doc: Path, state: dict, operation: str) -> Change:
+    path = recovery.dormancy_path(vault, doc)
+    text = json.dumps({**state, 'operation': operation}, ensure_ascii=False, sort_keys=True) + '\n'
+    return Change('rewrite_doc', path, _exact(path), text)
 
-    The remaining-lines computation that used to run inside the file lock runs
-    here; ``infra.vault.apply`` re-validates under the lock and re-runs this
-    plan if any source note moved while it was being built.
-    """
+
+def plan_forget(vault: Path, candidates: list[tuple[Path, str]], *, operation: str = '', now=None) -> ChangeSet:
+    now = now or _now()
+    operation = operation or 'forget-' + uuid4().hex
+    anchor = weekly_anchor(now)
+    records = evidence._originals(vault) if candidates else {}
     out_dir = forget_dir(vault)
     changes: list[Change] = []
     by_doc: dict[Path, list[str]] = {}
     for path, line in candidates:
         by_doc.setdefault(path, []).append(line)
     for path, lines in by_doc.items():
-        current = read_maybe(path)
-        remaining = [
-            ln
-            for ln in current.splitlines()
-            if not any(ln.rstrip() == l for l in lines)
-        ]
+        current = _exact(path)
+        state = dormancy_state(vault, path)
+        target = out_dir / path.name
+        if target.resolve() != vault.resolve() / target.relative_to(vault):
+            raise ValueError('invalid forget target')
+        old = _exact(target)
+        if not state['items']:
+            state['status'] = '状态未知' if old else 'tracked'
+        remaining = []
+        moved = []
+        for position, raw in enumerate(current.splitlines(keepends=True)):
+            line = raw.strip()
+            if line not in lines:
+                remaining.append(raw)
+                continue
+            moved.append(line)
+            version = _digest(line)
+            bare = bare_fact_line(line)
+            revision, _reason = evidence.single_evidence(records, bare, version, anchor)
+            statement = parse_statement(bare)
+            state['items'][_identity(path, line)] = {
+                'status': 'dormant', 'reason': 'decay', 'version': version, 'fact': fact_key(bare),
+                'subject': _digest(statement.subject) if statement else None,
+                'origin': operation, 'position': position, 'anchor': anchor.isoformat(), 'evidence': revision,
+                'nextReview': (anchor + dt.timedelta(days=7)).isoformat(),
+            }
+        if sorted(moved) != sorted(lines):
+            raise RuntimeError('ambiguous or stale demotion')
         changes.append(
             Change(
                 op="rewrite_doc", doc=path,
                 before_text=current,
-                after_text="\n".join(remaining) + ("\n" if remaining else ""),
+                after_text=''.join(remaining),
                 meta={"kind": "source", "moved": len(lines), "lines": list(lines)},
             )
         )
-        target = out_dir / path.name
-        old = read_maybe(target)
+        separator = '\n' if old and not old.endswith(('\n', '\r')) else ''
         changes.append(
             Change(
                 op="rewrite_doc", doc=target,
                 before_text=old,
-                after_text=old + "\n".join(lines) + "\n",
+                after_text=old + separator + "\n".join(lines) + "\n",
                 meta={"kind": "forget", "moved": len(lines)},
             )
         )
-    return ChangeSet(
-        actor="forgetter", reason="demote", changes=tuple(changes),
-        replan=lambda: plan_forget(vault, candidates),
-    )
+        changes.append(_state_change(vault, path, state, operation))
+    return ChangeSet(actor='forgetter', reason='demote', changes=tuple(changes))
 
 
+def _review_plan(vault: Path, now: dt.datetime, operation: str) -> tuple[tuple[Change, ...], int, int]:
+    anchor = weekly_anchor(now)
+    day = now.date().isoformat()
+    changes = []
+    checked = awakened = 0
+    records = evidence._originals(vault)
+    blocked = blocked_facts(vault)
+    states = {canonical_dir(vault) / name: dormancy_state(vault, canonical_dir(vault) / name)
+              for doc_id, name in CANONICAL_DOCS.items() if doc_id != 'index'}
+    subjects = Counter(item['subject'] for state in states.values() for item in state['items'].values()
+                       if item['status'] == 'dormant' and item['subject'])
+    for doc, state in states.items():
+        if write_guard.document_frozen(vault, doc):
+            continue
+        groups = {}
+        for identity, item in state['items'].items():
+            if item['status'] == 'dormant':
+                groups.setdefault(item['origin'], {})[identity] = item
+        if not groups:
+            continue
+        if doc.resolve() != vault.resolve() / doc.relative_to(vault) or not doc.is_file():
+            raise ValueError('dormancy source unavailable')
+        current = after = _exact(doc)
+        before_count = checked
+        for origin, items in groups.items():
+            source = recovery.committed_target(vault, origin, doc)
+            lines = source.before_text.splitlines(keepends=True)
+            sleeping = {item['position'] for item in items.values()}
+            expected = ''.join(raw for number, raw in enumerate(lines) if number not in sleeping)
+            if after != expected:
+                continue
+            inactive, retired = recall_exclusions(vault, doc, set(items), day)
+            for identity, item in items.items():
+                line = lines[item['position']].strip()
+                bare = bare_fact_line(line)
+                if _digest(line) != item['version'] or _identity(doc, line) != identity or fact_key(bare) != item['fact']:
+                    raise ValueError('dormancy version mismatch')
+                revision, _reason = evidence.single_evidence(records, bare, item['version'],
+                                                             dt.date.fromisoformat(item['anchor']))
+                if revision == item['evidence'] and anchor.isoformat() < item['nextReview']:
+                    continue
+                _, reason = evidence.single_evidence(records, bare, item['version'], now.date())
+                checked += 1
+                item.update(evidence=revision, reviewed=day, nextReview=(anchor + dt.timedelta(days=7)).isoformat())
+                if (not recallable(bare, blocked, day, raw=line) or bare in inactive or identity in retired
+                        or PROTECTED_RE.search(bare)):
+                    reason = '未通过时效或争议复核'
+                if not reason and (subjects[item['subject']] > 1 or _overlaps(vault, bare, identity, day)):
+                    reason = '已有同范围事实'
+                item['reviewReason'] = reason
+                if not reason:
+                    item.update(status='active', protectUntil=(now.date() + dt.timedelta(days=MIN_AGE_DAYS)).isoformat())
+                    sleeping.remove(item['position'])
+                    awakened += 1
+            after = ''.join(raw for number, raw in enumerate(lines) if number not in sleeping)
+        if current != after:
+            changes.append(Change('rewrite_doc', doc, current, after))
+        if checked != before_count:
+            changes.append(_state_change(vault, doc, state, operation))
+    return tuple(changes), checked, awakened
+
+
+def _overlaps(vault: Path, bare: str, identity: str, day: str) -> bool:
+    statement = parse_statement(bare)
+    if not statement:
+        return True
+    for doc_id, name in CANONICAL_DOCS.items():
+        if doc_id == 'index':
+            continue
+        path = canonical_dir(vault) / name
+        if path.resolve() != vault.resolve() / path.relative_to(vault):
+            return True
+        for status, other, line in doc_lines(_exact(path), day=day):
+            if _identity(path, line) == identity or fact_key(other) == fact_key(bare):
+                return True
+            parsed = parse_statement(other)
+            if status == 'active' and parsed and parsed.subject == statement.subject and not parsed.disjoint_scope(statement):
+                return True
+    return False
+
+
+def review_dormant(vault: Path, now: dt.datetime) -> dict:
+    if not any(recovery.dormancy_path(vault, canonical_dir(vault) / name).is_file()
+               for name in CANONICAL_DOCS.values()):
+        return {'status': '状态未知'}
+    operation = 'forget-' + uuid4().hex
+    with vault_mod.file_lock(vault):
+        journal.recover(vault)
+        changes, checked, awakened = _review_plan(vault, now, operation)
+        if changes:
+            recovery.apply_dormancy(vault, operation, changes,
+                                     lambda: _review_plan(vault, now, operation)[0] == changes)
+            record_audit(vault, 'forgetter', 'restore' if awakened else 'forget', 'review', str(awakened),
+                         operation=operation, outcome='executed' if awakened else 'unchanged', reason_code='review')
+    return {'checked': checked, 'awakened': awakened}
+
+
+@execution_batch
 def _apply_forget(vault: Path, candidates: list[tuple[Path, str]]) -> dict:
     """Lock + journal + atomic writes (``infra.vault.apply``), audit, stamp."""
-    applied = vault_mod.apply(vault, plan_forget(vault, candidates))
+    try:
+        operation = 'forget-' + uuid4().hex
+        now = _now()
+        with vault_mod.file_lock(vault):
+            journal.recover(vault)
+            applied = plan_forget(vault, candidates, operation=operation, now=now)
+            if applied.changes:
+                def valid():
+                    return (set(candidates) <= set(_readonly_candidates(vault))
+                            and plan_forget(vault, candidates, operation=operation, now=now).changes == applied.changes)
+                recovery.apply_dormancy(vault, operation, applied.changes, valid)
+    except Exception:
+        for name in {path.name for path, _ in candidates}:
+            record_audit(vault, "forgetter", "demote", name, operation="demote:" + name,
+                         outcome="failed", reason_code="write_failed")
+        raise
     moved = 0
     by_doc: dict[str, int] = {}
-    moved_lines: list[str] = []
     for change in applied.changes:
         meta = change.meta or {}
-        if meta.get("kind") == "source":
+        if meta.get("kind") == "source" and change.before_text != change.after_text:
             moved += int(meta["moved"])
             by_doc[change.doc.name] = int(meta["moved"])
-            moved_lines.extend(meta["lines"])
-    record_audit(
-        vault, "forgetter", "demote",
-        ", ".join(by_doc),
-        "; ".join(ln[:60] for ln in moved_lines),
-    )
+            record_audit(vault, "forgetter", "demote", change.doc.name, str(meta["moved"]),
+                         operation=operation, object_key=change.doc.name, reason_code="decay")
+    if not moved:
+        record_audit(vault, "forgetter", "demote", "", operation="demote:review",
+                     outcome="unchanged", reason_code="no_change")
     # A completed apply counts as this week's forgetting run for catch-up
     # purposes, no matter which entry point fired it (CLI, OS cron, dsh plugin).
-    mark_schedule_run(vault, "forget")
-    return {"moved": moved, "by_doc": by_doc}
+    try:
+        mark_schedule_run(vault, "forget", day=forget_run_day(now))
+    except OSError as error:
+        error.forget_applied = True
+        raise
+    return {"moved": moved, "by_doc": by_doc, **({'operation': operation} if moved else {})}
 
 
 def demote(vault: Path, dry_run: bool = True) -> list[str]:
@@ -247,8 +473,8 @@ def demote(vault: Path, dry_run: bool = True) -> list[str]:
     if dry_run:
         candidates = _readonly_candidates(vault)
         print(f"dry-run: {len(candidates)} candidate line(s) would be demoted to 记忆遗忘区/")
-        for path, line in candidates:
-            print(f"  {path.name}: {line[:90]}")
+        for path, count in Counter(path for path, _line in candidates).items():
+            print(f"  {path.name}: {count}")
         return [line for _, line in candidates]
     candidates = _forget_candidates(vault)
     result = _apply_forget(vault, candidates)

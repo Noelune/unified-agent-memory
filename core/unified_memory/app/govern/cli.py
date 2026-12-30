@@ -58,7 +58,8 @@ def main(argv: list[str] | None = None) -> None:
     group.add_argument("--auto", action="store_true", help="review + apply in one step (explicit opt-in)")
     group.add_argument("--cron", action="store_true", help="register a daily schedule")
     group.add_argument("--adjudicate", action="store_true", help="interactive conflict resolution")
-    group.add_argument("--repair-existing", action="store_true", help="canonical hygiene: drop duplicate/template-placeholder lines (with backup)")
+    group.add_argument('--repair-existing', action='store_true', help='remove exact compatible duplicates with backup')
+    parser.add_argument('--templates', action='store_true', help='also trim placeholders during explicit repair')
     parser.add_argument("--dry-run", action="store_true", help="with --review (default) or --repair-existing: preview only, write nothing")
     parser.add_argument("--config", default=None, help="config file (overrides UNIFIED_MEMORY_CONFIG and ~/.unified-memory.yaml)")
     args = parser.parse_args(argv)
@@ -70,6 +71,8 @@ def main(argv: list[str] | None = None) -> None:
     except ConfigError as exc:
         print(f"promoter: {exc.code}: {exc}", file=sys.stderr)
         raise SystemExit(3) from None
+    if args.templates and not args.repair_existing:
+        parser.error('--templates requires --repair-existing')
     if args.dry_run and (args.apply or args.auto):
         parser.error("--dry-run cannot be combined with --apply/--auto")
     if args.adjudicate:
@@ -79,7 +82,9 @@ def main(argv: list[str] | None = None) -> None:
         register_cron(vault)
         return
     if args.repair_existing:
-        repair_existing(vault, dry_run=args.dry_run)
+        report = repair_existing(vault, dry_run=args.dry_run, templates=args.templates)
+        if report.get('status') == 'pending-recovery':
+            raise SystemExit(1)
         return
     if args.apply:
         apply_pending(vault)

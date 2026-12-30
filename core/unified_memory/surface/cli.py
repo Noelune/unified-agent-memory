@@ -22,7 +22,7 @@ from ..app.ingest.commands import (
     cmd_note_cli,
     cmd_submit,
 )
-from ..app.maintain.commands import cmd_backfill_ids, cmd_doctor, cmd_drift, cmd_gc, cmd_scan_conflicts, cmd_verify_drift
+from ..app.maintain.commands import cmd_backfill_ids, cmd_doctor, cmd_drift, cmd_gc, cmd_recover, cmd_scan_conflicts, cmd_verify_drift
 from ..app.query.commands import (
     cmd_audit,
     cmd_explain,
@@ -107,6 +107,7 @@ def _add_system_parsers(sub: argparse._SubParsersAction) -> None:
     p_search.add_argument("--limit", type=int, default=8)
     p_search.add_argument("--remote", action="store_true", help="use the remote index (advanced)")
     p_search.add_argument("--hybrid", action="store_true", help="hybrid retrieval: BM25 + semantic vectors + graph")
+    p_search.add_argument("--recall", choices=("prepare", "recheck", "receipt"), help=argparse.SUPPRESS)
     p_search.add_argument("--format", choices=("full", "compact", "narrative"), default="full", help="result format (hybrid only)")
     p_search.add_argument("--budget", type=int, default=None, help="token budget cap (hybrid only)")
     p_search.add_argument("--as-of", dest="as_of", metavar="YYYY-MM-DD", default=None, help="query the Claim Ledger: what the memory believed on that date")
@@ -137,13 +138,13 @@ def _add_system_parsers(sub: argparse._SubParsersAction) -> None:
 def _add_query_parsers(sub: argparse._SubParsersAction) -> None:
     """sync / embed / digest / preview / graph."""
     p_sync = sub.add_parser("sync", help="update the derived index and top up vectors (maintenance, not retrieval)")
-    p_sync.add_argument("--limit", type=int, default=400, help="max memory lines to embed per run")
+    p_sync.add_argument("--limit", type=int, help="max eligible lines to embed (default: all batches)")
     p_sync.add_argument("--no-embed", action="store_true", help="skip the vector top-up (index only)")
     p_sync.add_argument("--json", action="store_true", help="emit a machine-readable JSON envelope")
     p_sync.set_defaults(fn=cmd_sync)
 
     p_embed = sub.add_parser("embed", help="enrich the index with semantic vectors (SiliconFlow)")
-    p_embed.add_argument("--limit", type=int, default=400, help="max memory lines to embed per run")
+    p_embed.add_argument("--limit", type=int, help="max eligible lines to embed (default: all batches)")
     p_embed.set_defaults(fn=cmd_embed)
 
     p_digest = sub.add_parser("digest", help="extract durable facts from archived sessions (LLM, default on)")
@@ -238,29 +239,7 @@ def _add_drift_parsers(sub: argparse._SubParsersAction) -> None:
     p_verify.set_defaults(fn=cmd_verify_drift)
 
 
-def _add_maintain_parsers(sub: argparse._SubParsersAction) -> None:
-    """doctor / gc / drift / audit / cite."""
-    p_doctor = sub.add_parser("doctor", help="health report; refreshes derived index/ledger (vault, index, queues)")
-    p_doctor.add_argument("--json", action="store_true", help="emit the machine-readable report")
-    p_doctor.add_argument("--strict", action="store_true", help="exit non-zero on warnings too")
-    p_doctor.set_defaults(fn=cmd_doctor)
-
-    p_health = sub.add_parser("health", help="alias of doctor — health report; refreshes derived index/ledger")
-    p_health.add_argument("--json", action="store_true", help="emit the machine-readable report")
-    p_health.add_argument("--strict", action="store_true", help="exit non-zero on warnings too")
-    p_health.set_defaults(fn=cmd_doctor)
-
-    p_gc = sub.add_parser("gc", help="prune derived data (orphan indexes, old access log, graph)")
-    p_gc.add_argument("--apply", action="store_true", help="actually delete (default: dry-run)")
-    p_gc.add_argument("--older-than", type=int, default=30, help="only orphan indexes older than N days (default 30)")
-    p_gc.add_argument("--no-vacuum", action="store_true", help="skip VACUUM")
-    p_gc.add_argument("--no-graph", action="store_true", help="(deprecated) the graph is computed in memory; kept for compatibility")
-    p_gc.add_argument("--keep-orphans", action="store_true", help="do not delete orphan index databases")
-    p_gc.add_argument("--json", action="store_true", help="emit the machine-readable report")
-    p_gc.set_defaults(fn=cmd_gc)
-
-    _add_drift_parsers(sub)
-
+def _add_audit_parsers(sub: argparse._SubParsersAction) -> None:
     p_audit = sub.add_parser("audit", help="read or verify the hash-chained audit log")
     p_audit.add_argument("--agent", help="filter by agent/source")
     p_audit.add_argument("--target", help="substring filter on target")
@@ -274,6 +253,43 @@ def _add_maintain_parsers(sub: argparse._SubParsersAction) -> None:
     p_cite.add_argument("--ids", help="comma/space separated 10-char short ids")
     p_cite.add_argument("--json", action="store_true", help="machine-readable output")
     p_cite.set_defaults(fn=cmd_cite)
+
+
+def _add_maintain_parsers(sub: argparse._SubParsersAction) -> None:
+    """doctor / gc / drift / audit / cite."""
+    p_recover = sub.add_parser('recover', help='preview a local repair rollback by operation id')
+    p_recover.add_argument('--operation', required=True, help='operation id reported by repair')
+    mode = p_recover.add_mutually_exclusive_group()
+    mode.add_argument('--preview', action='store_true', help='read-only preview (default)')
+    mode.add_argument('--confirm', action='store_true', help='restore the entire verified group')
+    p_recover.add_argument('--json', action='store_true', help='machine-readable output')
+    p_recover.set_defaults(fn=cmd_recover)
+
+    p_doctor = sub.add_parser("doctor", help="health report; refreshes derived index/ledger (vault, index, queues)")
+    p_doctor.add_argument("--json", action="store_true", help="emit the machine-readable report")
+    p_doctor.add_argument("--snapshot", action="store_true", help="read the last background report without refreshing")
+    p_doctor.add_argument("--strict", action="store_true", help="exit non-zero on warnings too")
+    p_doctor.set_defaults(fn=cmd_doctor)
+
+    p_health = sub.add_parser("health", help="alias of doctor — health report; refreshes derived index/ledger")
+    p_health.add_argument("--json", action="store_true", help="emit the machine-readable report")
+    p_health.add_argument("--strict", action="store_true", help="exit non-zero on warnings too")
+    p_health.set_defaults(fn=cmd_doctor)
+
+    p_gc = sub.add_parser('gc', help='preview reversible retention cleanup; unconfirmed indexes are report only')
+    p_gc.add_argument('--apply', action='store_true', help='confirm cleanup of eligible expired rows')
+    p_gc.add_argument('--plan', help='require the exact scope from a previous preview')
+    p_gc.add_argument('--vacuum-only', action='store_true', help='compact without pruning rows')
+    p_gc.add_argument('--older-than', type=int, default=30, help='legacy option; never deletes indexes')
+    p_gc.add_argument("--no-vacuum", action="store_true", help="skip VACUUM")
+    p_gc.add_argument("--no-graph", action="store_true", help="(deprecated) the graph is computed in memory; kept for compatibility")
+    p_gc.add_argument('--keep-orphans', action='store_true', help='omit unconfirmed indexes from the report')
+    p_gc.add_argument("--json", action="store_true", help="emit the machine-readable report")
+    p_gc.set_defaults(fn=cmd_gc)
+
+    _add_drift_parsers(sub)
+
+    _add_audit_parsers(sub)
 
     p_backfill = sub.add_parser(
         "backfill-ids",

@@ -1,5 +1,6 @@
 import { runCore } from './utils.ts'
 import type { PluginConfig } from './types.ts'
+import { readPreviewSnapshot } from './preview-snapshot.ts'
 
 /** Read-only governance views. */
 export const PREVIEW_PATH = '/api/dsh-unified-agent-memory/preview'
@@ -161,12 +162,15 @@ export function shapeNoteResult(raw: string): NotePayload {
 export async function handlePreview(
   cfg: PluginConfig, view: string, limit: number,
 ): Promise<PreviewPayload> {
+  const unavailable = { ok: false, view, status: 'error', count: 0, items: [] }
+  if (!cfg.vaultPath || !(PREVIEW_VIEWS as readonly string[]).includes(view)) return unavailable
+  const capped = clampPreviewLimit(String(limit))
   try {
-    const r = await runCore(cfg, buildPreviewArgs(view, limit))
-    if (!r.ok) return { ok: false, view, status: 'error', count: 0, items: [] }
-    return shapePreviewResult(r.output)
+    if (view !== 'conflicts') return shapePreviewResult(await readPreviewSnapshot(cfg, view, capped))
+    const result = await runCore(cfg, buildPreviewArgs(view, capped), { env: { PYTHONDONTWRITEBYTECODE: '1' } })
+    return result.ok ? shapePreviewResult(result.output) : unavailable
   } catch {
-    return { ok: false, view, status: 'error', count: 0, items: [] }
+    return unavailable
   }
 }
 

@@ -1,5 +1,5 @@
 /**
- * The health pane's "what do I do about it" half.
+ * Actionable findings in the pending queue.
  *
  * The pane used to stop at "2 项需要处理（索引、冲突）" — a diagnosis with no
  * treatment. `healthFindings` (doctor issues → cards) and `rowFindings` (the
@@ -28,21 +28,11 @@ import {
 } from '../src/client/view.ts'
 import type { DoctorIssue } from '../src/client/types.ts'
 
-const CONSOLE = readFileSync(new URL('../src/client/Console.tsx', import.meta.url), 'utf8')
-const STYLES = readFileSync(new URL('../src/client/styles.ts', import.meta.url), 'utf8')
-
 // B5.3: health.doctor moved to app/maintain/health.py; the old path is a shim.
 const HEALTH_PY = new URL('../core/unified_memory/app/maintain/health.py', import.meta.url)
 // B5.2: cmd_doctor (and the fallback envelope it mints) moved out of
 // memory.py into app/maintain/commands.py — memory.py is a shim now.
 const DOCTOR_CLI_PY = new URL('../core/unified_memory/app/maintain/commands.py', import.meta.url)
-
-/** Comments stripped: assertions about call sites must not match prose. */
-function stripComments(src: string): string {
-  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
-}
-
-const CONSOLE_CODE = stripComments(CONSOLE)
 
 /**
  * The issue codes the core can emit, read out of the core's own source.
@@ -93,9 +83,23 @@ function issue(
   return { severity, code, message, hint: '' }
 }
 
-const COUNTS = { memories: 476, vectors: 377, conflicts: 3, inbox: 2, duplicates: 5, orphans: 2 }
 
 describe('healthFindings', () => {
+  it('explains lexical fallback without offering a second dispatch', () => {
+    const [finding] = healthFindings([{ ...issue('embedding-unavailable'), handling: 'degraded' }])
+    expect(finding.detail).toContain('仅使用词法检索')
+    expect(finding.fix).toContain('分批补齐')
+    expect(finding.agent.mode).toBe('none')
+    expect(finding.command).toBeNull()
+  })
+
+  it('does not offer another repair for a background finding', () => {
+    const [finding] = healthFindings([{ ...issue('duplicate-facts'), handling: 'blocked' }])
+    expect(finding.agent.mode).toBe('none')
+    expect(finding.command).toBeNull()
+    expect(finding.fix).toContain('暂停受影响的写入')
+  })
+
   it('has translated copy and a next step for every code the core can emit', () => {
     // The bug this module exists to fix: a warning that names a symptom and
     // stops. A card without `fix` is the same dead end one scroll further down.
@@ -107,7 +111,7 @@ describe('healthFindings', () => {
     // asserted against directly: `issueTitle` returns the RAW CODE when it has
     // no copy, and `healthFindings` returns a fixed sentence.
     const codes = coreIssueCodes()
-    const got = healthFindings(codes.map((c) => issue(c)), COUNTS)
+    const got = healthFindings(codes.map((c) => issue(c)))
     expect(got).toHaveLength(codes.length)
     for (const f of got) {
       expect(f.title, f.key).not.toBe(f.key)
@@ -147,7 +151,8 @@ describe('healthFindings', () => {
   })
 
   it('offers a paste-ready command where one exists', () => {
-    expect(healthFindings([issue('index-bloat')])[0].command).toBe('memory gc --apply')
+    expect(healthFindings([issue('index-bloat')])[0].command).toBe('memory gc --apply --vacuum-only')
+    expect(healthFindings([issue('orphan-indexes')])[0].command).toBeNull()
     expect(healthFindings([issue('embedding-coverage')])[0].command).toBe('memory embed')
   })
 
@@ -159,17 +164,18 @@ describe('healthFindings', () => {
     expect(got[0].severity).toBe('error')
   })
 
-  it('quotes the core count so the reader knows the size of the job', () => {
-    expect(healthFindings([issue('conflicts-pending')], COUNTS)[0].detail).toContain('3')
-    expect(healthFindings([issue('duplicate-facts')], COUNTS)[0].detail).toContain('5')
-    expect(healthFindings([issue('orphan-indexes')], COUNTS)[0].detail).toContain('2')
-  })
+  it.each(['conflicts-pending', 'inbox-stale', 'duplicate-facts', 'orphan-indexes'])(
+    'keeps the original report for hand-off without repeating totals in %s', code => {
+      const [finding] = healthFindings([{ ...issue(code), message: '42' }])
+      expect(finding.detail).not.toMatch(/\d/)
+      expect(finding.core?.message).toBe('42')
+    },
+  )
 
-  it('does not invent a count when the doctor carried none', () => {
-    // No counts means the number is unknown, not zero — the sentence falls back
-    // to prose rather than claiming "共 0 条".
-    const got = healthFindings([issue('conflicts-pending')], null)
-    expect(got[0].detail).not.toContain('0')
+  it('retains the reason and action when no count is available', () => {
+    const [finding] = healthFindings([issue('conflicts-pending')])
+    expect(finding.detail).toContain('裁决')
+    expect(finding.agent.mode).toBe('judge')
   })
 
   it('keeps a finding this build does not recognize, in the core words', () => {
@@ -211,7 +217,6 @@ describe('healthFindings', () => {
 
 describe('rowFindings', () => {
   const base = {
-    stats: { memories: 460, vectors: 455, pending: 2 },
     indexOk: true,
     conflicts: 0,
     recallMode: 'auto',
@@ -247,7 +252,7 @@ describe('rowFindings', () => {
     // A muted row means the core said nothing. Inventing a problem from that is
     // the same mistake as reporting "0 条记忆".
     expect(rowFindings(healthRows({
-      stats: null, indexOk: null, conflicts: null, recallMode: null,
+      indexOk: null, conflicts: null, recallMode: null,
       agentName: null, agentSource: null, version: null,
     }))).toEqual([])
   })
@@ -265,13 +270,13 @@ describe('mutation: healthFindings', () => {
     expect(function () { assert(mutant as typeof healthFindings) }).toThrow()
   })
 
-  it('goes red when the core count is dropped from the sentence', () => {
+  it('goes red when the report for the hand-off is discarded', () => {
     const assert = function (f: typeof healthFindings) {
-      expect(f([issue('conflicts-pending')], COUNTS)[0].detail).toContain('3')
+      const conflict = issue('conflicts-pending')
+      expect(f([conflict])[0].core?.message).toBe(conflict.message)
     }
     const mutant = function (issues: readonly DoctorIssue[]) {
-      // The plausible simplification: the base prose reads fine on its own.
-      return healthFindings(issues)
+      return healthFindings(issues).map(finding => ({ ...finding, core: null }))
     }
     assert(healthFindings)
     expect(function () { assert(mutant as typeof healthFindings) }).toThrow()
@@ -293,7 +298,7 @@ describe('mutation: healthFindings', () => {
 describe('mutation: rowFindings', () => {
   it('goes red when a muted row is promoted to a finding', () => {
     const allUnknown = healthRows({
-      stats: null, indexOk: null, conflicts: null, recallMode: null,
+      indexOk: null, conflicts: null, recallMode: null,
       agentName: null, agentSource: null, version: null,
     })
     const assert = function (f: typeof rowFindings) {
@@ -310,57 +315,11 @@ describe('mutation: rowFindings', () => {
   })
 })
 
-describe('wiring: the health pane says how to fix what it found', () => {
-  function healthBody(): string {
-    const at = CONSOLE_CODE.indexOf('function HealthTab(')
-    const end = CONSOLE_CODE.indexOf('// ── Figures', at)
-    return at < 0 ? '' : CONSOLE_CODE.slice(at, end < 0 ? CONSOLE_CODE.length : end)
-  }
-
-  it('reads the doctor list and falls back to the rows only when it is missing', () => {
-    const body = healthBody()
-    expect(body).toMatch(/useDoctor\(\)/)
-    expect(body).toMatch(/healthFindings\(doctor\.issues/)
-    expect(body).toMatch(/rowFindings\(rows\)/)
-    // The fallback is gated on `unavailable`, never merged: both lists describe
-    // the same conflicts, and printing both reads as two separate problems.
-    expect(body).toMatch(/doctor\.status === 'unavailable'/)
-  })
-
-  it('renders one card per finding, with its command on its own line', () => {
-    expect(CONSOLE_CODE).toMatch(/function FindingCard/)
-    expect(CONSOLE_CODE).toMatch(/dsh-memory-finding-cmd/)
-    expect(CONSOLE_CODE).toMatch(/dsh-memory-finding-fix/)
-    expect(STYLES).toMatch(/\.dsh-memory-finding\[data-severity='error'\]/)
-    expect(STYLES).toMatch(/user-select: all/)
-  })
-
-  it('offers a re-measure control on the verdict, not buried under the list', () => {
-    const body = healthBody()
-    expect(body).toMatch(/doctor\.reload/)
-    expect(body).toMatch(/dsh-memory-health-retry/)
-  })
-
-  it('does not print a clean bill when the doctor never ran', () => {
-    // "No findings" and "no doctor" must not look alike: the second is a blind
-    // spot, and the pane says so instead of borrowing the green verdict.
-    const body = healthBody()
-    expect(body).toMatch(/详细体检没跑起来/)
-  })
-})
-
 describe('agentAction — who does the work, and on what terms', () => {
-  /** The health pane and its card, comments stripped. */
-  function healthBody(): string {
-    const at = CONSOLE_CODE.indexOf('function HealthTab(')
-    const end = CONSOLE_CODE.indexOf('// ── Figures', at)
-    return at < 0 ? '' : CONSOLE_CODE.slice(at, end < 0 ? CONSOLE_CODE.length : end)
-  }
-
   it('routes the codes an agent can settle into "fix"', () => {
     const fixable = [
       'unclassified-facts', 'inbox-stale', 'duplicate-facts',
-      'index-bloat', 'doctor-failed', 'orphan-indexes', 'embedding-coverage',
+      'index-bloat', 'doctor-failed', 'embedding-coverage',
     ]
     for (const code of fixable) {
       expect(agentAction(code).mode, code).toBe('fix')
@@ -371,7 +330,7 @@ describe('agentAction — who does the work, and on what terms', () => {
   it('routes the codes that are the user’s decision into "analyze"', () => {
     // Two overlapping copies, a missing vault: an agent that "fixes" these
     // deletes something the user wanted.
-    for (const code of ['sync-conflict-copies', 'vault-missing']) {
+    for (const code of ['sync-conflict-copies', 'vault-missing', 'orphan-indexes', 'dedup-unavailable']) {
       expect(agentAction(code).mode, code).toBe('analyze')
     }
   })
@@ -422,7 +381,6 @@ describe('agentAction — who does the work, and on what terms', () => {
     // Those rows exist because the doctor never ran; asking an agent to work
     // from them would be asking it to work from a guess.
     const rows = healthRows({
-      stats: { memories: 1, vectors: 1, pending: 0 },
       indexOk: false,
       conflicts: null,
       recallMode: 'auto',
@@ -437,33 +395,5 @@ describe('agentAction — who does the work, and on what terms', () => {
     expect(issueTitle('index-bloat')).toBe('索引库体积过大')
     // Unknown codes keep the raw id: a blank or a guess would be worse.
     expect(issueTitle('some-future-code')).toBe('some-future-code')
-  })
-
-  it('reports problems the repair ADDED, not only the ones it removed', () => {
-    const body = healthBody() + CONSOLE_CODE
-    expect(body).toMatch(/repair\.added/)
-    expect(body).toMatch(/dsh-memory-added/)
-    expect(STYLES).toMatch(/\.dsh-memory-added\s*\{/)
-  })
-
-  it('wires the hand-off in the card, inline and without a dialog', () => {
-    const body = healthBody()
-    expect(body).toMatch(/repair\.send/)
-    expect(body).toMatch(/dsh-memory-finding-actions/)
-    expect(body).toMatch(/f\.agent\.risk/)
-    // A native confirm() would block the renderer and cannot be styled by the
-    // host theme; the confirmation belongs in the card.
-    expect(CONSOLE_CODE).not.toMatch(/window\.confirm/)
-  })
-
-  it('always sends into a conversation of its own', () => {
-    // Reusing whatever session was most recently active put a vault-wide
-    // read-and-edit turn in the middle of the user's own thread, and left the
-    // agent carrying repair context into unrelated work. The confirm row must
-    // promise a fresh one, and the send must carry no target at all.
-    const body = healthBody()
-    expect(body).toContain('一个新会话')
-    expect(body).toMatch(/repair\.send\(f\)/)
-    expect(body).not.toMatch(/最近在用|resolveTarget|setTarget/)
   })
 })

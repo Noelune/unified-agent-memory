@@ -67,7 +67,7 @@ function findPython(): string | null {
 
 const pythonPath = findPython()
 
-describe('POST /dismiss against the real Python core', () => {
+describe('direct dismiss adapter against the real Python core', () => {
   let vault: string
   let cfg: PluginConfig
   let inbox: string

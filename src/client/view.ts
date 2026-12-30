@@ -13,163 +13,9 @@
  * @module src/client/view
  */
 
-import { PANEL_TABS } from './types.ts'
-import type {
-  ConflictItem, DoctorCounts, DoctorIssue, DoctorPayload, PanelTab,
-  ReadState, StatsData, StatusPayload, UpdateProgress,
-} from './types.ts'
+import type { DoctorIssue, UpdateProgress } from './types.ts'
 
 export type { UpdatePhase, UpdateProgress } from './types.ts'
-
-/** Tab ids, in display order. The console renders these left to right. */
-export const CONSOLE_TABS = PANEL_TABS
-
-/** One tab id. */
-export type TabId = PanelTab
-
-/** Chinese label per tab. */
-export const TAB_LABEL: Record<TabId, string> = {
-  // One page, one question. This pane answers "is anything waiting for ME?",
-  // so it holds the conflict queue and nothing else.
-  //
-  // The submission queue used to live here too, under 「待确认」 — a queue whose
-  // owner is the daily promoter, not the reader. Showing it asked a person to
-  // read facts nobody had promoted yet and decide about them by hand, which is
-  // the promoter's job; whether that queue is keeping up is a HEALTH fact and
-  // 健康 already reports it. Two queues with two different owners on one page
-  // made the panel's own structure unreadable: the reader could not tell which
-  // numbers were addressed to them.
-  inbox: '需要你裁决',
-  search: '搜索',
-  health: '健康',
-  stats: '统计',
-}
-
-/**
- * The tab that carries the open-question count.
- *
- * The number is the conflict queue — the questions actually addressed to the
- * reader. It is deliberately NOT the inbox count: a badge that lights up with
- * work nobody has to do teaches the reader to ignore the badge, and then it
- * fails on the day it matters. (For the same reason the count lives here and
- * nowhere else: 健康 owns numbers about the library, this tab owns "how many
- * things are waiting on you".)
- */
-export const BADGE_TAB: TabId = 'inbox'
-
-export interface PanelTabView {
-  id: TabId
-  label: string
-  badge: number | null
-}
-
-export function panelTabs(conflictCount: number | null): PanelTabView[] {
-  return CONSOLE_TABS.map(function (id) {
-    return {
-      id,
-      label: TAB_LABEL[id],
-      badge: id === BADGE_TAB ? conflictCount : null,
-    }
-  })
-}
-
-export interface PanelSummaryItem {
-  key: 'attention' | 'library' | 'health' | 'activity'
-  tab: PanelTab
-  label: string
-  value: string
-  detail: string
-  tone: 'ok' | 'warn' | 'muted'
-}
-
-export interface PanelSummaryInput {
-  status: ReadState<StatusPayload>
-  conflicts: ReadState<ConflictItem[]>
-  stats: ReadState<StatsData>
-  doctor: ReadState<DoctorPayload>
-}
-
-function summaryValue(state: ReadState<unknown>): string {
-  if (state.phase === 'loading' || state.phase === 'idle') return '读取中'
-  if (state.phase === 'error') return '不可用'
-  return '—'
-}
-
-export function panelSummary(input: PanelSummaryInput): PanelSummaryItem[] {
-  const conflictCount = input.conflicts.data?.length
-  const status = input.status.phase === 'error' ? null : input.status.data
-  const statusStats = status?.stats ?? null
-  const stats = input.stats.data
-  const doctor = input.doctor.data
-  const doctorProblemCount = doctor?.issues.filter(function (issue) {
-    return issue.severity === 'error' || issue.severity === 'warn'
-  }).length ?? 0
-
-  const attentionKnown = typeof conflictCount === 'number' && input.conflicts.phase !== 'error'
-  const healthKnown = status !== null && input.status.phase !== 'error'
-  const healthBroken = status?.index?.ok === false || doctorProblemCount > 0
-
-  return [
-    {
-      key: 'attention',
-      tab: 'inbox',
-      label: '需要裁决',
-      value: attentionKnown
-        ? conflictCount === 0 ? '无' : String(conflictCount) + ' 条'
-        : summaryValue(input.conflicts),
-      detail: attentionKnown ? '来自冲突队列' : '冲突队列状态',
-      tone: !attentionKnown ? 'muted' : conflictCount === 0 ? 'ok' : 'warn',
-    },
-    {
-      key: 'library',
-      tab: 'health',
-      label: '记忆库',
-      value: statusStats
-        ? compactCount(statusStats.memories)
-        : stats
-          ? compactCount(stats.totals.memories)
-          : summaryValue(input.status),
-      detail: statusStats
-        ? compactCount(statusStats.vectors) + ' 个向量'
-        : stats
-          ? compactCount(stats.totals.vectors) + ' 个向量'
-          : '等待状态读取',
-      tone: statusStats || stats ? 'ok' : 'muted',
-    },
-    {
-      key: 'health',
-      tab: 'health',
-      label: '系统健康',
-      value: !healthKnown
-        ? summaryValue(input.status)
-        : healthBroken
-          ? '需处理'
-          : doctor?.status === 'ok'
-            ? '正常'
-            : '基础正常',
-      detail: !healthKnown
-        ? '状态接口不可用'
-        : doctorProblemCount > 0
-          ? String(doctorProblemCount) + ' 项体检问题'
-          : doctor?.status === 'ok'
-            ? 'doctor 已完成'
-            : '详细体检未运行',
-      tone: !healthKnown ? 'muted' : healthBroken ? 'warn' : 'ok',
-    },
-    {
-      key: 'activity',
-      tab: 'stats',
-      label: '累计访问',
-      value: stats
-        ? compactCount(stats.totals.accesses)
-        : summaryValue(input.stats),
-      detail: stats
-        ? '来自统计接口'
-        : input.stats.phase === 'error' ? '统计接口不可用' : '等待统计读取',
-      tone: stats ? 'ok' : 'muted',
-    },
-  ]
-}
 
 /** One fragment of an annotated string. */
 export interface Part {
@@ -235,19 +81,9 @@ export function updateNotice(
   }
   return {
     next: latest,
-    text: '有新版本 v' + latest + '，点侧边栏的「可更新」即可安装。',
+    text: '有新版本 v' + latest + '，点面板顶部的「可更新」查看安装确认。',
   }
 }
-
-// ── The badge: the one click that installs ─────────────────────────
-//
-// DSH's own `updateAvailable()` only ever answers for bundles in the official
-// on-demand catalog, so a third-party plugin never sees a "newer version" row
-// in the Plugins page. That left the sidebar dot saying "something changed"
-// with no way to act on it: the only route to a new release was to remember the
-// package name and reinstall by hand, and nobody does that. The badge closes the
-// loop — the text says a version is waiting, and clicking it asks the HOST's
-// plugin manager to install that version.
 
 /** The state before any click: nothing running, nothing to report. */
 export const IDLE_UPDATE: UpdateProgress = { phase: 'idle', version: null, reason: null }
@@ -258,10 +94,6 @@ export interface UpdateBadge {
   label: string | null
   /** Tooltip: what a click does, or what the last one did. */
   title: string
-  /**
-   * True when a click installs. False means the click only opens the panel —
-   * there is nothing left to install (in flight, done, or impossible).
-   */
   installs: boolean
 }
 
@@ -329,7 +161,7 @@ export function updateLine(notice: UpdateNotice, progress: UpdateProgress): stri
       return '已经是最新版本了。'
     case 'failed':
       return '更新失败：' + (progress.reason ?? '原因不明') +
-        (notice.next === null ? '。' : '。点侧边栏的「可更新」可以重试。')
+        (notice.next === null ? '。' : '。点面板顶部的「更新失败」可以重试。')
     default:
       return notice.text
   }
@@ -369,9 +201,6 @@ export function highlightParts(text: string, term: string): Part[] {
   return parts
 }
 
-// ── Health: the numbers that decide whether the library is working ──
-
-/** One labelled fact in the health pane. */
 export interface HealthRow {
   key: string
   label: string
@@ -380,17 +209,10 @@ export interface HealthRow {
   tone: 'ok' | 'warn' | 'muted'
 }
 
-/** Everything the health pane reads. Nullable fields are "the core did not say". */
-export interface HealthInput {
-  /**
-   * Counts, each independently optional: the host assembles them from a core
-   * read, and a partially degraded read can return some of them. A missing
-   * count renders as "—" — see `num()` in `healthRows`.
-   */
-  stats: { memories?: number; vectors?: number; pending?: number } | null
+interface HealthInput {
   indexOk: boolean | null
   /** Conflict-note count from the `conflicts` view; null when it could not be read. */
-  conflicts: number | null
+  conflicts?: number | null
   recallMode: string | null
   agentName: string | null
   agentSource: string | null
@@ -404,45 +226,24 @@ export interface HealthInput {
   catchup?: { ran?: boolean; detail?: string | null; at?: string | null; failed?: boolean } | null
 }
 
-/**
- * Build the health rows.
- *
- * Three rules, each of which was a bug in an earlier shape of this panel:
- *
- *  1. **unknown is not zero.** A null reading renders as `—` and never as `0`;
- *     "0 条记忆" is a claim about the vault, and a core that did not answer has
- *     made no such claim.
- *  2. **a warning says what to do next.** 索引异常 / 冲突 3 条 / 前缀未识别 are
- *     the three states where the number alone leaves the user stuck.
- *  3. **off is not the same as silent.** Automatic recall prints its mode, since
- *     "关闭" and "开着但没命中" look identical from the outside.
- */
 export function healthRows(input: HealthInput): HealthRow[] {
-  const stats = input.stats
-  const num = function (n: number | undefined): string {
-    return typeof n === 'number' && Number.isFinite(n) ? String(n) : '—'
-  }
   const rows: HealthRow[] = [
-    { key: 'memories', label: '记忆', value: num(stats?.memories), tone: stats ? 'ok' : 'muted' },
-    { key: 'vectors', label: '向量', value: num(stats?.vectors), tone: stats ? 'ok' : 'muted' },
-    {
-      key: 'pending',
-      label: '待晋升',
-      value: stats ? num(stats.pending) + ' 条' : '—',
-      tone: stats ? 'ok' : 'muted',
-    },
     {
       key: 'index',
       label: '索引',
       value: input.indexOk === null ? '—' : input.indexOk ? '正常' : '异常',
       tone: input.indexOk === null ? 'muted' : input.indexOk ? 'ok' : 'warn',
     },
-    {
+  ]
+  if (input.conflicts !== undefined) {
+    rows.push({
       key: 'conflicts',
       label: '冲突',
       value: input.conflicts === null ? '—' : input.conflicts > 0 ? input.conflicts + ' 条' : '无',
       tone: input.conflicts === null ? 'muted' : input.conflicts > 0 ? 'warn' : 'ok',
-    },
+    })
+  }
+  rows.push(
     {
       key: 'recall',
       label: '自动召回',
@@ -465,7 +266,7 @@ export function healthRows(input: HealthInput): HealthRow[] {
       value: input.version === null ? '—' : 'v' + input.version,
       tone: input.version === null ? 'muted' : 'ok',
     },
-  ]
+  )
   // The lifecycle row is appended only when the host published the pass — an
   // older host that never reports it must not produce a row claiming it ran.
   if (input.catchup !== undefined && input.catchup !== null) {
@@ -483,83 +284,6 @@ export function healthRows(input: HealthInput): HealthRow[] {
     })
   }
   return rows
-}
-
-/**
- * The four reading that get a large number in the health pane.
- *
- * Split by MEANING, not by position: these are the counts that answer "how big
- * is the library and is anything jammed". The rest are configuration facts, and
- * a config fact set at 13px beside a count set at 13px makes the pane a wall of
- * equal-weight text — which is what the previous layout was.
- */
-export const HEALTH_METRIC_KEYS = ['memories', 'vectors', 'pending', 'conflicts'] as const
-
-/**
- * The configuration rows: they describe the install, they do not measure it.
- *
- * `lifecycle` belongs here rather than in the metrics: it reports what the last
- * scheduled pass did, not how big the library is. It is listed so
- * `splitHealth` keeps it once `healthRows` produces it — an unlisted key would
- * be silently dropped and the row would never render.
- */
-export const HEALTH_SETTING_KEYS = ['index', 'recall', 'prefix', 'version', 'lifecycle'] as const
-
-/** Split the health rows into the two groups the pane renders differently. */
-export function splitHealth(rows: readonly HealthRow[]): {
-  metrics: HealthRow[]
-  settings: HealthRow[]
-} {
-  const metricSet: readonly string[] = HEALTH_METRIC_KEYS
-  const settingSet: readonly string[] = HEALTH_SETTING_KEYS
-  return {
-    // Order follows the constant, not the input, so the grid is stable even if
-    // `healthRows` is reordered — a card that jumps between reads is worse than
-    // one in a fixed spot.
-    metrics: metricSet
-      .map(function (k) { return rows.find(function (r) { return r.key === k }) })
-      .filter(function (r): r is HealthRow { return r !== undefined }),
-    settings: settingSet
-      .map(function (k) { return rows.find(function (r) { return r.key === k }) })
-      .filter(function (r): r is HealthRow { return r !== undefined }),
-  }
-}
-
-/** The one-line verdict above the health grid. */
-export interface HealthSummary {
-  tone: 'ok' | 'warn' | 'muted'
-  /** The verdict itself — "运行正常" / "2 项需要处理". */
-  title: string
-  /** What the verdict is based on, so the headline is auditable. */
-  detail: string
-}
-
-/**
- * Decide the headline for the health pane.
- *
- * The previous pane opened on eight equal-weight rows and left the reader to
- * work out whether any of them mattered. A verdict first, the evidence under
- * it.
- *
- * Three states, and the muted one is not a footnote: if EVERY row is muted the
- * core answered nothing, and "运行正常" would be a lie told by an absence. A
- * PARTIALLY muted pane (say the conflict count failed) still gets a verdict,
- * because the rows that did answer are real.
- */
-export function healthSummary(rows: readonly HealthRow[]): HealthSummary {
-  const known = rows.filter(function (r) { return r.tone !== 'muted' })
-  if (known.length === 0) {
-    return { tone: 'muted', title: '体检数据未读取到', detail: '记忆核心暂不可用，稍后再看' }
-  }
-  const warn = rows.filter(function (r) { return r.tone === 'warn' })
-  if (warn.length > 0) {
-    return {
-      tone: 'warn',
-      title: warn.length + ' 项需要处理',
-      detail: warn.map(function (r) { return r.label }).join('、'),
-    }
-  }
-  return { tone: 'ok', title: '运行正常', detail: '记忆、索引、召回都在正常工作' }
 }
 
 // ── Health findings: what is wrong, and what fixes it ───────────────
@@ -641,9 +365,12 @@ const AGENT_PLAN: Record<string, AgentAction> = {
   'unclassified-facts': { mode: 'fix', label: '让 Agent 归类', risk: '会写笔记' },
   'inbox-stale': { mode: 'fix', label: '让 Agent 处理', risk: '会写库' },
   'duplicate-facts': { mode: 'fix', label: '让 Agent 去重', risk: '会写库 · 先备份' },
+  'dedup-unavailable': { mode: 'analyze', label: '让 Agent 分析', risk: '只读核对隔离状态，不改笔记' },
   'index-bloat': { mode: 'fix', label: '让 Agent 处理', risk: '会重建派生数据' },
+  'index-stale': { mode: 'fix', label: '让 Agent 同步', risk: '只重建派生数据' },
+  'index-unreadable': { mode: 'analyze', label: '让 Agent 分析', risk: '只读检查索引状态' },
   'doctor-failed': { mode: 'fix', label: '让 Agent 处理', risk: '会重建派生数据' },
-  'orphan-indexes': { mode: 'fix', label: '让 Agent 处理', risk: '会删旧索引 · 可重建' },
+  'orphan-indexes': { mode: 'analyze', label: '让 Agent 分析', risk: '只读核对，保留索引及恢复材料' },
   'unindexed-notes': { mode: 'fix', label: '让 Agent 接索引', risk: '会改索引范围 · 会写索引' },
   'embedding-coverage': { mode: 'fix', label: '让 Agent 补向量', risk: '会写向量 · 需要 key' },
   'conflicts-pending': { mode: 'judge', label: '让 Agent 判断', risk: '能定就直接定 · 定不了写清理由问你' },
@@ -690,20 +417,6 @@ export const COMMAND_NOTE =
 export const CONFLICT_LEAD =
   '同一个位置出现了两种说法。上面是记忆里现在的，下面是这次提交想换成的。' +
   '这类判断默认交给 Agent：它能定的已经定掉，才轮到这里的 — 有 Agent 的判断就直接照着点，没有就自己看哪个对。'
-
-/**
- * What an empty conflict queue says.
- *
- * Good news, and it has to read as such: an empty queue here means every
- * submission either agreed with memory or was settled by the agent on its own.
- * The old pane made emptiness ambiguous — the submission list below it was
- * almost never empty, so the page always had rows on it and the reader could
- * not tell "nothing for me" from "the panel is showing me someone else's work".
- */
-export const CONFLICT_EMPTY = {
-  title: '没有需要你裁决的事',
-  hint: 'Agent 能自己定的都定掉了；两种说法都成立时才会到这里来找你',
-}
 
 /**
  * The two sides, named by their role rather than by their age.
@@ -930,13 +643,25 @@ const ISSUE_COPY: Record<string, { title: string; detail: string; fix: string; c
   },
   'duplicate-facts': {
     title: '规范笔记里有重复事实',
-    detail: '完全相同的行出现多次，占掉检索名额，也让「重要度」虚高。',
-    fix: '去重会先备份再删重复行，可以放心跑。',
+    detail: '同一笔记中有完全重复的事实。后台仅合并出处一致、能保留原引用的条目。',
+    fix: '去重会先备份并核对原文。',
     command: 'python -m unified_memory.promoter --repair-existing',
+  },
+  'dedup-unavailable': {
+    title: '暂时无法确认去重范围',
+    detail: '争议或隔离记录无法核对，重复条目数未知。',
+    fix: '已暂停清理，先检查相关记录是否完整。',
+    command: null,
+  },
+  'embedding-unavailable': {
+    title: '向量服务不可用',
+    detail: '当前仅使用词法检索，已排除停用和争议事实。',
+    fix: '服务可用后，后台会分批补齐缺失向量。',
+    command: null,
   },
   'embedding-coverage': {
     title: '向量覆盖不全',
-    detail: '部分记忆没有向量，语义检索会退化成关键词匹配——换个说法就搜不到。',
+    detail: '部分有效记忆缺少向量。后台会分批补齐，服务不可用时仅使用词法检索。',
     fix: '补齐向量，需要先配好 SiliconFlow 的 key。',
     command: 'memory embed',
   },
@@ -944,13 +669,13 @@ const ISSUE_COPY: Record<string, { title: string; detail: string; fix: string; c
     title: '索引库体积过大',
     detail: '每次打开索引都要多读一块，搜索会越来越慢。',
     fix: '整理并压缩索引库。',
-    command: 'memory gc --apply',
+    command: 'memory gc --apply --vacuum-only',
   },
   'orphan-indexes': {
     title: '有残留的孤儿索引',
-    detail: '旧 vault 留下的索引文件，和现在的库无关，只是占磁盘。',
-    fix: '清掉孤儿索引库，不影响当前 vault；不过刚生成的会等满 30 天才自动清，要立刻清加 --older-than 0。',
-    command: 'memory gc --apply',
+    detail: '暂时无法确认这些索引对应的库是否仍在使用。',
+    fix: '仅核对来源，保留索引及相关恢复材料。',
+    command: null,
   },
   'unindexed-notes': {
     title: '有笔记不在索引里',
@@ -970,33 +695,43 @@ const ISSUE_COPY: Record<string, { title: string; detail: string; fix: string; c
     fix: '检查 ~/.unified-memory.yaml 里的 vault 是否还在，或重新指定一次。',
     command: 'memory status',
   },
+  'index-stale': {
+    title: '索引与笔记不一致',
+    detail: '索引缺少笔记、残留旧条目，或尚未收录最新版本。',
+    fix: '后台会按当前笔记重建索引和账本，再核对内容版本。',
+    command: null,
+  },
+  'index-unreadable': {
+    title: '索引无法读取',
+    detail: '这次没有获得可信的索引计数。',
+    fix: '暂停索引写入，等待索引恢复可读后复查。',
+    command: null,
+  },
   'doctor-failed': {
     title: '体检脚本自身失败',
     detail: '多半是索引库损坏，导致体检读不下去。',
-    fix: '先重建派生数据，再体检一次。',
-    command: 'memory gc --apply',
+    fix: '先核对索引状态，再决定如何修复。',
+    command: null,
   },
 }
 
-/**
- * Turn the core's issues into cards.
- *
- * Three rules:
- *
- *  1. **Every card ends in a verb.** A finding without `fix` is just a louder
- *     warning, and the whole point of this list is to close that gap.
- *  2. **The count goes in the sentence when the core gave one**, because "有 3
- *     条冲突" tells the reader the size of the job while "有冲突" does not.
- *  3. **Unknown codes keep the core's message and hint.** Dropping them would
- *     hide a genuine finding; showing untranslated English is the lesser cost,
- *     and the sentence still names the command to run.
- */
-export function healthFindings(
-  issues: readonly DoctorIssue[],
-  counts?: DoctorCounts | null,
-): HealthFinding[] {
+export function healthFindings(issues: readonly DoctorIssue[]): HealthFinding[] {
   return issues.map(function (issue, i) {
     const copy = ISSUE_COPY[issue.code]
+    if (issue.handling) {
+      const frozen = issue.handling === 'frozen' || issue.handling === 'blocked'
+      return {
+        key: issue.code || 'issue-' + i,
+        severity: issue.severity,
+        title: copy?.title ?? issue.code,
+        detail: copy?.detail ?? issue.message,
+        fix: issue.code === 'embedding-unavailable' ? copy.fix
+          : frozen ? '已暂停受影响的写入，其他任务照常运行。' : issue.handling === 'failed'
+          ? '后台处理失败，等待复查。' : '后台已记录，等待复查。',
+        command: null, agent: NO_AGENT,
+        core: { message: issue.message, hint: issue.hint },
+      }
+    }
     const key = issue.code || 'issue-' + i
     if (!copy) {
       return {
@@ -1016,39 +751,13 @@ export function healthFindings(
       key,
       severity: issue.severity,
       title: copy.title,
-      detail: countedDetail(issue.code, copy.detail, counts),
+      detail: copy.detail,
       fix: copy.fix,
       command: copy.command,
       agent: agentAction(issue.code),
       core: { message: issue.message, hint: issue.hint },
     }
   })
-}
-
-/**
- * Put the core's count into the sentence when there is one.
- *
- * Only the four codes whose message is essentially a number get rewritten, and
- * each gets a WHOLE sentence rather than a phrase spliced into the base copy:
- * string surgery on Chinese prose ("有 2 个" + "网盘或 OneDrive 生成了同名副本")
- * produces grammar that reads like a mail merge. Every other code keeps its
- * prose, because "部分记忆没有向量" is already as specific as the count.
- */
-function countedDetail(code: string, base: string, counts?: DoctorCounts | null): string {
-  if (!counts) return base
-  if (code === 'conflicts-pending' && counts.conflicts > 0) {
-    return '共 ' + counts.conflicts + ' 条事实和已有记录互相矛盾；裁决前两条都不生效，检索会绕开这段记忆。'
-  }
-  if (code === 'duplicate-facts' && counts.duplicates > 0) {
-    return '共 ' + counts.duplicates + ' 行完全重复的事实，占掉检索名额，也让「重要度」虚高。'
-  }
-  if (code === 'orphan-indexes' && counts.orphans > 0) {
-    return counts.orphans + ' 个孤儿索引库（旧 vault 留下的），和现在的库无关，只占磁盘。'
-  }
-  if (code === 'inbox-stale' && counts.inbox > 0) {
-    return '收件箱有 ' + counts.inbox + ' 条提交还没晋升，最老的超过两周，新事实会排在它们后面。'
-  }
-  return base
 }
 
 /**
@@ -1116,34 +825,6 @@ export function compactCount(n: number): string {
   if (v < 10000) return v.toLocaleString('en-US')
   const wan = v / 10000
   return (wan >= 100 ? String(Math.round(wan)) : wan.toFixed(1).replace(/\.0$/, '')) + ' 万'
-}
-
-/** One cell of the stats summary strip. */
-export interface StatKpi {
-  key: string
-  label: string
-  value: string
-}
-
-/**
- * The four numbers a reader wants BEFORE any chart.
- *
- * The stats pane used to open on a heatmap: four figures, no summary, so the
- * answer to "how big is this library" was a visual estimate of an area. These
- * cells give the numbers first and leave the figures to explain the shape.
- *
- * Values come from `data` and are never defaulted: a null payload yields an
- * empty list, and the pane renders its failure notice instead of four zeroes —
- * "0 条记忆" is a claim about the vault that a failed read did not make.
- */
-export function statKpis(data: StatsData | null): StatKpi[] {
-  if (!data) return []
-  return [
-    { key: 'memories', label: '记忆', value: compactCount(data.totals.memories) },
-    { key: 'accesses', label: '被取用', value: compactCount(data.totals.accesses) },
-    { key: 'types', label: '类型', value: compactCount(data.types.length) },
-    { key: 'inbox', label: '待晋升', value: compactCount(data.totals.inbox) },
-  ]
 }
 
 /** How many bars the ranking figure shows. */

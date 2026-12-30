@@ -4,6 +4,124 @@
  * @module src/client/types
  */
 
+export interface AutonomyActivity {
+  id: string | null
+  batchId: string | null
+  groupId?: string | null
+  scopeId?: string | null
+  operationId?: string | null
+  objectId?: string | null
+  eventId?: string | null
+  attemptId?: string | null
+  count?: number | null
+  countScope?: 'group' | 'partial' | null
+  adjudicationCount?: number | null
+  at: string | null
+  kind: string | null
+  result: string | null
+  reason: string | null
+  object: string | null
+}
+
+export interface AutonomyAnomaly {
+  incidentId?: string | null
+  scope?: string | null
+  code: string | null
+  impact: string | null
+  since: string | null
+  action: string | null
+  verdict: string | null
+}
+
+export interface AutonomySnapshot {
+  ok?: true
+  generatedAt: string | null
+  batchId: string | null
+  activityCoveredSince: string | null
+  lastChangeAt: string | null
+  anomalyCheckId?: string | null
+  system: {
+    lastCheckId?: string | null
+    configuredMode?: string | null
+    lastDoing?: string | null
+    taskDueAt?: string | null
+    runtimeSource?: string | null
+    heartbeatAt?: string | null
+    startedAt?: string | null
+    finishedAt?: string | null
+    mode: string | null
+    state: string | null
+    doing: string | null
+    reason: string | null
+    lastCheckAt: string | null
+    lastCheckResult: string | null
+    nextDueAt: string | null
+    coverage: string | number | null
+  }
+  activity: AutonomyActivity[] | null
+  activityPage?: {
+    complete?: boolean | null
+    gap: boolean | null
+    truncated: boolean | null
+    nextCursor: string | null
+  }
+  anomalies: AutonomyAnomaly[] | null
+  health: {
+    effective: number | null
+    isolated: number | null
+    disputed: number | null
+    dormant: number | null
+    oldestBacklogHours: number | null
+    effectiveFacts?: number | null
+    comparable?: boolean
+    backlogState?: 'empty' | 'pending' | 'unknown'
+    inventory?: {
+      scopeId: string
+      version: string
+      identity: string
+      asOf: string
+      indexVersion: string | null
+      definition: string
+      queues: string[] | null
+    }
+  }
+  recall: {
+    window?: {
+      from: string
+      to: string
+      asOf: string
+      scopeId: string
+      indexVersion: string
+      coverage: 'complete' | 'partial'
+      unit: 'requests'
+    }
+    initiated: number | null
+    injected: number | null
+    adopted: number | null
+    feedbackRequests?: number | null
+    feedbackCoverage: number | null
+    bySource?: import('../recall-metrics.ts').RecallSource[] | null
+    degraded: boolean | number | null
+  }
+}
+
+export function createAutonomyMock(): AutonomySnapshot {
+  return {
+    generatedAt: null,
+    batchId: null,
+    activityCoveredSince: null,
+    lastChangeAt: null,
+    system: {
+      mode: null, state: null, doing: null, reason: null,
+      lastCheckAt: null, lastCheckResult: null, nextDueAt: null, coverage: null,
+    },
+    activity: null,
+    anomalies: null,
+    health: { effective: null, isolated: null, disputed: null, dormant: null, oldestBacklogHours: null },
+    recall: { initiated: null, injected: null, adopted: null, feedbackCoverage: null, degraded: null },
+  }
+}
+
 /**
  * Shape of the status route payload (`src/index.ts`).
  *
@@ -27,7 +145,7 @@ export interface StatusPayload {
    * The submission prefix and where it came from.
    *
    * Two runtimes sharing one vault must be visibly different, and a `fallback`
-   * source means they are not — the health pane flags exactly that, so the
+   * source means they are not — the pending queue flags exactly that, so the
    * field has to survive to the client rather than stopping at the route.
    */
   agentName?: string
@@ -51,7 +169,7 @@ export interface StatusPayload {
    *
    * Its absence (null/undefined) and `ran: false` mean different things: the
    * former is a host too old to report, the latter a pass that has started but
-   * has not answered yet. The health pane prints "—" vs "检查中".
+   * has not answered yet. Only the latter gets a "检查中" row.
    */
   catchup?: {
     ran?: boolean
@@ -73,29 +191,6 @@ export interface SearchHit {
   doc: string
   title: string
   snippet: string
-}
-
-export interface ConflictSideDetail {
-  text?: string
-  recorded?: string
-  source?: string
-}
-
-export interface ConflictDetail {
-  doc?: string
-  new?: ConflictSideDetail
-  old?: ConflictSideDetail
-  change?: { prefix?: string; new?: string; old?: string; suffix?: string } | null
-  advice?: { choice?: string; why?: string } | null
-}
-
-export interface ConflictItem {
-  key: string
-  new: string
-  old: string
-  source: string
-  doc: string
-  detail?: ConflictDetail | null
 }
 
 /** One day (or bucket) of a `daily` / `access` series. */
@@ -147,6 +242,7 @@ export interface StatsPayload { status: 'ok' | 'loading' | 'error'; data: StatsD
 /** One issue from the core's own health report. */
 export interface DoctorIssue {
   severity: 'error' | 'warn' | 'info'
+  handling?: string
   code: string
   /** The core's English sentence. A fallback, not the primary copy. */
   message: string
@@ -154,7 +250,6 @@ export interface DoctorIssue {
   hint: string
 }
 
-/** The counts a doctor read carries alongside its issues. */
 export interface DoctorCounts {
   memories: number
   vectors: number
@@ -163,23 +258,6 @@ export interface DoctorCounts {
   duplicates: number
   orphans: number
 }
-
-/**
- * The console's view of a doctor read.
- *
- * `unavailable` is a third state on purpose. An empty `issues` list means the
- * doctor looked and found nothing; `unavailable` means it never looked. The
- * pane prints the first as reassurance and must not do that for the second.
- */
-export interface DoctorPayload {
-  status: 'ok' | 'loading' | 'unavailable'
-  issues: DoctorIssue[]
-  counts: DoctorCounts | null
-}
-
-export const PANEL_TABS = ['inbox', 'search', 'health', 'stats'] as const
-
-export type PanelTab = (typeof PANEL_TABS)[number]
 
 export type ReadPhase = 'idle' | 'loading' | 'success' | 'empty' | 'error'
 
@@ -197,25 +275,17 @@ export interface ReadState<T> {
   receivedAt: number | null
 }
 
-export type MutationPhase = 'idle' | 'submitting' | 'succeeded' | 'failed'
-
-export interface MutationState {
-  phase: MutationPhase
-  error: PanelError | null
-  startedAt: number | null
-  finishedAt: number | null
+export interface AutonomyRead extends ReadState<AutonomySnapshot> {
+  phase: Exclude<ReadPhase, 'empty'>
+  data: AutonomySnapshot
+  source: 'mock' | 'live'
+  stale: boolean
 }
 
 export interface SearchPanelState {
   draftQuery: string
   submittedQuery: string
-  hybrid: boolean
   results: ReadState<SearchHit[]>
-}
-
-export interface ConflictPanelState {
-  list: ReadState<ConflictItem[]>
-  decisions: Record<string, MutationState>
 }
 
 export type UpdatePhase = 'idle' | 'running' | 'installed' | 'current' | 'failed'
@@ -226,34 +296,12 @@ export interface UpdateProgress {
   reason: string | null
 }
 
-export type RepairPhase =
-  | 'sending'
-  | 'sent'
-  | 'running'
-  | 'verifying'
-  | 'failed'
-  | 'mismatch'
-
-export interface RepairEntry {
-  phase: RepairPhase
-  startedAt: number
-  sessionId: string | null
-  note?: string
-  brief?: string
-}
-
 export interface PanelState {
   shell: {
     open: boolean
-    activeTab: PanelTab
   }
-  status: ReadState<StatusPayload>
-  update: UpdateProgress
+  autonomy: AutonomyRead
   search: SearchPanelState
-  conflicts: ConflictPanelState
-  stats: ReadState<StatsData>
-  doctor: ReadState<DoctorPayload>
-  repairs: Record<string, RepairEntry>
 }
 
 export function createReadState<T>(): ReadState<T> {
@@ -266,32 +314,17 @@ export function createReadState<T>(): ReadState<T> {
   }
 }
 
-export function createMutationState(): MutationState {
-  return {
-    phase: 'idle',
-    error: null,
-    startedAt: null,
-    finishedAt: null,
-  }
-}
-
 export function createPanelState(): PanelState {
   return {
-    shell: { open: false, activeTab: 'inbox' },
-    status: createReadState<StatusPayload>(),
-    update: { phase: 'idle', version: null, reason: null },
+    shell: { open: false },
+    autonomy: {
+      ...createReadState<AutonomySnapshot>(),
+      phase: 'idle', data: createAutonomyMock(), source: 'mock', stale: false,
+    },
     search: {
       draftQuery: '',
       submittedQuery: '',
-      hybrid: false,
       results: createReadState<SearchHit[]>(),
     },
-    conflicts: {
-      list: createReadState<ConflictItem[]>(),
-      decisions: {},
-    },
-    stats: createReadState<StatsData>(),
-    doctor: createReadState<DoctorPayload>(),
-    repairs: {},
   }
 }

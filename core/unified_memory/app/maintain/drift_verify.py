@@ -29,6 +29,7 @@ keys both readers keep and both renderers ignore.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -39,6 +40,7 @@ from ...domain.policy import CANONICAL_DOCS, UNCLASSIFIED_FACT_REL
 from ...infra.vault import canonical_dir, canonical_path, read_maybe
 from ..govern.queue import append_conflict, read_conflicts
 from ..ingest.digest import MAX_INPUT_CHARS, chat_completion
+from ..lifecycle import progress
 
 DRIFT_SOURCE = "drift-verify"
 PRE_FILTER_SIM = 0.3
@@ -164,7 +166,7 @@ def _entail(fact: str, source: str) -> tuple[str, bool]:
     return "无法判断", content is None
 
 
-def verify_drift(vault: Path, *, apply: bool = False, limit: int = 0) -> dict:
+def verify_drift(vault: Path, *, apply: bool = False, limit: int = 0, period: str | None = None) -> dict:
     """Re-check every provenance-carrying fact against its source archive.
 
     Read-only by default; ``apply`` enqueues the unsupported candidates into
@@ -180,12 +182,17 @@ def verify_drift(vault: Path, *, apply: bool = False, limit: int = 0) -> dict:
         "skipped": [], "candidates": [], "enqueued": 0, "dryRun": not apply,
     }
     candidates: list[dict] = []
+    completed = set(progress.stage(vault, 'drift', period).get('completed', [])) if apply and period else set()
     for item in facts:
         source, skip_reason = _load_prose_source(vault, item["origin"])
         if skip_reason:
             report["skipped"].append(f"{item['fact'][:40]} ({skip_reason})")
             continue
         source = redact(source)[-MAX_INPUT_CHARS:]
+        version = hashlib.sha256(json.dumps([item, source], sort_keys=True).encode()).hexdigest()
+        if version in completed:
+            report['checked'] -= 1
+            continue
         sim, anchor = _best_anchor(item["fact"], source)
         if sim < PRE_FILTER_SIM:
             report["prefiltered"] += 1
@@ -195,6 +202,9 @@ def verify_drift(vault: Path, *, apply: bool = False, limit: int = 0) -> dict:
             verdict, transport_failed = _entail(item["fact"], source)
             if transport_failed:
                 report["llmErrors"] += 1
+            elif apply and period and verdict != '不支持':
+                completed.add(version)
+                progress.checkpoint(vault, 'drift', period, completed=sorted(completed))
         if verdict == "支持":
             report["supported"] += 1
             continue

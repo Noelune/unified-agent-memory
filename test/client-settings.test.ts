@@ -1,14 +1,63 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { loadSettings, sameSettingValue, saveSettings, SETTINGS_URL } from '../src/client/settings.ts'
+import { clearBridgeContext, setBridgeContext } from '../src/client/agent-bridge.ts'
+import { loadSettings, NS, sameSettingValue, SETTINGS_URL } from '../src/client/settings.ts'
+import { openPluginSettings, settingsScopeOf } from '../src/client/settings-host.ts'
+import { planSettings, type ScopeSnapshot } from '../src/client/settings-scope.ts'
 import type { SettingsField } from '../src/route-settings.ts'
 
 afterEach(() => {
+  clearBridgeContext()
   vi.unstubAllGlobals()
 })
 
 function response(body: unknown, ok = true): Response {
   return { ok, json: async () => body } as Response
 }
+
+describe('S19 settings source evidence', () => {
+  const current: ScopeSnapshot = {
+    status: 'ready', writable: false, revision: 7,
+    value: { vaultPath: '/vault', agentName: 'desk', recallLimit: 5, recallInstructions: false },
+    user: { recallLimit: 5, recallInstructions: false },
+  }
+
+  function sources(snapshot: ScopeSnapshot) {
+    return Object.fromEntries(planSettings(snapshot, {}).fields.map(field => [field.key, field.source]))
+  }
+
+  it('uses only explicitly reported host, environment and profile sources from this revision', () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const fields = { vaultPath: '环境变量', agentName: 'profile', recallLimit: '宿主配置' } as const
+    expect(sources({ ...current, sources: { revision: 7, fields } })).toEqual({
+      ...fields, recallInstructions: '已覆盖',
+    })
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('does not infer a source from the base, current value, or presence of a user layer', () => {
+    const result = sources({ ...current, base: current.value })
+    expect(result).toEqual({ vaultPath: '来源未知', agentName: '来源未知', recallLimit: '已覆盖', recallInstructions: '已覆盖' })
+    for (const user of [undefined, {}]) {
+      const plan = planSettings({ ...current, user }, {})
+      expect(plan.fields.every(field => field.source === '来源未知')).toBe(true)
+      expect(plan.fields.every(field => field.overridden === (user ? false : null))).toBe(true)
+      expect(plan.fields.every(field => field.fallback === undefined)).toBe(true)
+    }
+  })
+
+  it('discards stale, unversioned, inherited and unrecognized source labels without another channel', () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const fields = { vaultPath: '环境变量', recallLimit: '宿主配置' } as const
+    const expected = sources(current)
+    expect(sources({ ...current, sources: { revision: 6, fields } })).toEqual(expected)
+    expect(sources({ ...current, revision: undefined, sources: { revision: 7, fields } })).toEqual(expected)
+    expect(sources({ ...current, sources: { revision: 7, fields: Object.create(fields) } })).toEqual(expected)
+    expect(sources({ ...current, sources: { revision: 7, fields: { vaultPath: 'other' as never } } })).toEqual(expected)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+})
 
 describe('client settings transport', () => {
   it('does not mark a numeric field dirty when the input string equals its number', () => {
@@ -34,21 +83,57 @@ describe('client settings transport', () => {
     })
   })
 
-  it('writes only the changed values and reset keys to the shared route', async () => {
-    const fetch = vi.fn().mockResolvedValue(response({ ok: true, fields: [] }))
+  it('reports a failed read without trying another transport', async () => {
+    const fetch = vi.fn().mockResolvedValue(response({ ok: false }, false))
     vi.stubGlobal('fetch', fetch)
+    await expect(loadSettings()).resolves.toEqual({ ok: false, error: '设置暂不可用' })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+})
 
-    await expect(saveSettings({ recallLimit: 9 }, ['recallInstructions'], false))
-      .resolves.toEqual({ ok: true, fields: [] })
-    expect(fetch).toHaveBeenCalledWith(SETTINGS_URL, {
-      method: 'PUT',
-      cache: 'no-store',
-      headers: { accept: 'application/json', 'content-type': 'application/json' },
-      body: JSON.stringify({
-        values: { recallLimit: 9 },
-        reset: ['recallInstructions'],
-        confirmWrite: false,
-      }),
-    })
+describe('plugin settings navigation', () => {
+  const settingsScope = { bind: vi.fn() }
+  const slots = { entries: (name: string) => name === 'settings.plugin.item' ? [{ options: { key: NS } }] : [] }
+
+  it('targets the registered namespace through the live host and stops after disposal', async () => {
+    const openItem = vi.fn()
+    const services = { slots, settingsScope, pluginNavigation: { openItem } }
+    setBridgeContext({ get: (name: keyof typeof services) => services[name] })
+    expect(settingsScopeOf()).toBe(settingsScope)
+    expect(await openPluginSettings()).toBe(true)
+    clearBridgeContext()
+    expect(settingsScopeOf()).toBeUndefined()
+    expect(await openPluginSettings()).toBe(false)
+    expect(openItem).toHaveBeenCalledExactlyOnceWith(NS)
+  })
+
+  it('keeps the panel scope when navigation or the matching card is absent', async () => {
+    const openItem = vi.fn()
+    setBridgeContext({ slots, settingsScope })
+    expect(await openPluginSettings()).toBe(false)
+    setBridgeContext({ settingsScope, pluginNavigation: { openItem }, slots: { entries: () => [{ options: { key: 'other' } }] } })
+    expect(await openPluginSettings()).toBe(false)
+    expect(settingsScopeOf()).toBe(settingsScope)
+    expect(openItem).not.toHaveBeenCalled()
+  })
+
+  it('stays in the panel if the host cannot supply a usable scope', async () => {
+    const openItem = vi.fn()
+    setBridgeContext({ slots, pluginNavigation: { openItem } })
+    expect(await openPluginSettings()).toBe(false)
+    expect(openItem).not.toHaveBeenCalled()
+    setBridgeContext({ get() { throw new Error('unsupported') } })
+    expect(settingsScopeOf()).toBeUndefined()
+    expect(await openPluginSettings()).toBe(false)
+  })
+
+  it.each([
+    () => false,
+    () => { throw new Error('missing item') },
+    async () => { throw new Error('unavailable') },
+  ])('falls back when the host declines or fails to navigate', async (openItem) => {
+    setBridgeContext({ slots, settingsScope, pluginNavigation: { openItem } })
+    expect(await openPluginSettings()).toBe(false)
+    expect(settingsScopeOf()).toBe(settingsScope)
   })
 })

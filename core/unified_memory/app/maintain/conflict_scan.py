@@ -13,12 +13,13 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from ...domain.adjudication import parse_statement
 from ...domain.conflict import classify_against, subject_of
 from ...domain.facts import active_fact_lines
 from ...domain.policy import CANONICAL_DOCS
 from ...infra.store import lexical_search
 from ...infra.store.claims import forget_stats
-from ...infra.vault import canonical_path, read_maybe
+from ...infra.vault import canonical_dir, canonical_path, read_maybe
 from ..govern.queue import append_conflict, read_conflicts
 
 MAX_GROUP_PAIRS = 200
@@ -139,13 +140,17 @@ def scan_propagation(
     if not old_bare:
         return []
     suspects: list[dict] = []
+    prior = parse_statement(old_bare)
     for doc, line in _active_items(vault):
         if line == old_bare or line in exclude:
+            continue
+        candidate = parse_statement(line) if prior else None
+        if prior and candidate and prior.disjoint_scope(candidate):
             continue
         status, _hit = classify_against(line, [old_bare])
         if status != "conflict":
             continue
-        stats = forget_stats(vault, doc, line)
+        stats = forget_stats(vault, str(canonical_dir(vault) / doc), line)
         suspects.append({
             "new": line,
             "old": old_bare,

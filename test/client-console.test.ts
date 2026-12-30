@@ -1,69 +1,30 @@
-/**
- * Task 8 + Task 9 — the memory console: one search tab and four figure tabs.
- *
- * Two layers, deliberately:
- *
- *  1. structure assertions (static): the browser half is bundled against the DSH
- *     client runtime and there is no DOM here, so the tab list, the figure call
- *     sites and the "react only via deps.ts" rule are pinned at source level;
- *  2. behavior assertions (dynamic): the display decisions the console makes are
- *     real logic, so they live in `src/client/view.ts` — a module with no React
- *     import — and run their real code here. A static `toContain` cannot tell
- *     whether "unsupported" and "empty" render the same text.
- *
- * Why `view.ts` is separate from `Console.tsx`: the component imports
- * `../deps.ts`, which resolves to `react` and cannot be loaded in this Node
- * environment. Keeping the pure display logic in a React-free module is what
- * makes it testable at all — the alternative is asserting on strings and
- * hoping, which is exactly the escape this file exists to close.
- *
- * Every pure function below carries a mutation check in `describe('mutation')`:
- * the function is replaced by a known-wrong implementation and the test that
- * guards it is asserted to go red. A test that cannot fail proves nothing.
- *
- * @module test/client-console.test
- */
-
 import { describe, expect, it } from 'vitest'
-import { readFileSync, existsSync } from 'node:fs'
+import { readdirSync, readFileSync, existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { execSync } from 'node:child_process'
 
 import {
-  BADGE_TAB,
-  CONFLICT_ADVICE_LABEL,
-  CONFLICT_CHOICES,
-  CONFLICT_EMPTY,
-  CONFLICT_INCOMING_LABEL,
-  CONFLICT_LEAD,
-  CONFLICT_NOW_LABEL,
-  CONFLICT_RULES_NOTE,
-  conflictSourceHint,
-  CONSOLE_TABS,
-  TAB_LABEL,
   compactCount,
   conflictSides,
   decideOutcomeText,
   decideReasonText,
   healthRows,
-  healthSummary,
   highlightParts,
   openFailureText,
-  panelTabs,
-  panelSummary,
   searchFailureText,
-  splitHealth,
-  statKpis,
   IDLE_UPDATE,
   updateBadge,
   updateLine,
   updateNotice,
 } from '../src/client/view.ts'
-import type { ConflictItem, DoctorPayload, ReadState, StatsData, StatusPayload } from '../src/client/types.ts'
 
 const CONSOLE = readFileSync(new URL('../src/client/Console.tsx', import.meta.url), 'utf8')
 const STYLES = readFileSync(new URL('../src/client/styles.ts', import.meta.url), 'utf8')
+const CLIENT_DIR = new URL('../src/client/', import.meta.url)
+const RENDERERS = readdirSync(CLIENT_DIR)
+  .filter((filename) => filename.endsWith('.tsx'))
+  .map((filename) => readFileSync(new URL(filename, CLIENT_DIR), 'utf8'))
 const INDEX = readFileSync(new URL('../src/client/index.ts', import.meta.url), 'utf8')
 
 /**
@@ -71,11 +32,10 @@ const INDEX = readFileSync(new URL('../src/client/index.ts', import.meta.url), '
  *
  * Why this exists: the "wiring" assertions below are source-string checks, and
  * a bare `expect(src).toContain('useSearch')` is satisfied by a *mention* in a
- * comment just as well as by a real call. The header comment of `Console.tsx`
- * literally lists `useSearch` / `useConflicts(…)` / `dismissItem`, so the three
- * hook assertions could never go red — deleting the call, and even the import,
- * left them green (verified by mutation). Asserting against the comment-stripped
- * source is what makes "the call is wired" mean "there is code, not prose".
+ * comment just as well as by a real call — deleting the call, and even the
+ * import, would leave such an assertion green (verified by mutation).
+ * Asserting against the comment-stripped source is what makes "the call is
+ * wired" mean "there is code, not prose".
  *
  * This is a line-based scanner rather than one regex because `/* … *\/` and
  * `//` interact: a `//` inside a block comment is not a line comment, and a
@@ -118,76 +78,33 @@ function stripComments(src: string): string {
 
 const CONSOLE_CODE = stripComments(CONSOLE)
 
+function consoleSection(start: string, until: string): string {
+  const from = CONSOLE_CODE.indexOf(`function ${start}(`)
+  const end = CONSOLE_CODE.indexOf(`function ${until}(`, from)
+  expect(from, start).toBeGreaterThanOrEqual(0)
+  expect(end, until).toBeGreaterThan(from)
+  return CONSOLE_CODE.slice(from, end)
+}
+
 // ── Structure ──────────────────────────────────────────────────────
 
 describe('console structure', () => {
-  it('declares exactly the four tab ids, in order', () => {
-    // A pure-value assertion: stronger than four `toContain` string checks,
-    // because it also pins the order and the absence of extras. Order is the
-    // policy — the queue comes first because it is the only pane with a write.
-    expect(CONSOLE_TABS).toEqual(['inbox', 'search', 'health', 'stats'])
-  })
-
-  it('retires the two metadata tabs and the figure-per-tab strip', () => {
-    // 库全貌 / 系统 were read-only KV dumps nobody opened; the four figure tabs
-    // are now one 统计 pane. A leftover id would render a pane with no copy.
-    for (const gone of ['vault', 'system', 'activity', 'growth', 'makeup', 'top']) {
-      expect(CONSOLE_TABS as readonly string[]).not.toContain(gone)
-      expect(Object.keys(TAB_LABEL)).not.toContain(gone)
-    }
-    expect(Object.keys(TAB_LABEL)).toEqual([...CONSOLE_TABS])
-  })
-
-  it('puts the actionable pane first', () => {
-    // The inversion this test exists for: the console used to open on a chart
-    // while the pending count rode a tab you could not act from. A dashboard
-    // that opens on a heatmap is not a tool, so the queue has to lead.
-    expect(CONSOLE_TABS[0]).toBe('inbox')
-    expect(BADGE_TAB).toBe('inbox')
-  })
-
-  it('labels every tab, with no stale copy from the deleted ones', () => {
-    for (const t of CONSOLE_TABS) expect(TAB_LABEL[t].length).toBeGreaterThan(0)
-    // The exact strings the retired tabs used; a label left behind is a tab the
-    // user can read but not reach.
-    for (const old of ['库全貌', '系统', '访问', '生长', '构成', '排行']) {
-      expect(Object.values(TAB_LABEL)).not.toContain(old)
+  it('retires tab selection and the summary model from the UI, store and types', () => {
+    for (const file of readdirSync(CLIENT_DIR).filter(name => /\.tsx?$/.test(name))) {
+      const source = stripComments(readFileSync(new URL(file, CLIENT_DIR), 'utf8'))
+      expect(source, file).not.toMatch(/\b(?:CONSOLE_TABS|PANEL_TABS|TabId|PanelTab|PanelTabView|TAB_LABEL|TAB_PANE|BADGE_TAB)\b/)
+      expect(source, file).not.toMatch(/\b(?:TabBar|PaneOf|panelTabs|activeTab|setActiveTab|openSummaryTab)\b/)
+      expect(source, file).not.toMatch(/\b(?:panelSummary|PanelSummary(?:Input|Item)?|summaryValue)\b/)
+      expect(source, file).not.toMatch(/\b(?:InboxTab|SearchTab|HealthTab|StatsTab|MetricGrid|HealthSummary|healthSummary|splitHealth)\b/)
+      expect(source, file).not.toMatch(/\b(?:HEALTH_METRIC_KEYS|HEALTH_SETTING_KEYS|statKpis|countedDetail|seriesFromStats|usePreview)\b/)
     }
   })
 
-  it('renders the console, not just a bare constant', () => {
-    // Against the comment-stripped source: "renders the console" must mean the
-    // export exists in code, not that the header comment says "console".
-    expect(CONSOLE_CODE).toContain('export function Console')
-    expect(CONSOLE_CODE).toContain('CONSOLE_TABS')
-  })
-
-  it('uses the store hooks, not ad-hoc fetching', () => {
-    // Assert the CALL FORM, against the comment-stripped source.
-    //
-    // The original `expect(CONSOLE).toContain('useSearch')` was decorative: the
-    // header comment names every hook, so the assertion was satisfied by prose.
-    // Mutation-verified — deleting `useSearch()` *and* its import left the whole
-    // file green. So: strip comments, then require the hook to be INVOKED (an
-    // assignment `useSearch(`, not a bare mention in an import list). Deleting
-    // either the call or the import now fails here.
-    expect(CONSOLE_CODE).toMatch(/\bconst\s+\w+\s*=\s*useSearch\(/)
-    expect(CONSOLE_CODE).not.toMatch(/fetch\(/)
-  })
-
-  it('wires the pane to the conflict queue and nothing else', () => {
-    // One call site is the whole pane now: `useConflicts()` is read at the
-    // console root (the badge needs the same number) and handed down. The
-    // submission queue, its reader and its two buttons are deliberately gone —
-    // their owner is the promotion job, and the backlog is a health fact.
-    expect(CONSOLE_CODE).toMatch(/useConflicts\(\)/)
-    expect(CONSOLE_CODE).toMatch(/\bdecideConflict\(/)
-    expect(CONSOLE_CODE).toMatch(/conflicts:\s*props\.conflicts|\{\s*conflicts\s*\}/)
-    expect(CONSOLE_CODE).not.toMatch(/\bdismissItem\(/)
-    expect(CONSOLE_CODE).not.toMatch(/\bacceptItem\(/)
-    expect(CONSOLE_CODE).not.toMatch(/\bloadConflicts\s*\(/)
-    expect((CONSOLE_CODE.match(/=\s*useConflicts\(\)/g) ?? []).length).toBe(1)
-    expect(CONSOLE_CODE).toMatch(/h\(HealthTab, \{ status: props\.status, conflicts: props\.conflicts \}\)/)
+  it('reads only the supplied snapshot and leaves lookups to the search store', () => {
+    expect(CONSOLE_CODE).toContain('h(AutonomyOverview, { read: autonomy, onOpenActivity })')
+    expect(CONSOLE_CODE).toContain('useSearch()')
+    expect(CONSOLE_CODE).not.toMatch(/fetch\(|pendingQueue|useConflicts|useStats|useDoctor|useRepair|decideConflict/)
+    expect(STYLES).not.toMatch(/\.dsh-memory-(?:pending|finding|repair|confirm|kpis|update-dialog)/)
   })
 
   it('imports react api from deps only', () => {
@@ -205,100 +122,13 @@ describe('console structure', () => {
   })
 })
 
-// ── Figure wiring ──────────────────────────────────────────────────
-//
-// The console draws its four figures from the tabs, and the failure these
-// assertions exist for is the one a bare `toContain` cannot see: `Console.tsx`
-// IMPORTS every figure name, so `expect(CONSOLE_CODE).toContain('CalendarHeatmap')`
-// stays green with the component deleted from every pane (this repository has
-// shipped exactly that shape of bug once already — three `toContain('useSearch')`
-// assertions satisfied by the file's own header comment). So each assertion
-// below names the CALL, and the props object that feeds it.
-
-/**
- * The four figures: `[name, component]`. They share one 统计 pane now; the
- * first element is here to label the failure message, not to name a tab.
- */
-const FIGURE_TABS: ReadonlyArray<readonly [string, string]> = [
-  ['activity', 'CalendarHeatmap'],
-  ['growth', 'GrowthChart'],
-  ['makeup', 'BreakdownDonut'],
-  ['top', 'TopBars'],
-]
-
-/**
- * The source of one figure's CALL, or `''` when it is never called.
- *
- * Bounded to 120 characters on purpose. An unbounded `/CalendarHeatmap[\s\S]*?data=/`
- * would be satisfied by ANOTHER pane's `data:` further down the file — deleting
- * this figure's call would leave it green, which is the exact trap above.
- *
- * The call is located by BALANCING BRACKETS, not by a fixed-width window. A
- * character window is a layout assertion in disguise: reformatting the call
- * (prettier line breaks, an extra `aria-label`, a longer local name) pushes
- * `data:` past the horizon, and the test then reports "no data prop" for a call
- * that is present and correct. Measured against the old 120-char window, the
- * slack was about 50 characters — one attribute away from a false red.
- */
-function figureCall(name: string): string {
-  const at = CONSOLE_CODE.search(new RegExp('h\\(\\s*' + name + '\\s*,'))
-  if (at < 0) return ''
-  const open = CONSOLE_CODE.indexOf('(', at)
-  let depth = 0
-  for (let i = open; i < CONSOLE_CODE.length; i += 1) {
-    if (CONSOLE_CODE[i] === '(') depth += 1
-    else if (CONSOLE_CODE[i] === ')') {
-      depth -= 1
-      if (depth === 0) return CONSOLE_CODE.slice(at, i + 1)
-    }
-  }
-  return ''
-}
-
-describe('wiring: the four figures share one stats read inside one pane', () => {
-  it('loads the aggregate feed exactly once, so the four figures share it', () => {
-    // A call per figure would be four requests every time the pane mounts, and
-    // four payload copies that can drift apart between panes. Folding the four
-    // tabs into one pane made this easier to break, not harder: a pane that
-    // called `useStats()` for itself would still render correctly.
-    const loads = CONSOLE_CODE.match(/=\s*useStats\(\)/g) ?? []
-    expect(loads.length, 'useStats() must be called once, not once per figure').toBe(1)
-  })
-
-  it('invokes every figure with the stats payload, not merely imports it', () => {
-    for (const [tab, name] of FIGURE_TABS) {
-      const call = figureCall(name)
-      expect(call, `${name} is never invoked (tab: ${tab})`).not.toBe('')
-      expect(call, `${name} is invoked without a data prop`).toMatch(/\bdata\s*:/)
-      expect(call, `${name} is invoked without a status prop`).toMatch(/\bstatus\s*:/)
-    }
-  })
-
-  it('never pins a figure to a literal payload', () => {
-    // A pane wired to `data: null` or a frozen stub renders 暂无数据 forever
-    // while every other assertion in this file stays green.
-    for (const [, name] of FIGURE_TABS) {
-      expect(figureCall(name), `${name} does not read the payload`).not.toMatch(/data\s*:\s*(null|\[\]|\{)/)
-    }
-  })
-})
-
 describe('wiring: the search pane opens what it found', () => {
-  /** One function's source, from its declaration to the next section banner. */
-  function bodyFrom(start: string, until: string): string {
-    const at = CONSOLE_CODE.indexOf(start)
-    if (at < 0) return ''
-    const end = CONSOLE_CODE.indexOf(until, at)
-    return CONSOLE_CODE.slice(at, end < 0 ? CONSOLE_CODE.length : end)
-  }
-
   it('reads the opened hit through /doc, not through the inbox reader', () => {
     // `/note` reads 提交区 and refuses a canonical note, so a search hit opened
     // through it fails with `outside-inbox` — which reads like a vault problem
     // rather than a wrong endpoint. Both names appear in this file, so the
     // assertion is scoped to the search pane's own body.
-    const searchBody = bodyFrom('function SearchTab(', '// ── Health')
-    expect(searchBody, 'SearchTab was not found').not.toBe('')
+    const searchBody = consoleSection('SearchHits', 'Console')
     expect(searchBody).toMatch(/\bloadDoc\(/)
     expect(searchBody).not.toMatch(/\/note\b/)
   })
@@ -306,7 +136,7 @@ describe('wiring: the search pane opens what it found', () => {
   it('gives every hit a toggle, so a result is openable', () => {
     // A hit with no handler is a row you can only look at — exactly the state
     // this change exists to end.
-    const hitBody = bodyFrom('function Hit(', '// ── Inbox')
+    const hitBody = consoleSection('Hit', 'SearchBar')
     expect(hitBody).toMatch(/onToggle/)
     expect(hitBody).toMatch(/dsh-memory-action/)
     expect(CONSOLE_CODE).toMatch(/h\(Hit,\s*\{[\s\S]{0,400}?onToggle:/)
@@ -315,7 +145,7 @@ describe('wiring: the search pane opens what it found', () => {
   it('renders the opened body as text with its path', () => {
     // The path is the handoff: the panel cannot put a file into the user's
     // editor, so naming it is what lets them finish the job.
-    const hitBody = bodyFrom('function Hit(', '// ── Inbox')
+    const hitBody = consoleSection('Hit', 'SearchBar')
     expect(hitBody).toMatch(/dsh-memory-docpath/)
     // Corpus text as a child, never as markup.
     expect(hitBody).not.toMatch(/dangerouslySetInnerHTML/)
@@ -323,257 +153,11 @@ describe('wiring: the search pane opens what it found', () => {
 })
 
 describe('local async callbacks respect component lifetime', () => {
-  it('guards inbox, document, and clipboard callbacks after unmount', () => {
-    for (const name of ['InboxTab', 'SearchTab', 'CopyBrief']) {
-      const start = CONSOLE_CODE.indexOf(`function ${name}`)
-      const end = CONSOLE_CODE.indexOf('\nfunction ', start + 1)
-      const body = CONSOLE_CODE.slice(start, end < 0 ? CONSOLE_CODE.length : end)
-      expect(body, `${name} must be present`).toContain('const aliveRef = useRef(true)')
-      expect(body, `${name} must close its liveness guard`).toContain('aliveRef.current = false')
-      expect(body, `${name} must check liveness before applying async state`).toMatch(/if \(!?aliveRef\.current/)
-    }
-  })
-})
-
-describe('wiring: the stats pane answers before it draws', () => {
-  function statsBody(): string {
-    const at = CONSOLE_CODE.indexOf('function StatsTab(')
-    return at < 0 ? '' : CONSOLE_CODE.slice(at)
-  }
-
-  it('leads with the summary strip instead of a chart', () => {
-    const body = statsBody()
-    expect(body).toMatch(/statKpis\(/)
-    expect(body).toMatch(/dsh-memory-kpis/)
-  })
-
-  it('keeps composition and the calendar behind ONE disclosure', () => {
-    // Both are real information and the least actionable part of the pane; a
-    // native <details> means the collapsed pane runs no effect to stay hidden.
-    const body = statsBody()
-    expect(body).toMatch(/'details'/)
-    expect(body).toMatch(/'summary'/)
-    expect(body).toMatch(/dsh-memory-more-body/)
-  })
-
-  it('offers a retry when the feed failed, and says so while loading', () => {
-    const body = statsBody()
-    expect(body).toMatch(/props\.stats\.reload/)
-    expect(body).toMatch(/props\.stats\.status === 'loading'[\s\S]*h\(Skeleton, null\)/)
-    expect(body).not.toContain('正在读取统计数据')
-  })
-})
-
-describe('wiring: the health pane states a verdict', () => {
-  function healthBody(): string {
-    const at = CONSOLE_CODE.indexOf('function HealthTab(')
-    const end = CONSOLE_CODE.indexOf('// ── Figures', at)
-    return at < 0 ? '' : CONSOLE_CODE.slice(at, end < 0 ? CONSOLE_CODE.length : end)
-  }
-
-  it('derives the headline from the rows, not from a hardcoded string', () => {
-    const body = healthBody()
-    expect(body).toMatch(/healthSummary\(rows\)/)
-    expect(body).toMatch(/data-tone/)
-  })
-
-  it('uses the shared conflict feed and prevents duplicate doctor reloads', () => {
-    const body = healthBody()
-    expect(body).toMatch(/conflicts\.items === null \? null : conflicts\.items\.length/)
-    expect(body).toMatch(/disabled: doctor\.status === 'loading'/)
-  })
-
-  it('makes a failed repair retry send again instead of only clearing the card', () => {
-    const start = CONSOLE_CODE.indexOf("if (e.phase === 'failed')")
-    const end = CONSOLE_CODE.indexOf("if (e.phase === 'mismatch')", start)
-    const failed = CONSOLE_CODE.slice(start, end)
-    expect(failed).toMatch(/props\.repair\.send\(props\.finding\)/)
-    expect(failed).not.toMatch(/props\.repair\.clear\(code\)/)
-  })
-
-  it('splits counts from configuration instead of listing eight equal rows', () => {
-    const body = healthBody()
-    expect(body).toMatch(/splitHealth\(rows\)/)
-    expect(body).toMatch(/dsh-memory-metrics/)
-    expect(body).toMatch(/groups\.settings/)
-  })
-})
-
-describe('wiring: the pending count rides the queue it counts', () => {
-  it('badges a tab the console still renders', () => {
-    // The count must be rendered by SOME tab, or `stats.pending` is computed and
-    // never shown — and the class contract below reports .dsh-memory-pill as
-    // styled-but-never-rendered. The badge's home tab is display policy, so it
-    // travels as a view.ts constant: a second tab-id literal in the component is
-    // banned by the test above ("the tab ids should be declared once, in view.ts").
-    expect(CONSOLE_TABS).toContain(BADGE_TAB)
-    expect(panelTabs(3).find((tab) => tab.id === BADGE_TAB)?.badge).toBe(3)
-    expect(CONSOLE_CODE).toMatch(/tab\.badge !== null && tab\.badge > 0[\s\S]{0,120}dsh-memory-pill/)
-  })
-
-  it('spells out the subject for a reader who arrives at the badge cold', () => {
-    // 「需要你裁决」 says who decides, not what the number counts — and the strip
-    // is also read by screen readers and by anyone who lands on the tab stripped
-    // of its label. `title` is the only carrier of that meaning, so it needs an
-    // assertion of its own; without one it can be deleted and every other test
-    // in this file stays green.
-    expect(CONSOLE_CODE).toMatch(/title:\s*[^\n]*条需要你裁决/)
-  })
-
-  it('counts the queue this tab shows, not the inbox', () => {
-    // Two failure modes, one assertion. A badge fed from `stats.pending` counts
-    // the submission queue — work whose owner is the promotion job — so it lights
-    // up with things nobody has to do and teaches the reader to ignore it. And a
-    // badge counted separately from the list it labels can disagree with that
-    // list. Both are ruled out by requiring the number to come from the same
-    // `useConflicts()` read the pane renders.
-    expect(CONSOLE_CODE).toMatch(/const\s+waiting\s*=[^\n]*conflicts\.items/)
-    expect(CONSOLE_CODE).toMatch(/h\(TabBar,\s*\{[^}]*\bwaiting\b[^}]*\}\)/)
-    expect(CONSOLE_CODE).not.toMatch(/stats\?\.pending/)
-  })
-})
-
-// ── The pane asks one question ─────────────────────────────────────
-
-describe('the pane asks one question', () => {
-  function inboxBody(): string {
-    const at = CONSOLE_CODE.indexOf('function InboxTab(')
-    const end = CONSOLE_CODE.indexOf('// ── Search', at)
-    return at < 0 ? '' : CONSOLE_CODE.slice(at, end < 0 ? CONSOLE_CODE.length : end)
-  }
-
-  it('labels the tab with the question it actually asks', () => {
-    // 待确认 and 待处理 both promised a page of things to confirm. The page only
-    // ever held one queue that waits on a person; naming it after that queue is
-    // the difference between a page with a subject and a page with two.
-    expect(TAB_LABEL.inbox).toBe('需要你裁决')
-    for (const gone of ['待确认', '待处理', '待晋升的提交']) {
-      expect(Object.values(TAB_LABEL)).not.toContain(gone)
-    }
-  })
-
-  it('says there is nothing to rule on, instead of rendering a bare page', () => {
-    // Good news has to read as good news, and it has to be distinguishable from
-    // "this panel has nothing to say" — an empty pane with no sentence is what
-    // the old two-block layout looked like whenever both queues were clear.
-    expect(CONFLICT_EMPTY.title).toContain('没有')
-    expect(CONFLICT_EMPTY.title).not.toContain('暂无')
-    expect(CONFLICT_EMPTY.hint).toContain('Agent')
-    expect(inboxBody()).toMatch(/CONFLICT_EMPTY/)
-  })
-
-  it('never lists a submission or offers to promote one', () => {
-    // The submission queue belongs to the promotion job. Both halves of that
-    // decision — showing it and offering to act on it — have to stay gone: a
-    // read-only row would still put "facts nobody has promoted yet" in front of
-    // a reader who does not own them.
-    const body = inboxBody()
-    expect(body).not.toContain('收录')
-    expect(body).not.toContain('不采纳')
-    expect(body).not.toMatch(/\bacceptItem\(|\bdismissItem\(/)
-    // Backlog is a health number and 健康 already reports it; a copy here would
-    // split one signal across two pages and make neither the obvious place.
-    expect(body).not.toMatch(/inboxSummary|收件箱/)
-  })
-
-  it('tells "could not read" apart from "nothing to rule on"', () => {
-    // The two states sit one branch apart and arrive as the same `null`.
-    // Collapsing them tells the reader the queue is clear at the exact moment
-    // the core is down — the one moment that silence becomes a lie. The slice
-    // is the failure branch specifically, so a regression that renders the
-    // empty state from it is caught rather than merely "mentioned somewhere".
-    const body = inboxBody()
-    const at = body.indexOf('conflicts.items === null')
-    expect(at).toBeGreaterThan(-1)
-    const failedBranch = body.slice(at, body.indexOf('rows.length === 0'))
-    expect(failedBranch).toContain('裁决队列读不到')
-    expect(failedBranch).toMatch(/conflicts\.reload/)
-    expect(failedBranch).toMatch(/Skeleton/)
-    expect(failedBranch).not.toMatch(/CONFLICT_EMPTY|Empty\(/)
-  })
-
-  it('asks the three rulings on a conflicting fact, not a yes/no', () => {
-    // A conflict is not "keep it or not": the new fact and an existing line
-    // describe the same thing differently. The labels are the user's words;
-    // the values are the core's tokens.
-    const labels = CONFLICT_CHOICES.map((c) => c.label)
-    expect(labels).toEqual(['取代', '保留旧', '共存'])
-    expect(CONFLICT_CHOICES.map((c) => c.value)).toEqual(['用新', '保留旧', '并存'])
-    // `跳过` is absent on purpose: it dequeues the entry AND suppresses the
-    // fact forever, so a "skip" button would silently settle a question the
-    // user declined to answer.
-    expect(CONFLICT_CHOICES.some((c) => c.value === '跳过')).toBe(false)
-
-    const body = inboxBody()
-    expect(body).toMatch(/CONFLICT_CHOICES/)
-    expect(body).toMatch(/askRule\(it\.key, c\.value\)/)
-  })
-
-  it('names the question a scan source queued, not the machine', () => {
-    // P1-3 (supersede sweep) and 3B (drift verify) enqueue suspects a HUMAN
-    // must judge; the meta line only says 来自 supersede-scan, which names
-    // the machine, not the question. Each known source gets a sentence that
-    // says what to check; an unknown source gets NO invented words — the
-    // 来自 … line is the honest fallback there.
-    expect(conflictSourceHint('supersede-scan')).toContain('旧值')
-    expect(conflictSourceHint('drift-verify')).toContain('源会话')
-    expect(conflictSourceHint('dsh-20260101-000000-01.md')).toBe('')
-    expect(conflictSourceHint(undefined)).toBe('')
-    expect(inboxBody()).toMatch(/conflictSourceHint\(it\.source\)/)
-  })
-
-  it('explains why the conflicts have their own block', () => {
-    expect(CONFLICT_LEAD).toContain('同一个位置')
-    // The lead used to end at "点一下选一个", which described a queue the reader
-    // had to clear alone. It now has to say who does this work by default, or
-    // the advice block underneath reads as an opinion nobody asked for.
-    expect(CONFLICT_LEAD).toContain('交给 Agent')
-    expect(CONFLICT_LEAD).toContain('照着点')
-    expect(inboxBody()).toMatch(/CONFLICT_LEAD/)
-  })
-
-  it('shows both sides of a conflict, never just the new fact', () => {
-    // "新的：…" alone is unanswerable — you cannot rule on a replacement without
-    // seeing what it would replace. Both sides are rendered, each labelled by
-    // its ROLE: 新的/旧的 makes the reader work out which one is stored today.
-    const body = inboxBody()
-    expect(body).toContain('CONFLICT_NOW_LABEL')
-    expect(body).toContain('CONFLICT_INCOMING_LABEL')
-    expect(CONFLICT_NOW_LABEL).toBe('记忆里现在是')
-    expect(CONFLICT_INCOMING_LABEL).toBe('这次提交的是')
-    // Both sides go through the same renderer, so neither can lose its diff.
-    expect(body.match(/factLine\(/g)?.length).toBe(2)
-  })
-
-  it('says what each button does without needing a hover', () => {
-    // The same sentence used to live only in `title`, which appears exactly
-    // when the reader has already decided to click.
-    expect(CONFLICT_RULES_NOTE).toContain('取代')
-    expect(CONFLICT_RULES_NOTE).toContain('保留旧')
-    expect(CONFLICT_RULES_NOTE).toContain('共存')
-    expect(inboxBody()).toContain('CONFLICT_RULES_NOTE')
-  })
-
-  it('puts the agent’s judgement on the row, above the buttons it recommends', () => {
-    // A recommendation the reader has to hover, or match against four buttons
-    // by memory, is not a recommendation. The block renders after both sides
-    // and before the action row, and the matching button carries the label.
-    const body = inboxBody()
-    expect(body).toContain('CONFLICT_ADVICE_LABEL')
-    expect(CONFLICT_ADVICE_LABEL).toBe('Agent 的判断')
-    expect(body).toContain('sides.advice')
-    expect(body).toContain('dsh-memory-advicebody')
-    expect(body).toContain('（Agent 建议）')
-    // The class has to be CHOSEN by the comparison, not merely computed next to
-    // it — a `suggested` that nothing consumes is a highlight that never
-    // appears, and the assertion above would still pass (verified by mutation).
-    expect(body).toMatch(/className: suggested \? 'dsh-memory-action dsh-memory-action-suggested'/)
-    expect(body).toMatch(/suggested \? c\.label \+ '（Agent 建议）'/)
-    // Order is the argument: sides first, then the judgement, then the buttons.
-    // Advice above the facts would be a verdict before the evidence.
-    const adviceAt = body.indexOf('CONFLICT_ADVICE_LABEL')
-    expect(adviceAt).toBeGreaterThan(body.indexOf('CONFLICT_INCOMING_LABEL'))
-    expect(adviceAt).toBeLessThan(body.indexOf('CONFLICT_CHOICES'))
+  it('guards document callbacks after unmount', () => {
+    const body = consoleSection('SearchHits', 'Console')
+    expect(body).toContain('const aliveRef = useRef(true)')
+    expect(body).toContain('aliveRef.current = false')
+    expect(body).toContain('if (!aliveRef.current || request !== docRequest.current) return')
   })
 })
 
@@ -713,7 +297,6 @@ describe('turn a refusal into a sentence', () => {
 
 describe('healthRows', () => {
   const healthy = {
-    stats: { memories: 460, vectors: 455, pending: 2 },
     indexOk: true,
     conflicts: 0,
     recallMode: 'auto',
@@ -727,12 +310,15 @@ describe('healthRows', () => {
     rows.find(function (r) { return r.key === key })!.value
 
   it('renders an unread core as unknown, never as zero', () => {
-    // "0 条记忆" is a claim about the vault. A core that did not answer has made
-    // no claim, so every count must read "—".
-    const rows = healthRows({ ...healthy, stats: null, indexOk: null, conflicts: null })
-    for (const key of ['memories', 'vectors', 'pending', 'index', 'conflicts']) {
+    const rows = healthRows({ ...healthy, indexOk: null, conflicts: null })
+    for (const key of ['index', 'conflicts']) {
       expect(value(rows, key), `${key} invented a reading`).toBe('—')
     }
+  })
+
+  it('keeps only runtime facts when the caller does not request the conflict check', () => {
+    const rows = healthRows({ ...healthy, conflicts: undefined, catchup: { ran: true } })
+    expect(rows.map(row => row.key)).toEqual(['index', 'recall', 'prefix', 'version', 'lifecycle'])
   })
 
   it('flags the three states a user may have to act on', () => {
@@ -760,100 +346,6 @@ describe('healthRows', () => {
   })
 })
 
-// ── healthSummary: the verdict above the grid ───────────────────────
-
-describe('healthSummary', () => {
-  const healthy = {
-    stats: { memories: 460, vectors: 455, pending: 2 },
-    indexOk: true,
-    conflicts: 0,
-    recallMode: 'auto',
-    agentName: 'dsh-desktop',
-    agentSource: 'profile',
-    version: '0.8.0',
-  }
-
-  it('opens on "运行正常" when nothing is wrong', () => {
-    const got = healthSummary(healthRows(healthy))
-    expect(got.tone).toBe('ok')
-    expect(got.title).toBe('运行正常')
-  })
-
-  it('names the rows it wants acted on, so the verdict is auditable', () => {
-    // "2 项需要处理" without the labels sends the reader hunting through eight
-    // rows to find out WHICH two.
-    const got = healthSummary(healthRows({
-      ...healthy, indexOk: false, conflicts: 4,
-    }))
-    expect(got.tone).toBe('warn')
-    expect(got.title).toContain('2')
-    expect(got.detail).toContain('索引')
-    expect(got.detail).toContain('冲突')
-  })
-
-  it('does not report a healthy library when the core answered nothing', () => {
-    // Every row muted means the core said nothing. "运行正常" there would be a
-    // guarantee issued by an absence — the single most misleading thing this
-    // pane could print.
-    const got = healthSummary(healthRows({
-      stats: null, indexOk: null, conflicts: null, recallMode: null,
-      agentName: null, agentSource: null, version: null,
-    }))
-    expect(got.tone).toBe('muted')
-    expect(got.title).not.toContain('正常')
-  })
-
-  it('still gives a verdict when only SOME readings are missing', () => {
-    // A failed conflict read must not silence a pane whose other seven rows are
-    // fine — that would trade one blind spot for a blank panel.
-    const rows = healthRows({
-      ...healthy, conflicts: null,
-    })
-    const got = healthSummary(rows)
-    expect(got.tone).toBe('ok')
-  })
-})
-
-describe('splitHealth', () => {
-  const rows = healthRows({
-    stats: { memories: 1, vectors: 1, pending: 0 },
-    indexOk: true,
-    conflicts: 0,
-    recallMode: 'auto',
-    agentName: 'dsh',
-    agentSource: 'profile',
-    version: '0.8.0',
-  })
-
-  it('puts the four counts in the metric grid', () => {
-    const got = splitHealth(rows)
-    expect(got.metrics.map(function (r) { return r.key }))
-      .toEqual(['memories', 'vectors', 'pending', 'conflicts'])
-  })
-
-  it('puts the configuration facts in the row list', () => {
-    const got = splitHealth(rows)
-    expect(got.settings.map(function (r) { return r.key }))
-      .toEqual(['index', 'recall', 'prefix', 'version'])
-  })
-
-  it('keeps every row exactly once', () => {
-    const got = splitHealth(rows)
-    expect(got.metrics.length + got.settings.length).toBe(rows.length)
-  })
-
-  it('follows the group constants, not the input order', () => {
-    // A card that moves between reads is worse than one in a fixed spot.
-    const reversed = rows.slice().reverse()
-    const got = splitHealth(reversed)
-    expect(got.metrics.map(function (r) { return r.key })).toEqual(
-      splitHealth(rows).metrics.map(function (r) { return r.key }),
-    )
-  })
-})
-
-// ── compactCount / statKpis: the stats summary strip ────────────────
-
 describe('compactCount', () => {
   it('keeps small counts exact', () => {
     expect(compactCount(0)).toBe('0')
@@ -874,38 +366,12 @@ describe('compactCount', () => {
   })
 
   it('reports a non-number as unknown rather than as 0', () => {
-    // Same rule as healthRows: a count that was not computed is not a zero.
     expect(compactCount(Number.NaN)).toBe('—')
     expect(compactCount(Infinity)).toBe('—')
   })
 
   it('clamps a negative reading instead of printing a negative count', () => {
     expect(compactCount(-5)).toBe('0')
-  })
-})
-
-describe('statKpis', () => {
-  const data = {
-    daily: [], access: [], importance: [],
-    types: [{ type: 'fact', count: 3 }, { type: 'pref', count: 1 }],
-    top: [],
-    span: { start: '2026-01-01', end: '2026-10-01' },
-    totals: { memories: 460, vectors: 455, accesses: 1280, inbox: 2 },
-  }
-
-  it('answers "how big" before any chart is drawn', () => {
-    const got = statKpis(data)
-    expect(got.map(function (k) { return k.key })).toEqual(
-      ['memories', 'accesses', 'types', 'inbox'],
-    )
-    expect(got.find(function (k) { return k.key === 'memories' })!.value).toBe('460')
-    expect(got.find(function (k) { return k.key === 'types' })!.value).toBe('2')
-  })
-
-  it('returns nothing at all for a payload that could not be read', () => {
-    // Four zeroes would be a claim about the vault; an empty strip lets the
-    // pane show its failure notice instead.
-    expect(statKpis(null)).toEqual([])
   })
 })
 
@@ -1026,9 +492,9 @@ describe('console styles', () => {
 
   it('has the console classes the component references', () => {
     for (const cls of [
-      'dsh-memory-tabs', 'dsh-memory-tab', 'dsh-memory-card', 'dsh-memory-row',
+      'dsh-memory-facts', 'dsh-memory-events', 'dsh-memory-card', 'dsh-memory-row',
       'dsh-memory-console', 'dsh-memory-pane', 'dsh-memory-empty',
-      'dsh-memory-skeleton', 'dsh-memory-search', 'dsh-memory-pill',
+      'dsh-memory-skeleton', 'dsh-memory-search', 'dsh-memory-sync',
       'dsh-memory-bar', 'dsh-memory-action',
     ]) {
       expect(STYLES, `missing .${cls}`).toContain(`.${cls}`)
@@ -1039,21 +505,11 @@ describe('console styles', () => {
     expect(STYLES).toContain('pointer-events: auto')
   })
 
-  it('only references classes that Console.tsx, Panel.tsx or Figures.tsx actually define', () => {
+  it('only references classes that client components actually define', () => {
     // Guards the reverse drift: a style rule for a class nothing renders is
     // dead weight, and a class the component renders with no rule is naked.
-    //
-    // Figures.tsx joined the renderer set in fix round 1. It is a third client
-    // component with its own class names, so leaving it out made this test
-    // report "dsh-memory-figure is styled but never rendered" for all 17 of the
-    // figure classes. The assertion is unchanged — the set of components that
-    // can render a class was simply incomplete. The opposite direction (a class
-    // Figures.tsx RENDERS with no rule) is pinned in
-    // test/client-figures.test.ts, which is the test that would have caught C-1.
-    const panel = readFileSync(new URL('../src/client/Panel.tsx', import.meta.url), 'utf8')
-    const figures = readFileSync(new URL('../src/client/Figures.tsx', import.meta.url), 'utf8')
     const used = new Set<string>()
-    for (const src of [CONSOLE, panel, figures]) {
+    for (const src of RENDERERS) {
       for (const m of src.matchAll(/dsh-memory-[a-z0-9-]+/g)) used.add(m[0])
     }
     const declared = new Set<string>()
@@ -1078,11 +534,11 @@ describe('console styles', () => {
     const strip = (text: string): string => text
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/^\s*\/\/.*$/gm, '')
-    const panel = readFileSync(new URL('../src/client/Panel.tsx', import.meta.url), 'utf8')
-    const figures = readFileSync(new URL('../src/client/Figures.tsx', import.meta.url), 'utf8')
     const rendered = new Set<string>()
-    for (const src of [CONSOLE, panel, figures]) {
-      for (const m of strip(src).matchAll(/dsh-memory-[a-z0-9-]+/g)) rendered.add(m[0])
+    for (const src of RENDERERS) {
+      for (const m of strip(src).matchAll(/className:\s*['"`]([^'"`]+)['"`]/g)) {
+        for (const cls of m[1].matchAll(/dsh-memory-[a-z0-9-]+/g)) rendered.add(cls[0])
+      }
     }
     const declared = new Set<string>()
     for (const m of STYLES.matchAll(/\.(dsh-memory-[a-z0-9-]+)/g)) declared.add(m[1])
@@ -1458,7 +914,7 @@ describe('contrast: the card boundary is visible against the page', () => {
     // 1.16:1 of fill difference cannot carry the boundary on its own; the card
     // must also declare a stroke stronger than the hairline l1. Read the rule
     // from the console section, past the leftover pre-console `.dsh-memory-card`.
-    const consoleCss = STYLES.slice(STYLES.indexOf('── Console tabs'))
+    const consoleCss = STYLES.slice(STYLES.indexOf('.dsh-memory-console {'))
     const card = consoleCss.slice(consoleCss.indexOf('.dsh-memory-card {'))
     const rule = card.slice(0, card.indexOf('}'))
     expect(rule).toMatch(/border:\s*1px solid var\(--dsw-alias-(border-l2|border-l3)\)/)
@@ -1488,14 +944,7 @@ const PANEL_CODE = stripComments(PANEL)
 
 describe('wiring: MemorySheet renders the Console', () => {
   it('imports Console from the component module, not from view', () => {
-    expect(PANEL_CODE).toMatch(/import\s*\{\s*Console\s*\}\s*from\s*['"]\.\/Console\.tsx['"]/)
-  })
-
-  it('passes the live status payload into it', () => {
-    // Not merely `h(Console, null)` — the sheet must forward the store data,
-    // or the system tab shows "—" for a vault that is actually connected.
-    const call = PANEL_CODE.slice(PANEL_CODE.indexOf('h(Console'))
-    expect(call.slice(0, call.indexOf(')'))).toMatch(/status\s*:/)
+    expect(PANEL_CODE).toMatch(/import\s*\{[^}]*\bConsole\b[^}]*\}\s*from\s*['"]\.\/Console\.tsx['"]/)
   })
 
   it('renders it on the production path', () => {
@@ -1504,39 +953,6 @@ describe('wiring: MemorySheet renders the Console', () => {
     // console never appears even though every unit test above still passes.
     expect(PANEL_CODE).toMatch(/export function MemorySheet\(\)/)
     expect(PANEL_CODE).toMatch(/h\(MemorySheet,\s*null\)/)
-  })
-
-  it('derives the update surface from the live payload, not a constant', () => {
-    // The header change only means something if the version pair is computed
-    // from the registry answer already in the store. A hardcoded string would
-    // render identically in a fixture and lie on every real install.
-    expect(PANEL_CODE).toMatch(
-      /updateNotice\(\s*data\?\.latestVersion\s*,\s*data\?\.updateAvailable\s*\)/,
-    )
-    const pair = PANEL_CODE.slice(PANEL_CODE.indexOf("'dsh-memory-ver-next'"))
-    expect(pair.slice(0, 80)).toContain('notice.next')
-  })
-})
-
-describe('wiring: the four tabs come from CONSOLE_TABS', () => {
-  it('derives the tab strip from the constant instead of four literals', () => {
-    // The mutation to catch: replacing `panelTabs(...)` with four
-    // hand-written buttons. That would still render four tabs and still pass
-    // the value test on CONSOLE_TABS itself — the array would simply stop
-    // driving anything.
-    expect(CONSOLE_CODE).toMatch(/panelTabs\(props\.waiting\)\.map\(/)
-  })
-
-  it('does not hardcode the tab list a second time', () => {
-    // Exactly one occurrence of the tab-id tuple: the one inside the
-    // CONSOLE_TABS declaration. A second copy in the render path means the
-    // constant can drift away from what is drawn.
-    const literals = CONSOLE_CODE.match(/'search'|"search"/g) ?? []
-    expect(literals.length, 'the tab ids should be declared once, in view.ts').toBe(0)
-  })
-
-  it('keeps the labels keyed by tab so no tab can be added without copy', () => {
-    expect(CONSOLE_CODE).toMatch(/TAB_LABEL\[t\]/)
   })
 })
 
@@ -1595,9 +1011,8 @@ describe('updateNotice', () => {
     const n = updateNotice('0.8.0', true)
     expect(n.next).toBe('0.8.0')
     expect(n.text).toContain('0.8.0')
-    // The next step is the badge, not a manual reinstall: the sheet has to
-    // point at the thing that actually installs.
-    expect(n.text).toContain('可更新')
+    expect(n.text).toContain('面板顶部的「可更新」')
+    expect(n.text).toContain('确认')
   })
 
   it('stays silent while the registry answer is unknown', () => {
@@ -1679,7 +1094,7 @@ describe('mutation: updateNotice', () => {
     // because it sends people to reinstall nothing.
     const mutant = function (latest: string | null | undefined, _a: boolean | null | undefined) {
       return typeof latest === 'string' && latest !== ''
-        ? { next: latest, text: '有新版本 v' + latest + '，点侧边栏的「可更新」即可安装。' }
+        ? { next: latest, text: '有新版本 v' + latest }
         : { next: null, text: null }
     }
     const assert = function (f: typeof updateNotice) {
@@ -1691,8 +1106,6 @@ describe('mutation: updateNotice', () => {
   })
 
   it('goes red when the version is shown but the next step is not', () => {
-    // A bare "→ v0.8.0" says something changed but not what to do about it;
-    // pointing at the badge is the actionable half of the notice.
     const mutant = function (latest: string | null | undefined, a: boolean | null | undefined) {
       return { next: updateNotice(latest, a).next, text: null }
     }
@@ -1765,6 +1178,7 @@ describe('updateLine', () => {
     const line = updateLine(waiting, { phase: 'failed', version: null, reason: 'already-installed' })
     expect(line).toContain('更新失败')
     expect(line).toContain('already-installed')
+    expect(line).toContain('面板顶部的「更新失败」')
     expect(line).not.toContain('有新版本')
   })
 
@@ -1782,21 +1196,18 @@ describe('updateLine', () => {
 
 describe('mutation: healthRows', () => {
   it('goes red when an unread core is reported as zero', () => {
-    // "0 条记忆" is a claim; a dead core has made none. The mutant collapses
-    // the two, which is the exact lie this pane exists to avoid.
     type Input = Parameters<typeof healthRows>[0]
     const mutant = function (input: Input) {
       return healthRows(input).map(function (r) {
-        return input.stats === null ? { ...r, value: '0' } : r
+        return r.tone === 'muted' ? { ...r, value: '0' } : r
       })
     }
     const assert = function (f: typeof healthRows) {
       const rows = f({
-        stats: null, indexOk: null, conflicts: null,
+        indexOk: null, conflicts: null,
         recallMode: null, agentName: null, agentSource: null, version: null,
       })
-      const memories = rows.find(function (r) { return r.key === 'memories' })!
-      expect(memories.value).toBe('—')
+      expect(rows.find(row => row.key === 'conflicts')?.value).toBe('—')
     }
     assert(healthRows)
     expect(function () { assert(mutant) }).toThrow()
@@ -1843,44 +1254,6 @@ describe('mutation: highlightParts', () => {
   })
 })
 
-describe('mutation: healthSummary', () => {
-  it('goes red when an unanswered core is reported as healthy', () => {
-    // The plausible "simplification": always return a green headline, since
-    // warn rows already draw their own emphasis. It turns a dead core into the
-    // most reassuring thing the pane can say.
-    const allMuted = healthRows({
-      stats: null, indexOk: null, conflicts: null, recallMode: null,
-      agentName: null, agentSource: null, version: null,
-    })
-    const mutant = function () {
-      return { tone: 'ok' as const, title: '运行正常', detail: '' }
-    }
-    const assert = function (f: typeof healthSummary) {
-      expect(f(allMuted).tone).not.toBe('ok')
-    }
-    assert(healthSummary)
-    expect(function () { assert(mutant) }).toThrow()
-  })
-
-  it('goes red when the warning labels are dropped from the detail', () => {
-    // A count without the labels ("2 项需要处理") makes the reader hunt through
-    // the grid to find which two.
-    const rows = healthRows({
-      stats: { memories: 1, vectors: 1, pending: 0 },
-      indexOk: false, conflicts: 2, recallMode: 'auto',
-      agentName: 'dsh', agentSource: 'profile', version: '0.8.0',
-    })
-    const mutant = function () {
-      return { tone: 'warn' as const, title: '2 项需要处理', detail: '' }
-    }
-    const assert = function (f: typeof healthSummary) {
-      expect(f(rows).detail).toContain('索引')
-    }
-    assert(healthSummary)
-    expect(function () { assert(mutant) }).toThrow()
-  })
-})
-
 describe('mutation: compactCount', () => {
   it('goes red when the 万 threshold is off by a factor of ten', () => {
     // Reading "12480" as 12.5 万 is the kind of unit slip that makes a dashboard
@@ -1896,26 +1269,6 @@ describe('mutation: compactCount', () => {
       expect(f(12480)).toBe('1.2 万')
     }
     assert(compactCount)
-    expect(function () { assert(mutant) }).toThrow()
-  })
-})
-
-describe('mutation: statKpis', () => {
-  it('goes red when an unread payload becomes four zeroes', () => {
-    // "0 条记忆" is a claim about the vault; a failed read made no claim. The
-    // mutant is the natural refactor: default the totals and always render.
-    const mutant = function () {
-      return [
-        { key: 'memories', label: '记忆', value: '0' },
-        { key: 'accesses', label: '被取用', value: '0' },
-        { key: 'types', label: '类型', value: '0' },
-        { key: 'inbox', label: '待晋升', value: '0' },
-      ]
-    }
-    const assert = function (f: typeof statKpis) {
-      expect(f(null)).toEqual([])
-    }
-    assert(statKpis)
     expect(function () { assert(mutant) }).toThrow()
   })
 })
@@ -2057,18 +1410,8 @@ describe('contrast: light theme is covered, not just dark', () => {
 
   it('the console sheet does not paint caption greys with light-unsafe tertiary', () => {
     if (!THEMES) return
-    // The real contract on OUR side: wherever the console asks for a small,
-    // de-emphasised grey that lands on a card, it must be a token that clears
-    // AA in the light theme too. `tertiary` is 3.71:1 there, so the sheet's
-    // sheet-level caption greys (version, note, card-count) use `secondary`.
-    //
-    // Scoped to the rules that paint on a light card: `.dsh-memory-ver`,
-    // `.dsh-memory-note`, `.dsh-memory-cardcount`, and `.dsh-memory-empty-title`
-    // are the caption-sized greys inside the sheet. Each must resolve to
-    // something ≥4.5:1 on the light card.
-    const lightCard = tokenHex('--dsw-alias-bg-layer-2', THEMES.light, '#ffffff')
     const captionClasses = [
-      '.dsh-memory-ver', '.dsh-memory-note',
+      '.dsh-memory-facts dt', '.dsh-memory-note',
       '.dsh-memory-cardcount', '.dsh-memory-empty-title',
     ]
     for (const cls of captionClasses) {
@@ -2087,87 +1430,4 @@ describe('contrast: light theme is covered, not just dark', () => {
     }
   })
 
-  it('the pending pill stays legible in the light theme', () => {
-    if (!THEMES) return
-    // Round 2's pill used `bg-layer-1` as ink: #232324 on dark (fine), but
-    // #ffffff on light, i.e. white-on-amber ≈ 1.9:1. The ink must be a FIXED
-    // deep neutral that does not flip with the theme.
-    const pillAt = STYLES.indexOf('.dsh-memory-pill {')
-    const rule = STYLES.slice(pillAt, STYLES.indexOf('}', pillAt))
-    const ink = rule.match(/[^-]color:\s*var\((--dsw-[a-z0-9-]+)\)/)![1]
-    expect(ink, 'pill ink must not be a theme-flipping layer token').not.toMatch(/bg-layer/)
-
-    for (const which of ['dark', 'light'] as const) {
-      const vars = THEMES[which]
-      const fill = tokenHex('--dsw-alias-state-warn-secondary', vars, '#ffffff')
-      const text = tokenHex(ink, vars, fill)
-      expect(text, `${which}: pill ink did not resolve`).toMatch(/^#[0-9a-f]{6}$/)
-      expect(
-        contrast(text, fill),
-        `${which}: pill text on amber is ${contrast(text, fill).toFixed(2)}:1 — below AA`,
-      ).toBeGreaterThanOrEqual(4.5)
-    }
-  })
-})
-
-
-describe('panelSummary', () => {
-  function state<T>(phase: ReadState<T>['phase'], data: T | null): ReadState<T> {
-    return { phase, data, error: null, requestedAt: null, receivedAt: null }
-  }
-
-  const status: StatusPayload = {
-    index: { ok: true },
-    stats: { memories: 42, vectors: 39, pending: 3 },
-    recall: { mode: 'auto' },
-  }
-  const stats: StatsData = {
-    daily: [], access: [], types: [], importance: [], top: [],
-    span: { start: null, end: null },
-    totals: { memories: 42, vectors: 39, accesses: 128, inbox: 3 },
-  }
-  const conflict: ConflictItem = {
-    key: 'k', new: 'new', old: 'old', source: 'agent', doc: 'note.md',
-  }
-  const doctor: DoctorPayload = {
-    status: 'ok',
-    issues: [{ severity: 'warn', code: 'duplicate', message: 'duplicate', hint: 'fix' }],
-    counts: null,
-  }
-
-  it('prioritizes real conflict, library, health, and stats readings', () => {
-    const items = panelSummary({
-      status: state('success', status),
-      conflicts: state('success', [conflict]),
-      stats: state('success', stats),
-      doctor: state('success', doctor),
-    })
-    expect(items.map((item) => item.key)).toEqual(['attention', 'library', 'health', 'activity'])
-    expect(items[0].value).toBe('1 条')
-    expect(items[1].value).toBe('42')
-    expect(items[2].value).toBe('需处理')
-    expect(items[3].value).toBe('128')
-  })
-
-  it('keeps unread routes visibly unknown instead of inventing zeroes', () => {
-    const items = panelSummary({
-      status: state('loading', null),
-      conflicts: state('loading', null),
-      stats: state('idle', null),
-      doctor: state('idle', null),
-    })
-    expect(items.map((item) => item.value)).toEqual(['读取中', '读取中', '读取中', '读取中'])
-  })
-
-  it('does not show a stale status snapshot after the status read fails', () => {
-    const items = panelSummary({
-      status: state('error', status),
-      conflicts: state('idle', null),
-      stats: state('idle', null),
-      doctor: state('idle', null),
-    })
-    expect(items[1].value).toBe('不可用')
-    expect(items[1].value).not.toBe('42')
-    expect(items[2].value).toBe('不可用')
-  })
 })

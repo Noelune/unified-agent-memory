@@ -33,6 +33,9 @@ vi.mock('../src/utils.ts', async (importOriginal) => ({
 import * as host from '../src/index.ts'
 import { PREVIEW_VIEWS } from '../src/route-preview.ts'
 import { runCore } from '../src/utils.ts'
+import { readPreviewSnapshot } from '../src/preview-snapshot.ts'
+
+vi.mock('../src/preview-snapshot.ts', () => ({ readPreviewSnapshot: vi.fn() }))
 
 /**
  * The `Host` a local client sends. The routes fence on it: a browser can be
@@ -92,9 +95,12 @@ function capture() {
 }
 
 async function getPreview(url: string) {
-  vi.mocked(runCore).mockResolvedValue({ ok: true, output: JSON.stringify({
-    ok: true, command: 'preview',
-    data: { view: 'pending', status: 'ok', count: 0, items: [] } }) })
+  vi.mocked(runCore).mockReset().mockResolvedValue({ ok: true, output: JSON.stringify({
+    ok: true, command: 'preview', data: { view: 'conflicts', status: 'ok', count: 0, items: [] },
+  }) })
+  vi.mocked(readPreviewSnapshot).mockReset().mockImplementation(async (_cfg, view) => JSON.stringify({
+    ok: true, command: 'preview', data: { view, status: 'ok', count: 0, items: [] },
+  }))
 
   const { ctx, routes } = makeCtx()
   host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
@@ -127,16 +133,27 @@ describe('GET /preview view validation', () => {
     expect(JSON.parse(out.body)).toEqual({ ok: false, error: 'unknown view' })
     // The typo must not have reached the core at all.
     expect(vi.mocked(runCore)).not.toHaveBeenCalled()
+    expect(readPreviewSnapshot).not.toHaveBeenCalled()
   })
 
   it.each([...PREVIEW_VIEWS])('lets the legal view %s through', async (view) => {
-    const out = await getPreview(`/api/dsh-unified-agent-memory/preview?view=${view}`)
+    const out = await getPreview(`/api/dsh-unified-agent-memory/preview?view=${view}&limit=999`)
     expect(out.code).toBe(200)
+    expect(JSON.parse(out.body)).toMatchObject({ view, ok: true })
+    if (view === 'conflicts') {
+      expect(runCore).toHaveBeenCalledWith(expect.anything(), ['preview', view, '--limit', '100', '--json'],
+        { env: { PYTHONDONTWRITEBYTECODE: '1' } })
+      expect(readPreviewSnapshot).not.toHaveBeenCalled()
+    } else {
+      expect(runCore).not.toHaveBeenCalled()
+      expect(readPreviewSnapshot).toHaveBeenCalledWith(expect.anything(), view, 100)
+    }
   })
 
   it('treats an absent view as the default rather than an error', async () => {
     const out = await getPreview('/api/dsh-unified-agent-memory/preview')
     expect(out.code).toBe(200)
+    expect(JSON.parse(out.body)).toMatchObject({ ok: true, view: 'pending' })
   })
 })
 

@@ -17,8 +17,7 @@ One script, three events, stdin JSON in, plain text (or nothing) on stdout:
 
 Design contracts (batch E, taskbook §1):
 
-  * Failure is silent: every exception path exits 0 (errors go to stderr). A
-    hook must never fail the platform's turn.
+  * Recall failures are silent. A failed session-end append signals replay.
   * Injected content is DATA, not instructions: the envelope fence from
     domain.envelope, every field redacted, budget-capped.
   * Local lexical retrieval only (embedding is 85% of recall latency).
@@ -205,8 +204,17 @@ def _render_recall(vault: Path, query: str, max_chars: int, timeout_ms: int) -> 
     )
     from unified_memory.domain.markdown import encode_untrusted, redact
 
+    from unified_memory.infra.store import records_for_ids
+    from unified_memory.infra.vector_scope import RecallScope
+
     update_index(vault)  # self-healing: fresh notes are searchable
     rows = _lexical_rows(vault, query, timeout_ms)
+    try:
+        admitted = RecallScope(vault).admitted(records_for_ids(vault, [row['id'] for row in rows]))
+        rows = [admitted[row['id']] for row in rows if row['id'] in admitted]
+    except (OSError, ValueError, RuntimeError):
+        print('recall skipped: eligibility unavailable', file=sys.stderr)
+        return ''
     if not rows:
         return ""
     overhead = len(OPEN) + len(BANNER_SHARED_DB) + len(CLOSE) + 4
@@ -278,12 +286,17 @@ def _prompt_submit(vault: Path, payload: dict, raw_text: str) -> str:
     return "\n".join(parts)
 
 
+class CaptureNotRecorded(Exception):
+    pass
+
+
 def _session_end(vault: Path, payload: dict) -> str:
     """Queue the finished session's transcript for E3's digest --queue drain."""
     from unified_memory.infra import hookstate
+    from unified_memory.infra.lock import file_lock
 
     transcript = str(payload.get("transcript_path", "") or "").strip()
-    if not transcript:
+    if not transcript or any(char in transcript for char in '\r\n\0'):
         return ""
     transcript_file = Path(transcript).expanduser()
     if not transcript_file.is_absolute():
@@ -303,11 +316,20 @@ def _session_end(vault: Path, payload: dict) -> str:
     }
     queue = hookstate.queue_path(vault)
     try:
+        line['version'] = hookstate.transcript_version(transcript_file)
+        line['capture_id'] = hookstate.capture_id(line)
         queue.parent.mkdir(parents=True, exist_ok=True)
-        with queue.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(line, ensure_ascii=False) + "\n")
-    except OSError:
-        return ""
+        with file_lock(queue.parent):
+            previous = queue.read_text(encoding='utf-8', errors='replace') if queue.exists() else ''
+            with queue.open("a", encoding="utf-8") as handle:
+                if previous and not previous.endswith('\n'):
+                    handle.write('\n')
+                if line['capture_id'] not in hookstate.queue_entries(vault, previous):
+                    handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CaptureNotRecorded from error
     return ""
 
 
@@ -362,6 +384,9 @@ def main(argv: list[str] | None = None) -> int:
         if text:
             print(text)
         return 0
+    except CaptureNotRecorded:
+        print('[memory-hook] session-end not confirmed; replay the event', file=sys.stderr)
+        return 1
     except Exception as exc:  # noqa: BLE001 — the hook never fails the turn
         print(f"[memory-hook] {exc}", file=sys.stderr)
         return 0

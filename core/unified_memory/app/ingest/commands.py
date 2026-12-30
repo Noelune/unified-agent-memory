@@ -9,6 +9,7 @@ called it) and went away with the B5.4 split.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -17,6 +18,7 @@ from argparse import Namespace
 from pathlib import Path
 
 from . import digest as digest_mod
+from ..lifecycle import tasks
 from ..query import preview as preview_mod
 from . import inbox as inbox_mod
 from ...domain.markdown import looks_like_credential
@@ -26,6 +28,7 @@ from ...infra.config import resolve_vault
 from ...infra.console import emit_json
 from ...infra.lock import file_lock
 from ...infra.store import record_audit, record_used_events
+from ...infra.store.audit import execution_batch
 from ...infra.vault import atomic_create, canonical_dir, ensure_vault, read_maybe
 from ..system import is_agent_file_prefix
 
@@ -49,11 +52,24 @@ def _find_duplicate_submission(inbox: Path, body: str) -> Path | None:
         for path in sorted(dirpath.glob("*.md")):
             if path.name in NON_SUBMISSION_FILES:
                 continue
-            if read_maybe(path).strip() == wanted:
+            existing = read_maybe(path).strip()
+            if existing == wanted:
+                return path
+            if not path.name.startswith(('digest-', 'hermes-archive-')):
+                continue
+            header, _, content = existing.partition('\n')
+            if not re.fullmatch(r'<!-- digest-source: .+ -->', header):
+                continue
+            if path.name.startswith('hermes-archive-'):
+                receipt, _, content = content.partition('\n')
+                if not re.fullmatch(r'<!-- archive-candidate: key=[0-9a-f]{16} line=\d+ -->', receipt):
+                    continue
+            if content == wanted:
                 return path
     return None
 
 
+@execution_batch
 def cmd_submit(args: Namespace) -> None:
     vault = resolve_vault()
     ensure_vault(vault)
@@ -81,15 +97,32 @@ def cmd_submit(args: Namespace) -> None:
         if dup is None:
             for seq in range(1, 1000):
                 candidate = inbox / f"{agent}-{stamp}-{seq:02d}.md"
-                if atomic_create(candidate, body + "\n"):
+                try:
+                    created = atomic_create(candidate, body + "\n")
+                except OSError:
+                    print('submission not replayable: no durable input reference', file=sys.stderr)
+                    record_audit(vault, agent, "submit", candidate.name, operation="submit:" + body,
+                                 outcome="failed", reason_code="write_failed")
+                    raise
+                if created:
                     break
             else:
+                print('submission not replayable: no durable input reference', file=sys.stderr)
+                record_audit(vault, agent, "submit", "", operation="submit:" + body,
+                             outcome="failed", reason_code="write_failed")
                 raise SystemExit("could not allocate a submission file name")
     if dup is not None:
-        record_audit(vault, agent, "submit-duplicate", dup.name, lines[0][:120])
+        record_audit(vault, agent, "submit-duplicate", dup.name, lines[0][:120],
+                     operation="submit:" + body, reason_code="duplicate")
         print(f"duplicate submission: {dup.name} (already in {dup.parent.name})")
         return
-    record_audit(vault, agent, "submit", candidate.name, lines[0][:120])
+    version = hashlib.sha256((body + '\n').encode()).hexdigest()
+    payload = {'name': candidate.name, 'version': version, 'stage': 'receipt'}
+    if not record_audit(vault, agent, 'submit', candidate.name, lines[0][:120], operation='submit:' + body,
+                        event_key=tasks.idempotency_key('submit:receipt', payload), reason_code='submitted'):
+        tasks.record_failure(vault, 'submit:receipt', payload, 'transient', 'submission receipt missing')
+        print(f'candidate stored: {candidate.name}; submission receipt pending', file=sys.stderr)
+        return
     print(f"submitted {len(lines)} fact line(s) -> {candidate}")
     print("the promoter (python -m unified_memory.promoter --review) will classify these")
 

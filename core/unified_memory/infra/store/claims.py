@@ -8,11 +8,48 @@ the callers above the store change nothing but the import.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
 from pathlib import Path
 
+from ...domain.facts import _comparable
+from ...domain.markdown import claim_id_of, doc_lines
+from ...domain.policy import fact_key, recallable
 from .schema import get_conn
+
+
+def inventory_facts(conn, paths: set[str], day: str) -> tuple[set[str], dict[str, set[str]]]:
+    """Resolve current facts and anchor aliases from the existing read-only projection."""
+    claims = {row['id']: row for row in conn.execute('SELECT id, status, valid_from, valid_to FROM claims')}
+    indexed = {}
+    for row in conn.execute('SELECT id, doc, line, status, superseded_by FROM memories'):
+        doc, line = row['doc'], row['line']
+        if (doc not in paths or not line.strip() or row['status'] not in ('active', 'superseded')
+                or row['id'] != hashlib.sha256((doc + '\x1f' + line).encode()).hexdigest()):
+            raise ValueError('invalid inventory row')
+        indexed[doc, line] = row['status'] == 'active' and row['superseded_by'] is None
+    active, aliases, seen, documents = set(), {}, set(), set()
+    for doc, text in conn.execute('SELECT path, content FROM fts'):
+        if doc not in paths or doc in documents or not isinstance(text, str):
+            raise ValueError('invalid inventory projection')
+        documents.add(doc)
+        for status, bare, raw in doc_lines(text, day=day):
+            seen.add((doc, bare))
+            identity = fact_key(_comparable(bare))
+            anchor = claim_id_of(raw)
+            if anchor:
+                aliases.setdefault(anchor, set()).add(identity)
+            claim = claims.get(anchor)
+            if claim and (claim['status'] != 'active' or (claim['valid_from'] or '') > day
+                          or (claim['valid_to'] and claim['valid_to'] <= day)):
+                continue
+            if indexed.get((doc, bare)) and recallable(bare, set(), day, status=status, raw=raw):
+                active.add(identity)
+    if documents != paths or seen != indexed.keys():
+        raise ValueError('incomplete inventory projection')
+    return active, aliases
 
 
 # --------------------------------------------------------------------------
@@ -119,8 +156,9 @@ def records_for_ids(vault: Path, ids: list[str]) -> list[dict]:
     try:
         placeholders = ",".join("?" * len(ids))
         rows = conn.execute(
-            f"SELECT id, doc, line, type, importance, source_agent FROM memories "
-            f"WHERE id IN ({placeholders})",
+            "SELECT m.id, m.doc, m.line, m.type, m.importance, m.source_agent, m.status, "
+            "m.version, m.superseded_by, d.digest FROM memories m JOIN docs d ON d.path = m.doc "
+            f"WHERE m.id IN ({placeholders})",
             ids,
         ).fetchall()
         return [dict(r) for r in rows]
@@ -133,7 +171,9 @@ def forgetting_candidates(vault: Path, limit: int) -> list[dict]:
     conn = get_conn(vault)
     try:
         rows = conn.execute(
-            "SELECT id, doc, line, type, importance, access_count FROM memories "
+            "SELECT id, doc, line, type, importance, "
+            "(SELECT COUNT(*) FROM access_log a WHERE a.memory_id = m.id AND a.event = 'used') AS access_count "
+            "FROM memories m "
             "WHERE status = 'active' ORDER BY access_count ASC, importance ASC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -145,7 +185,7 @@ def forgetting_candidates(vault: Path, limit: int) -> list[dict]:
 
 
 def forget_stats(vault: Path, doc: str, bare: str) -> tuple[float, int, str] | None:
-    """(importance, used_count, last_access_at) for one memory line.
+    """(importance, observed citations, last citation) for one memory line.
 
     ``access_count`` counts every retrieval, and retrieval is NOT usage: the
     batch-A audit found 752 access rows rewarding facts merely for coming
@@ -169,21 +209,13 @@ def forget_stats_on(conn, doc: str, bare: str) -> tuple[float, int, str] | None:
         row = conn.execute(
             "SELECT m.importance, "
             "(SELECT COUNT(*) FROM access_log a WHERE a.memory_id = m.id AND a.event = 'used') AS used, "
-            "(SELECT MAX(a.at) FROM access_log a WHERE a.memory_id = m.id) AS last_access "
+            "(SELECT MAX(a.at) FROM access_log a WHERE a.memory_id = m.id AND a.event = 'used') AS last_used "
             "FROM memories m WHERE m.doc = ? AND m.line = ? LIMIT 1",
             (doc, bare),
         ).fetchone()
         if row is None:
-            row = conn.execute(
-                "SELECT m.importance, "
-                "(SELECT COUNT(*) FROM access_log a WHERE a.memory_id = m.id AND a.event = 'used') AS used, "
-                "(SELECT MAX(a.at) FROM access_log a WHERE a.memory_id = m.id) AS last_access "
-                "FROM memories m WHERE m.line = ? LIMIT 1",
-                (bare,),
-            ).fetchone()
-        if row is None:
             return None
-        return float(row["importance"]), int(row["used"]), str(row["last_access"] or "")
+        return float(row["importance"]), int(row["used"]), str(row["last_used"] or "")
     except Exception:  # noqa: BLE001 — never let the index break forgetting
         return None
 
@@ -193,31 +225,61 @@ def forget_stats_on(conn, doc: str, bare: str) -> tuple[float, int, str] | None:
 # --------------------------------------------------------------------------
 
 
-def pending_vector_rows(vault: Path, limit: int) -> list[dict]:
+def pending_vector_rows(vault: Path, limit: int, *, active_only: bool = True, after: str = "") -> list[dict]:
     """Memory lines that still lack a vector (embed_missing's work list)."""
     conn = get_conn(vault)
     try:
         rows = conn.execute(
-            "SELECT id, line FROM memories WHERE id NOT IN (SELECT memory_id FROM embeddings) LIMIT ?",
-            (limit,),
+            "SELECT id, line, version FROM memories WHERE id > ? AND id NOT IN (SELECT memory_id FROM embeddings) "
+            "AND (? OR (status = 'active' AND superseded_by IS NULL)) ORDER BY id LIMIT ?",
+            (after, not active_only, limit),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
 
 
-def save_vectors(vault: Path, items: list[tuple[str, bytes]]) -> None:
-    """Store one (memory_id, float32-blob) vector per item and stamp the row."""
+def vector_progress(conn, version: str) -> dict | None:
+    row = conn.execute("SELECT value FROM index_meta WHERE key = 'vector_progress'").fetchone()
+    if not row:
+        return None
+    try:
+        progress = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(progress, dict) or progress.get('version') != version
+            or any(type(progress.get(key)) is not int or progress[key] < 1 for key in ('batches', 'rows'))
+            or progress['batches'] > progress['rows']):
+        return None
+    return progress
+
+
+def save_vectors(vault: Path, items: list[tuple[str, bytes]], *, revisions: dict[str, int] | None = None,
+                 version: str | None = None) -> int:
+    """Commit one batch, ignoring rows retired or filled while the provider ran."""
     conn = get_conn(vault)
     try:
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        saved = 0
         for memory_id, blob in items:
-            conn.execute(
-                "INSERT OR REPLACE INTO embeddings (memory_id, dim, vector) VALUES (?, ?, ?)",
-                (memory_id, len(blob) // 4, blob),
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO embeddings (memory_id, dim, vector) "
+                "SELECT id, ?, ? FROM memories WHERE id = ? AND status = 'active' AND superseded_by IS NULL "
+                "AND (? OR version = ?)",
+                (len(blob) // 4, blob, memory_id, revisions is None,
+                 revisions.get(memory_id) if revisions is not None else None),
             )
-            conn.execute("UPDATE memories SET updated_at = ? WHERE id = ?", (now, memory_id))
+            if inserted.rowcount:
+                saved += 1
+                conn.execute("UPDATE memories SET updated_at = ? WHERE id = ?", (now, memory_id))
+        if saved and version:
+            progress = vector_progress(conn, version) or {'version': version, 'batches': 0, 'rows': 0}
+            progress['batches'] += 1
+            progress['rows'] += saved
+            conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('vector_progress', ?)",
+                         (json.dumps(progress),))
         conn.commit()
+        return saved
     finally:
         conn.close()
 

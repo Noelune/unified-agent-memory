@@ -16,6 +16,7 @@ from pathlib import Path
 from ...domain.markdown import bare_fact_line, has_claim_id, with_claim_id
 from ...domain.model import Change, ChangeSet
 from ...infra import vault as vault_mod
+from ...infra import write_guard
 from ...infra.store import get_meta, set_meta
 from ...infra.store.ledger import new_claim_id, refresh_ledger
 from ...infra.vault import ensure_vault, indexed_files, read_maybe
@@ -29,6 +30,8 @@ def plan_backfill(vault: Path) -> tuple[ChangeSet, list[tuple[Path, str, str]]]:
     changes: list[Change] = []
     introduced: list[tuple[Path, str, str]] = []
     for path in indexed_files(vault):
+        if write_guard.document_frozen(vault, path):
+            continue
         text = read_maybe(path)
         if not text:
             continue
@@ -93,5 +96,7 @@ def ensure_backfilled(vault: Path) -> dict | None:
     if get_meta(vault, BACKFILL_MARKER_KEY):
         return None
     report = run_backfill(vault)
+    if any(write_guard.document_frozen(vault, path) for path in indexed_files(vault)):
+        return report
     set_meta(vault, BACKFILL_MARKER_KEY, time.strftime("%Y-%m-%dT%H:%M:%S"))
     return report

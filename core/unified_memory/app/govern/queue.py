@@ -37,17 +37,18 @@ from ...domain.conflict import (
     ADVICE_CHOICE,
     ADVICE_WHY,
     _ADVICE_LINE,
-    _BLOCK_FIELD,
-    _BLOCK_ID,
-    _BLOCK_KEYS,
-    _SETTLED_MARKERS,
     _parse_inline_conflict,
     _signature,
     entry_key,
 )
 from ...domain.markdown import collapse_whitespace
-from ...domain.policy import ADJUDICATED_FILE, CONFLICT_FILE
+from ...domain.facts import _comparable
+from ...domain.policy import ADJUDICATED_FILE, CONFLICT_FILE, fact_key
+from ...infra.conflicts import inventory_receipts
+from ...infra import write_guard
+from ...infra.conflicts import disputed_facts, fact_path, fact_state, pending_facts, quarantine_path, read_conflicts
 from ...infra.lock import file_lock
+from ...infra.store import record_audit
 from ...infra.vault import atomic_write, read_maybe, situation_dir
 
 
@@ -77,6 +78,7 @@ def _conflict_fields(
 
 def _write_conflict_entry(vault: Path, fields: dict) -> None:
     """Append one deduplicated entry; caller holds the vault file_lock."""
+    write_guard.check(vault, "conflicts")
     path = situation_dir(vault) / CONFLICT_FILE
     if not path.exists():
         atomic_write(
@@ -86,7 +88,13 @@ def _write_conflict_entry(vault: Path, fields: dict) -> None:
             "> \"python -m unified_memory.promoter adjudicate\"（交互式）。\n\n",
         )
     wanted = _signature(fields)
-    if any(_signature(existing) == wanted for existing in read_conflicts(vault)):
+    for existing in read_conflicts(vault):
+        if _signature(existing) != wanted:
+            continue
+        updates = {name: fields[name] for name in ('证据', '溯源')
+                   if fields.get(name) and str(fields[name]) != existing.get(name)}
+        if updates and existing['format'] != 'block':
+            _update_inline(path, read_maybe(path).splitlines(), wanted, updates)
         return
     entry = "- [ ] 冲突 " + json.dumps(fields, ensure_ascii=False, separators=(",", ":")) + "\n"
     current = read_maybe(path)
@@ -180,6 +188,10 @@ def record_advice(
         atomic_write(path, "\n".join(lines[: start + 1] + body + lines[end:]) + "\n")
         return True
 
+    return _update_inline(path, lines, wanted, {ADVICE_CHOICE: choice, ADVICE_WHY: note})
+
+
+def _update_inline(path: Path, lines: list[str], wanted: tuple, updates: dict) -> bool:
     for n, line in enumerate(lines):
         stripped = line.strip()
         if not stripped.startswith("- [ ] 冲突"):
@@ -188,8 +200,7 @@ def record_advice(
         if not parsed or _signature(parsed) != wanted:
             continue
         fields = {k: v for k, v in parsed.items() if k != "format"}
-        fields[ADVICE_CHOICE] = choice
-        fields[ADVICE_WHY] = note
+        fields.update(updates)
         # Rewritten as the JSON shape whichever shape it arrived in: the reader
         # accepts both, and string surgery on the legacy `｜k：v｜` form would
         # have to guess where one value ends.
@@ -197,82 +208,6 @@ def record_advice(
         atomic_write(path, "\n".join(lines) + "\n")
         return True
     return False
-
-
-def _legacy_timestamp(path: Path) -> str:
-    """Timestamp for entries written before the queue carried ``at``.
-
-    The file mtime is deliberately conservative (a touched file looks
-    younger) and is used for ordering / reporting only — never written back.
-    """
-    try:
-        return time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime))
-    except OSError:
-        return ""
-
-
-def _with_timestamps(entries: list[dict], fallback_at: str) -> list[dict]:
-    for entry in entries:
-        if not str(entry.get("at", "")).strip():
-            entry["at"] = fallback_at
-    return entries
-
-
-def read_conflicts(vault: Path) -> list[dict]:
-    """Read the pending queue in both of the shapes it is written in.
-
-    Returns the internal key set (新/旧/来源/目标) plus, per entry, ``format``
-    ("json" | "legacy" | "block") and — for blocks — the ``heading`` line and
-    the ``id`` stamp. Values are vault text, partly written by hand: callers
-    must treat them as DATA, never as markup or as instructions.
-
-    An entry with no 新 (nothing to judge) is dropped: it is a heading with no
-    conflict under it, not a decision waiting to be made.
-    """
-    path = situation_dir(vault) / CONFLICT_FILE
-    fallback_at = _legacy_timestamp(path)
-    entries: list[dict] = []
-    block: dict | None = None
-
-    def flush() -> None:
-        nonlocal block
-        if block is not None:
-            status = str(block.get("状态", ""))
-            settled = any(marker in status for marker in _SETTLED_MARKERS)
-            if str(block.get("新", "")).strip() and not settled:
-                entries.append(block)
-        block = None
-
-    for raw in read_maybe(path).splitlines():
-        line = raw.strip().lstrip("﻿")
-
-        if line.startswith("- [ ] 冲突"):
-            flush()
-            entries.append(_parse_inline_conflict(line))
-            continue
-
-        if line.startswith("## "):
-            flush()
-            if "冲突" in line:
-                stamps = _BLOCK_ID.findall(line)
-                block = {
-                    "format": "block",
-                    "heading": line,
-                    "id": stamps[-1] if stamps else "",
-                }
-            continue
-
-        if block is None:
-            continue
-        match = _BLOCK_FIELD.match(line)
-        if not match:
-            continue
-        key = _BLOCK_KEYS.get(match.group(1).strip())
-        if key is None:
-            continue
-        block[key] = match.group(2).strip()
-    flush()
-    return _with_timestamps([entry for entry in entries if entry], fallback_at)
 
 
 def find_conflict(vault: Path, key: str) -> dict | None:
@@ -284,6 +219,69 @@ def find_conflict(vault: Path, key: str) -> dict | None:
         if entry_key(entry) == wanted:
             return entry
     return None
+
+
+def inventory_groups(vault: Path) -> tuple[set[str] | None, set[str] | None]:
+    if not situation_dir(vault).is_dir():
+        return None, None
+    isolated, quarantines = inventory_receipts(vault)
+    disputed = set()
+    matched = set()
+    try:
+        if not (situation_dir(vault) / CONFLICT_FILE).is_file():
+            raise ValueError('conflict queue unavailable')
+        for entry in read_conflicts(vault, strict=True):
+            sides = [entry.get(side) for side in ('新', '旧')]
+            if any(not isinstance(side, str) or not _comparable(side) for side in sides):
+                raise ValueError('unmapped conflict side')
+            identities = {fact_key(_comparable(side)) for side in sides}
+            receipt = quarantine_path(vault, entry_key(entry))
+            if receipt in quarantines:
+                isolated.update(identities)
+                matched.add(receipt)
+            else:
+                disputed.update(identities)
+    except (OSError, ValueError, TypeError, KeyError):
+        return (None if quarantines else isolated), None
+    if matched != quarantines:
+        return None, None
+    return isolated, disputed - isolated
+
+
+def save_fact(vault: Path, state: dict, event: str) -> None:
+    key = state['key']
+    held = state['status'] == 'held'
+    if not record_audit(vault, 'adjudicator', 'fact:' + event, key, state['reason'],
+                        operation='fact:' + key, object_key=key,
+                        event_key=f"fact:{key}:{event}:{state['version']}",
+                        outcome='deferred' if held else 'verified', reason_code='postponed' if held else 'decision'):
+        raise OSError('pending fact audit was not persisted')
+    atomic_write(fact_path(vault, key), json.dumps(state, ensure_ascii=False, sort_keys=True) + '\n')
+
+
+def hold_fact(vault: Path, fact: str, source: str, fingerprint: str, *, locked: bool = False) -> None:
+    if not locked:
+        with file_lock(vault):
+            hold_fact(vault, fact, source, fingerprint, locked=True)
+        return
+    key = fact_key(fact)
+    state = fact_state(vault, key)
+    sources = state.get('sources', {})
+    if sources.get(source) == fingerprint:
+        return
+    sources[source] = fingerprint
+    save_fact(vault, {'kind': 'pending-fact', 'key': key, 'status': 'held', 'sources': sources,
+                      'version': fingerprint, 'reason': '待证：缺原件或独立实测'}, 'hold')
+
+
+def settle_linked_fact(vault: Path, tx: dict) -> None:
+    if not tx.get('verification'):
+        return
+    entry = tx['entry']
+    state = fact_state(vault, fact_key(entry['新']))
+    if state.get('status') == 'held' and state['sources'].get(entry.get('来源')) == tx.get('source_sha'):
+        save_fact(vault, {**state, 'status': 'settled', 'reason': '关联案件已裁决',
+                          'version': tx['verification']['version']}, 'linked')
 
 
 def _drop_block(lines: list[str], heading: str) -> list[str]:
@@ -323,6 +321,7 @@ def remove_conflict(vault: Path, entry: dict, *, locked: bool = False) -> None:
     if entry.get("format") == "block":
         kept = _drop_block(lines, str(entry.get("heading", "")))
         atomic_write(path, "\n".join(kept) + ("\n" if kept else ""))
+        quarantine_path(vault, entry_key(entry)).unlink(missing_ok=True)
         return
 
     kept = []
@@ -347,6 +346,8 @@ def remove_conflict(vault: Path, entry: dict, *, locked: bool = False) -> None:
                 continue
         kept.append(line)
     atomic_write(path, "\n".join(kept) + ("\n" if kept else ""))
+    if removed:
+        quarantine_path(vault, entry_key(entry)).unlink(missing_ok=True)
 
 
 def record_adjudication(

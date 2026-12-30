@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import backfill as backfill_mod
 from . import conflict_scan as conflict_scan_mod
+from . import dispatch, recovery
 from . import drift as drift_mod
 from . import drift_verify as drift_verify_mod
 from . import health as health_mod
@@ -30,7 +31,7 @@ def _doctor_report(vault: Path) -> dict:
         hint = (
             "Run `memory init --vault <path>` or fix ~/.unified-memory.yaml."
             if code == "vault-missing"
-            else "Check the index database; `memory gc --apply` can rebuild derived tables."
+            else "Check the index database before considering repairs."
         )
         return {
             "ok": False,
@@ -64,15 +65,20 @@ def _print_doctor(report: dict) -> None:
                 else ""
             )
         )
+        duplicates = report['canonical']['duplicateLines']
         print(
             f"canonical: {report['canonical']['files']} note(s), "
-            f"{len(report['canonical']['duplicateLines'])} duplicate line(s), "
+            f"{len(duplicates) if duplicates is not None else 'unknown'} duplicate line(s), "
             f"{len(report['canonical']['conflictCopies'])} conflict copy/copies"
         )
         print(f"conflicts: {report['conflicts']['count']}")
+        ratio = report['embeddings']['coverage']
+        coverage = 'unknown' if ratio is None else f'{ratio:.2%}'
         print(
-            f"embeddings: {report['embeddings']['coverage'] * 100:.0f}% coverage "
+            f"embeddings: {coverage} coverage "
             f"(configured={report['embeddings']['configured']})"
+            + (f" — {report['embeddings']['reason']}; fallback={report['embeddings']['fallback']}"
+               if report['embeddings'].get('reason') else "")
         )
     issues = report.get("issues", [])
     if issues:
@@ -96,15 +102,40 @@ def cmd_backfill_ids(args: Namespace) -> None:
     print(f"backfill-ids: {report['lines']} line(s) in {report['docs']} note(s) [{scope}]")
 
 
+def cmd_recover(args: Namespace) -> None:
+    try:
+        report = recovery.recover(resolve_vault(), args.operation, confirm=args.confirm)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        report = {'status': 'unavailable'}
+    if args.json:
+        emit_json('recover', report)
+    else:
+        print('recover: ' + report['status'])
+        for target in report.get('targets', []):
+            print(f'  {target}')
+    if report['status'] in ('unavailable', 'conflict') or (args.confirm and report['status'] == 'pending-recovery'):
+        raise SystemExit(1)
+
+
 def cmd_doctor(args: Namespace) -> None:
     """Health report over vault, index and lifecycle queues.
 
     Does not write canonical notes; refreshes the derived index and ledger.
     """
     vault = resolve_vault()
-    report = _doctor_report(vault)
+    cached = getattr(args, "snapshot", False)
+    report = dispatch.snapshot(vault) if cached else _doctor_report(vault)
+    if report is None:
+        if getattr(args, "json", False):
+            emit_json("doctor", {"ok": False, "available": False})
+        else:
+            print("no background report available")
+        sys.exit(1)
     if getattr(args, "json", False):
         emit_json("doctor", report)
+    elif cached:
+        print(f"background check: {report['checkedAt']}")
+        _print_doctor({"issues": report["issues"]})
     else:
         _print_doctor(report)
     has_error = any(issue.get("severity") == "error" for issue in report.get("issues", []))
@@ -114,35 +145,19 @@ def cmd_doctor(args: Namespace) -> None:
 
 
 def cmd_gc(args: Namespace) -> None:
-    """Prune derived data (orphan indexes, old access log, bloated graph)."""
-
-    vault = resolve_vault()
-    ensure_vault(vault)
-    report = health_mod.gc(
-        vault,
-        apply=getattr(args, "apply", False),
-        older_than_days=getattr(args, "older_than", 30),
-        vacuum=not getattr(args, "no_vacuum", False),
-        prune_orphans=not getattr(args, "keep_orphans", False),
-    )
-    if getattr(args, "json", False):
-        emit_json("gc", report)
-        return
-    mode = "applied" if report["apply"] else "dry-run (re-run with --apply to change anything)"
-    print(f"gc: {mode}")
-    print(f"orphan index databases: {len(report['orphanIndexes'])}")
-    for item in report["orphanIndexes"]:
-        print(f"  {item['path']} ({item['bytes'] / 1e6:.1f} MB, {item['ageDays']}d old)")
-    print(f"access_log rows pruned: {report['accessPruned']}")
-    print(f"query-cache rows pruned: {report.get('queryCachePruned', 0)}")
-    if report.get("graphEdges"):
-        before = report["graphEdges"]["before"]
-        after = report["graphEdges"]["after"]
-        print(f"graph edges: {before}" + (f" -> {after}" if after is not None else ""))
-    if report["apply"]:
-        if report.get("indexBytes") is not None:
-            print(f"index size: {report['indexBytes'] / 1e6:.1f} MB")
-        print(f"vacuumed: {'yes' if report['vacuumed'] else 'no'}")
+    report = health_mod.gc(resolve_vault(), apply=args.apply, older_than_days=args.older_than,
+                           vacuum=not args.no_vacuum, prune_orphans=not args.keep_orphans,
+                           plan=getattr(args, 'plan', None), vacuum_only=getattr(args, 'vacuum_only', False))
+    if args.json:
+        emit_json('gc', report)
+    else:
+        print(f"gc: {report['status']}")
+        print(f"orphan indexes retained: {len(report['orphanIndexes'])}")
+        for key in ('planned', 'changed', 'retained', 'failed', 'vacuumed', 'plan', 'operation'):
+            if key in report:
+                print(f'{key}: {report[key]}')
+    if report['failed']:
+        raise SystemExit(1)
 
 
 def cmd_drift(args: Namespace) -> None:

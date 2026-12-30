@@ -87,6 +87,21 @@ describe('clampSearchLimit', () => {
 })
 
 describe('shapeSearchResult', () => {
+  it.each([{}, { results: null }, { results: {} }, { results: [null] }, { results: [{ doc: 'x' }] },
+    { results: [{ doc: 'x', title: 4, snippet: '' }] },
+  ])('rejects missing and malformed pages: %j', data => {
+    expect(shapeSearchResult(JSON.stringify({ ok: true, command: 'search', data })))
+      .toMatchObject({ ok: false, count: null, results: null })
+  })
+
+  it('counts only hits on a valid page, including a measured empty page', () => {
+    const hit = { doc: 'a.md', title: 'A', snippet: '' }
+    for (const results of [[], [hit]]) {
+      const raw = JSON.stringify({ ok: true, command: 'search', data: { results, count: 90 } })
+      expect(shapeSearchResult(raw)).toMatchObject({ ok: true, count: results.length, results })
+    }
+  })
+
   it('unwraps the core envelope', () => {
     const raw = JSON.stringify({
       ok: true,
@@ -100,17 +115,17 @@ describe('shapeSearchResult', () => {
     expect(got.results).toHaveLength(1)
   })
 
-  it('degrades to an empty result on unparseable output', () => {
+  it('reports unavailable on unparseable output', () => {
     const got = shapeSearchResult('not json')
     expect(got.ok).toBe(false)
-    expect(got.results).toEqual([])
-    expect(got.count).toBe(0)
+    expect(got.results).toBeNull()
+    expect(got.count).toBeNull()
   })
 
   it('degrades when the envelope reports failure', () => {
     const got = shapeSearchResult(JSON.stringify({ ok: false, error: 'nope' }))
     expect(got.ok).toBe(false)
-    expect(got.results).toEqual([])
+    expect(got.results).toBeNull()
   })
 })
 
@@ -120,7 +135,7 @@ describe('handleSearch', () => {
     corePath: 'C:/tmp/core',
   }
 
-  it('degrades to an empty result when the core call fails', async () => {
+  it('reports unavailable when the core call fails', async () => {
     // Mutation-proof: flipping `if (!r.ok)` to return `ok: true` must break
     // this test, not stay green.
     vi.mocked(runCore).mockResolvedValue({ ok: false, output: '', kind: 'crash', error: 'boom' })
@@ -128,8 +143,8 @@ describe('handleSearch', () => {
     const got = await handleSearch(cfg, '记忆', false)
 
     expect(got.ok).toBe(false)
-    expect(got.results).toEqual([])
-    expect(got.count).toBe(0)
+    expect(got.results).toBeNull()
+    expect(got.count).toBeNull()
   })
 })
 

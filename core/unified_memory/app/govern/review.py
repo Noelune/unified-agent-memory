@@ -18,6 +18,7 @@ import re
 import time
 from pathlib import Path
 
+from ...domain.adjudication import candidate_fact, parse_statement
 from ...domain.conflict import best_similarity, classify_against, similarity
 from ...domain.facts import SUPERSESSION_RE, active_fact_lines
 from ...domain.markdown import bare_fact_line, fact_lines, redact
@@ -38,7 +39,7 @@ from ...infra.vault import (
     read_maybe,
     situation_dir,
 )
-from .queue import append_conflict
+from .queue import append_conflict, fact_key, fact_state, hold_fact
 from .snapshot import encode_entry, encode_meta, fingerprint_bytes, parse_entries, parse_sources
 
 
@@ -142,9 +143,10 @@ class _Sink:
     preview leaves every byte on disk as it found it.
     """
 
-    def __init__(self, vault: Path, dry_run: bool):
+    def __init__(self, vault: Path, dry_run: bool, automatic: bool = False):
         self.vault = vault
         self.dry_run = dry_run
+        self.automatic = automatic
         self.corpus: dict[Path, list[str]] = {}
 
     def conflict(self, fact: str, old: str, src: str, doc_id: str, cross_doc: str = "") -> None:
@@ -155,6 +157,20 @@ class _Sink:
         if self.dry_run:
             return _cross_doc_scan(self.vault, fact, target, self.corpus)
         return _cross_doc_hit(self.vault, fact, target)
+
+    def scoped_hit(self, fact: str, target: Path) -> tuple[str, str] | None:
+        statement = parse_statement(fact) if self.automatic else None
+        if not statement:
+            return None
+        if not self.corpus:
+            for path in indexed_files(self.vault):
+                self.corpus[path] = active_fact_lines(read_maybe(path), drop_examples=True)
+        for path, lines in self.corpus.items():
+            for line in lines:
+                prior = parse_statement(line)
+                if prior and prior.subject == statement.subject and prior.scope == statement.scope:
+                    return ('' if path == target else path.name), line
+        return None
 
 
 def _best_overlap(fact: str, existing: list[str], min_sim: float) -> str | None:
@@ -202,6 +218,22 @@ def _entry(
     return entry
 
 
+def _existing_facts(target: Path, existing_cache: dict[Path, list[str]]) -> list[str]:
+    # Canonical notes do not change during a review pass, so parse each target
+    # once instead of once per submitted fact. On a large inbox that turns an
+    # O(facts × lines) file-read loop into one read per note.
+    #
+    # Only *active* facts are compared. Reading the whole note made history
+    # indistinguishable from truth: once an old value moved under 已取代 it
+    # stayed in the pool, so the replacement that had just superseded it was
+    # reported as a fresh conflict on every run.
+    if target not in existing_cache:
+        existing_cache[target] = active_fact_lines(
+            read_maybe(target), drop_examples=True
+        )
+    return existing_cache[target]
+
+
 def _verdict(
     vault: Path,
     clean: str,
@@ -210,6 +242,7 @@ def _verdict(
     existing_cache: dict[Path, list[str]],
     origin: str = "",
     sink: "_Sink | None" = None,
+    uncertain: bool = False,
 ) -> tuple[str, dict | None]:
     """Decide one submitted fact and do the queue I/O it needs.
 
@@ -225,34 +258,22 @@ def _verdict(
         return "settled", None
     doc_id = classify(clean)
     target = target_path(vault, doc_id)
-    # Canonical notes do not change during a review pass, so parse each target
-    # once instead of once per submitted fact. On a large inbox that turns an
-    # O(facts × lines) file-read loop into one read per note.
-    #
-    # Only *active* facts are compared. Reading the whole note made history
-    # indistinguishable from truth: once an old value moved under 已取代 it
-    # stayed in the pool, so the replacement that had just superseded it was
-    # reported as a fresh conflict on every run.
-    if target not in existing_cache:
-        existing_cache[target] = active_fact_lines(
-            read_maybe(target), drop_examples=True
-        )
-    existing = existing_cache[target]
+    existing = _existing_facts(target, existing_cache)
+    scoped = sink.scoped_hit(clean, target)
+    if scoped and scoped[1] != clean and clean not in existing:
+        sink.conflict(clean, scoped[1], src_name, doc_id, cross_doc=scoped[0])
+        return ('cross' if scoped[0] else 'conflict'), None
     status, hit = classify_against(clean, existing)
     if status == "duplicate":
         return "duplicate", None
-    if status == "conflict":
-        if hit and SUPERSESSION_RE.search(clean):
-            # Replacement cue: keep both in history, mark old superseded.
+    replacement = SUPERSESSION_RE.search(clean)
+    if not hit and replacement:
+        hit = _best_overlap(clean, existing, min_sim=0.3)
+    if hit:
+        if replacement and not sink.automatic and not uncertain:
             return "supersede", _entry(vault, clean, doc_id, target, src_name, supersede=hit, origin=origin)
-        sink.conflict(clean, hit or "", src_name, doc_id)
+        sink.conflict(clean, hit, src_name, doc_id)
         return "conflict", None
-    # Below the conflict threshold, a replacement cue with a looser
-    # topic overlap still supersedes (e.g. "端口已改为 9090" vs "端口为 8080").
-    if SUPERSESSION_RE.search(clean):
-        topic_hit = _best_overlap(clean, existing, min_sim=0.3)
-        if topic_hit:
-            return "supersede", _entry(vault, clean, doc_id, target, src_name, supersede=topic_hit, origin=origin)
     # Contradictions living in ANOTHER note are invisible to the
     # target-note comparison above; recall candidates corpus-wide and
     # apply the same subject/value rules before queueing.
@@ -260,6 +281,8 @@ def _verdict(
     if cross is not None:
         sink.conflict(clean, cross[1], src_name, doc_id, cross_doc=cross[0])
         return "cross", None
+    if uncertain:
+        return 'quarantined', None
     return "pending", _entry(vault, clean, doc_id, target, src_name, origin=origin)
 
 
@@ -282,6 +305,15 @@ def _print_review(result: dict) -> None:
         print(f"  -> {p['doc']:6s} | {p['fact'][:60]}{mark}")
 
 
+def _submission_facts(vault: Path, raw: bytes):
+    text = raw.decode("utf-8", errors="replace")
+    origin = _digest_source(text)
+    for fact in fact_lines(text):
+        clean, uncertain = candidate_fact(redact(fact.strip()))
+        key = fact_key(clean)
+        yield clean, key, origin, uncertain or fact_state(vault, key).get('status') == 'held'
+
+
 def _scan_inbox(
     vault: Path,
     inbox: Path,
@@ -299,6 +331,8 @@ def _scan_inbox(
     pending: list[dict] = []
     duplicates = conflicts = cross_conflicts = supersessions = settled = 0
     conflicted_sources: set[str] = set()
+    quarantined: set[str] = set()
+    held_evidence: set[str] = set()
     source_files: set[str] = set()
     source_fingerprints: dict[str, str] = {}
     for src in sorted(inbox.glob("*.md")):
@@ -307,24 +341,24 @@ def _scan_inbox(
         source_files.add(src.name)
         raw = src.read_bytes()
         source_fingerprints[src.name] = fingerprint_bytes(raw)
-        text = raw.decode("utf-8", errors="replace")
-        origin = _digest_source(text)
-        for fact in fact_lines(text):
-            clean = redact(fact.strip())
-            kind, entry = _verdict(vault, clean, src.name, adjudicated, existing_cache, origin=origin, sink=sink)
-            if kind == "settled":
+        for clean, key, origin, uncertain in _submission_facts(vault, raw):
+            kind, entry = _verdict(vault, clean, src.name, adjudicated, existing_cache, origin=origin, sink=sink,
+                                   uncertain=uncertain)
+            if kind == 'quarantined':
+                if not sink.dry_run:
+                    hold_fact(vault, clean, src.name, source_fingerprints[src.name])
+                quarantined.add(key)
+                held_evidence.add(src.name)
+            elif kind == "settled":
                 settled += 1
             elif kind == "duplicate":
                 duplicates += 1
             elif kind == "supersede":
                 supersessions += 1
                 pending.append(entry)
-            elif kind == "conflict":
+            elif kind in ("conflict", "cross"):
                 conflicts += 1
-                conflicted_sources.add(src.name)
-            elif kind == "cross":
-                conflicts += 1
-                cross_conflicts += 1
+                cross_conflicts += int(kind == "cross")
                 conflicted_sources.add(src.name)
             else:
                 pending.append(entry)
@@ -337,12 +371,14 @@ def _scan_inbox(
         "adjudicated": settled,
         "source_files": source_files,
         "conflicted_sources": conflicted_sources,
+        'quarantined': len(quarantined), 'held_evidence': held_evidence,
         "source_fingerprints": source_fingerprints,
     }
 
 
 def review(
-    vault: Path, verbose: bool = True, only: set[str] | None = None, *, dry_run: bool = False
+    vault: Path, verbose: bool = True, only: set[str] | None = None, *, dry_run: bool = False,
+    automatic: bool = False,
 ) -> dict:
     """Build the pending list.
 
@@ -365,7 +401,7 @@ def review(
     # Conflicts a human already ruled on (why this matters: see _verdict).
     adjudicated = _adjudicated_facts(vault)
     existing_cache: dict[Path, list[str]] = {}
-    result = _scan_inbox(vault, inbox, only, adjudicated, existing_cache, _Sink(vault, dry_run))
+    result = _scan_inbox(vault, inbox, only, adjudicated, existing_cache, _Sink(vault, dry_run, automatic))
     if verbose:
         _print_review(result)
     return result

@@ -21,7 +21,7 @@ from pathlib import Path
 from ...domain.facts import history_start
 from ...domain.markdown import BLOCK_ID_RE, bare_fact_line, claim_id_of, parse_stamp
 from ...domain.policy import classify_type
-from ..vault import indexed_files, read_maybe
+from ..vault import canonical_dir, indexed_files, read_maybe
 from .schema import get_conn
 
 
@@ -39,6 +39,11 @@ def _written_date(line: str) -> str:
     return written or ""
 
 
+def occurrence_doc(vault: Path, path: Path) -> str:
+    """Preserve legacy top-level names without conflating same-named sub-volumes."""
+    return path.name if path.parent == canonical_dir(vault) else path.relative_to(vault).as_posix()
+
+
 def refresh_doc(conn, vault: Path, path: Path) -> int:
     """Re-derive one note's occurrences (and any new claims) from its text.
 
@@ -47,7 +52,7 @@ def refresh_doc(conn, vault: Path, path: Path) -> int:
     (改文字不改 ID). Returns the number of fact lines seen.
     """
     text = read_maybe(path)
-    doc = path.name
+    doc = occurrence_doc(vault, path)
     conn.execute("DELETE FROM occurrences WHERE doc = ?", (doc,))
     if not text:
         _delete_orphan_claims(conn)
@@ -104,7 +109,7 @@ def refresh_ledger(vault: Path, *, indexed_paths: list[Path] | None = None) -> d
         paths = indexed_files(vault) if indexed_paths is None else indexed_paths
         for path in paths:
             total += refresh_doc(conn, vault, path)
-            docs.append(path.name)
+            docs.append(occurrence_doc(vault, path))
         # Occurrences whose doc vanished from the vault (and claims that left
         # with them — identity rule 3). No docs at all clears every occurrence.
         if docs:
@@ -129,17 +134,21 @@ def record_supersedence(
     *,
     actor: str,
     decided_at: str,
+    effective_from: str | None = None,
+    prior_from: str | None = None,
 ) -> bool:
     """Close the old claim's validity window and link it to its successor.
 
     Returns False when the old id is unknown (e.g. a fact that predates the
     ledger) — the link is still recorded so the relationship is not lost.
     """
+    if effective_from and new_claim_id:
+        conn.execute('UPDATE claims SET valid_from = ? WHERE id = ?', (effective_from, new_claim_id))
     if not old_claim_id:
         return False
     conn.execute(
-        "UPDATE claims SET status = 'superseded', valid_to = ? WHERE id = ?",
-        (decided_at[:10], old_claim_id),
+        "UPDATE claims SET status = 'superseded', valid_from = coalesce(?, valid_from), valid_to = ? WHERE id = ?",
+        (prior_from, effective_from or decided_at[:10], old_claim_id),
     )
     existing = conn.execute(
         "SELECT 1 FROM links WHERE src = ? AND dst = ? AND kind = 'supersedes'",

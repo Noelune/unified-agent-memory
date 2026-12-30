@@ -42,16 +42,8 @@ def _state_dir(vault: Path) -> Path:
     return situation_dir(vault) / STATE_DIRNAME
 
 
-def _abandoned_dir(vault: Path, txn: str) -> Path:
-    return _state_dir(vault) / "abandoned" / txn
-
-
 def _rel(vault: Path, path: Path) -> str:
     return path.resolve().relative_to(Path(vault).resolve()).as_posix()
-
-
-def _new_txn_id() -> str:
-    return time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
 
 
 def _cleanup_claim_dir(path: Path) -> None:
@@ -63,7 +55,7 @@ def _cleanup_claim_dir(path: Path) -> None:
 
 
 def _move_abandoned(vault: Path, path: Path, txn: str, name: str) -> Path:
-    dest = _abandoned_dir(vault, txn) / name
+    dest = _state_dir(vault) / "abandoned" / txn / name
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         dest = dest.with_name(dest.stem + "-" + uuid.uuid4().hex[:6] + dest.suffix)
@@ -73,6 +65,10 @@ def _move_abandoned(vault: Path, path: Path, txn: str, name: str) -> Path:
 
 def _record_path(vault: Path, txn: str) -> Path:
     return _state_dir(vault) / "records" / f"{txn}.json"
+
+
+def _local_path(vault: Path, path: Path) -> bool:
+    return path.resolve() == vault.resolve() / path.relative_to(vault)
 
 
 def mark_claim(vault: Path, claim: dict, status: str) -> None:
@@ -87,6 +83,7 @@ def mark_claim(vault: Path, claim: dict, status: str) -> None:
         "status": status,
         "created_at": claim.get("created_at", ""),
         "entries": claim.get("entries", []),
+        'hold_source': bool(claim.get('hold_source')),
     }
     atomic_write(Path(claim["record_path"]), json.dumps(record, ensure_ascii=False, indent=2) + "\n")
 
@@ -112,47 +109,34 @@ def claim_source(vault: Path, name: str, expected_fp: str, entries: list[dict] |
     ):
         return {"ok": False, "state": "invalid"}
     src = inbox_path(vault, name)
-    if not src.is_file():
+    if not _local_path(vault, src) or not src.is_file():
         return {"ok": False, "state": "missing"}
-    txn = _new_txn_id()
+    txn = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
     claim_path = _state_dir(vault) / "claims" / txn / name
-    claim_path.parent.mkdir(parents=True, exist_ok=True)
+    record_path = _record_path(vault, txn)
+    if not _local_path(vault, claim_path) or not _local_path(vault, record_path):
+        return {"ok": False, "state": "invalid"}
+    claim_path.parent.mkdir(parents=True, exist_ok=False)
+    claim = {
+        "ok": True, "state": "claimed", "id": txn, "name": name, "fingerprint": expected_fp,
+        "claim_path": claim_path, "claim_rel": _rel(vault, claim_path), "record_path": record_path,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "entries": list(entries or []),
+    }
+    mark_claim(vault, claim, 'preparing')
     try:
         os.replace(str(src), str(claim_path))
-    except FileNotFoundError:
-        return {"ok": False, "state": "missing"}
-    except OSError:
-        return {"ok": False, "state": "changed"}
+    except OSError as exc:
+        if not claim_path.exists():
+            _remove_record(claim)
+            _cleanup_claim_dir(claim_path)
+        return {"ok": False, "state": "missing" if isinstance(exc, FileNotFoundError) else "changed"}
     try:
         actual = fingerprint_bytes(claim_path.read_bytes())
     except OSError:
         actual = ""
     if actual != expected_fp:
-        if not src.exists():
-            try:
-                os.replace(str(claim_path), str(src))
-            except OSError:
-                pass
-        else:
-            try:
-                _move_abandoned(vault, claim_path, txn, name)
-            except OSError:
-                pass
-        _cleanup_claim_dir(claim_path)
+        abort_claim(vault, claim, 'changed')
         return {"ok": False, "state": "changed"}
-    claim = {
-        "ok": True,
-        "state": "claimed",
-        "status": "claimed",
-        "id": txn,
-        "name": name,
-        "fingerprint": expected_fp,
-        "claim_path": claim_path,
-        "claim_rel": _rel(vault, claim_path),
-        "record_path": _record_path(vault, txn),
-        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "entries": list(entries or []),
-    }
     mark_claim(vault, claim, "claimed")
     return claim
 
@@ -185,8 +169,9 @@ def abort_claim(vault: Path, claim: dict, reason: str) -> None:
                 os.replace(str(path), str(src))
         except OSError:
             pass
-    _cleanup_claim_dir(path)
-    _remove_record(claim)
+    if not path.exists():
+        _cleanup_claim_dir(path)
+        _remove_record(claim)
     claim["state"] = "aborted"
     claim["abort_reason"] = reason if reason in ("missing", "changed", "new-version") else "changed"
 
@@ -262,28 +247,44 @@ def recover_pending(vault: Path) -> list[dict]:
     return recover_claims(vault)
 
 
+def _read_claim(vault: Path, record_path: Path) -> tuple[dict, dict]:
+    if not _local_path(vault, record_path):
+        raise ValueError('invalid recovery record')
+    rec = json.loads(record_path.read_text(encoding="utf-8"))
+    claim_rel = rec["claim_rel"]
+    name = rec['name']
+    path = _state_dir(vault) / 'claims' / record_path.stem / name
+    if (rec['id'] != record_path.stem or not name or Path(name).name != name
+            or name in NON_SUBMISSION_FILES or not name.lower().endswith('.md')
+            or claim_rel != path.relative_to(vault).as_posix() or not _local_path(vault, path)
+            or not _local_path(vault, inbox_path(vault, name))):
+        raise ValueError('claim does not belong to this vault and transaction')
+    claim = {
+        "id": rec["id"],
+        "name": rec["name"],
+        "fingerprint": rec["fingerprint"],
+        "claim_path": path,
+        "claim_rel": claim_rel,
+        "record_path": str(record_path),
+        "entries": rec.get("entries", []),
+        "created_at": rec.get("created_at", ""),
+    }
+    return rec, claim
+
+
 def recover_claims(vault: Path) -> list[dict]:
     """Process claims only after journal recovery succeeded under the same lock."""
     records_dir = _state_dir(vault) / "records"
+    if not _local_path(vault, records_dir):
+        raise ValueError('invalid recovery directory')
     if not records_dir.is_dir():
         return []
     recovered: list[dict] = []
     for record_path in sorted(records_dir.glob("*.json")):
         try:
-            rec = json.loads(record_path.read_text(encoding="utf-8"))
-            claim_rel = rec["claim_rel"]
-            claim = {
-                "id": rec["id"],
-                "name": rec["name"],
-                "fingerprint": rec["fingerprint"],
-                "claim_path": Path(vault) / claim_rel,
-                "claim_rel": claim_rel,
-                "record_path": str(record_path),
-                "entries": rec.get("entries", []),
-                "created_at": rec.get("created_at", ""),
-            }
+            rec, claim = _read_claim(vault, record_path)
             status = rec.get("status")
-            if status in ("claimed", "preparing"):
+            if status in ("claimed", "preparing") or rec.get('hold_source'):
                 restore_claim(vault, claim)
                 recovered.append({"name": claim["name"], "action": "restored"})
             elif status == "promoting":

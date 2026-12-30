@@ -590,7 +590,7 @@ def do_check(paths: Paths, args, now: dt.datetime) -> tuple[int, dict]:
     state, problems = read_state(paths.state_dir)
     code, report = run_check(str(paths.python), paths.vault, paths.workdir, args.timeout,
                              core=paths.core, env=child_env(paths))
-    out = {"mode": "check", "exit_code": code, "check_exit_code": code, "check": report,
+    out = {"mode": "check", "source": "lifecycle_once", "exit_code": code, "check_exit_code": code, "check": report,
            "runner_state_problems": problems}
     if code != EXIT_UNTRUSTED and not problems:
         out.update(missed_view(report, state, now))
@@ -698,7 +698,7 @@ def _run_maintenance_job(paths: Paths, args, env: dict, job: str, note) -> dict:
 
 
 def do_run_maintenance(paths: Paths, args, now_fn=dt.datetime.now) -> tuple[int, dict]:
-    out: dict = {"mode": "run-maintenance", "owned_jobs": list(MAINTENANCE_JOBS),
+    out: dict = {"mode": "run-maintenance", "source": "lifecycle_once", "owned_jobs": list(MAINTENANCE_JOBS),
                  "runner_io": {"log_writable": None, "state_writable": None}}
     log = RunLog(paths.log_dir)
     try:
@@ -806,7 +806,7 @@ def _run_maintenance_locked(paths: Paths, args, log: RunLog, now_fn, out: dict) 
 
 
 def do_run(paths: Paths, args, now_fn=dt.datetime.now) -> tuple[int, dict]:
-    out: dict = {"mode": "run", "non_goals": list(NON_GOALS),
+    out: dict = {"mode": "run", "source": "lifecycle_once", "non_goals": list(NON_GOALS),
                  "runner_io": {"log_writable": None, "state_writable": None}}
     log = RunLog(paths.log_dir)
     try:
@@ -860,7 +860,8 @@ def _aggregate(jobs: dict) -> tuple[str, int]:
     return ("timeout" if "timeout" in statuses else "failed" if failed else "capped"), code
 
 
-def _run_job(paths: Paths, args, env: dict, job: str, check_timeout: float, note) -> dict:
+def _run_job(paths: Paths, args, env: dict, job: str, check_timeout: float, note,
+             previous: dict, period: str) -> dict:
     """One job, one child, one verdict: exit 0 only counts once the stamp moved."""
     argv = [str(paths.python), *JOB_ARGV[job], "--vault", str(paths.vault)]
     rc, stdout, stderr = run_child(argv, env, paths.workdir, args.timeout)
@@ -874,7 +875,13 @@ def _run_job(paths: Paths, args, env: dict, job: str, check_timeout: float, note
                              core=paths.core, env=env)
     if code == EXIT_UNTRUSTED:
         return {"status": "failed", "detail": f"post-run check untrusted: {report.get('error')}"}
-    if report[job]:
+    stamped_today = (
+        job == "promote"
+        and previous.get("last_promote") != period
+        and report.get("last_promote") == period
+        and not report.get("promote_error")
+    )
+    if report[job] and not stamped_today:
         return {"status": "failed", "detail": f"{job} exited 0 but its run stamp did not advance"}
     return {"status": "ok"}
 
@@ -958,7 +965,7 @@ def _run_locked(paths: Paths, args, log: RunLog, now_fn, out: dict) -> tuple[int
         if not save():   # an attempt that cannot be recorded is never started
             jobs[job] = {"status": "not_started", "detail": "runner state not writable"}
             return finish(*_aggregate(jobs), jobs=jobs)
-        jobs[job] = _run_job(paths, args, env, job, check_timeout, note)
+        jobs[job] = _run_job(paths, args, env, job, check_timeout, note, report, job_periods[job])
         settle_attempt(state, job, jobs[job]["status"])
         if not save():
             return finish(*_aggregate(jobs), jobs=jobs)

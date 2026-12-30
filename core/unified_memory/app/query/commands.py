@@ -9,6 +9,7 @@ on new urllib files — see BATCH-REPORT.md).
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 from argparse import Namespace
@@ -23,6 +24,7 @@ from ...domain.policy import CANONICAL_DOCS
 from ...infra.config import resolve_vault
 from ...infra.console import emit_json
 from ...infra.store import audit_rows, audit_verify, get_conn
+from ...infra.store.audit import recall_trace, record_host_receipt
 from ...infra.store.ledger import claim_timeline, claims_valid_at
 from ...infra.vault import (
     canonical_path,
@@ -190,6 +192,21 @@ def cmd_explain(args: Namespace) -> None:
 def cmd_search(args: Namespace) -> None:
     vault = resolve_vault()
     want_json = getattr(args, "json", False)
+    if getattr(args, 'recall', None):
+        if not args.hybrid or args.remote or args.as_of or want_json:
+            raise SystemExit('automatic recall requires local hybrid search')
+        ensure_vault(vault)
+        if args.recall == 'receipt':
+            if not record_host_receipt(vault, recall_trace(), args.query):
+                raise SystemExit('recall observation unavailable')
+        elif args.recall == 'recheck':
+            print(search_mod.recheck_recall(vault, args.query))
+        else:
+            report = search_mod.hybrid_search(vault, args.query, limit=args.limit, automatic=True)
+            if not report['ok']:
+                raise SystemExit(report['reason'])
+            print(json.dumps(report['proposal']))
+        return
     if getattr(args, "as_of", None):
         _search_as_of(args, vault, want_json)
         return

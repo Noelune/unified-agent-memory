@@ -9,6 +9,7 @@ Conflicted sources now stay until fully resolved.
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from test_common import destroy_scratch, make_scratch_vault
@@ -18,6 +19,43 @@ from unified_memory.app.govern.queue import read_conflicts
 from unified_memory.infra.vault import canonical_dir, canonical_path
 
 class AutoPromoteArchiveTests(unittest.TestCase):
+    def test_reliable_sibling_advances_but_pending_fact_stays_out_of_active_notes(self):
+        from unified_memory.app.govern import queue
+        source = canonical_dir(self.vault) / 'Agent提交区' / 'mixed.md'
+        source.write_text('- 【待证】推测同步端口是 9099\n- 构建时必须先运行检查\n', encoding='utf-8')
+        result = promoter.auto_promote_outcome(self.vault)
+        self.assertEqual(result['held_evidence'], [source.name])
+        self.assertEqual(len(result['promoted']), 1)
+        self.assertIn('构建时必须先运行检查', canonical_path(self.vault, 'rules').read_text(encoding='utf-8'))
+        self.assertNotIn('9099', canonical_path(self.vault, 'env').read_text(encoding='utf-8'))
+        self.assertEqual(len(list(queue.pending_facts(self.vault))), 1)
+        self.assertTrue(source.exists())
+        self.assertEqual(promoter.auto_promote(self.vault, verbose=False), 0)
+
+    def test_failed_hold_or_audit_retains_input_without_promotion(self):
+        from unified_memory.app.govern import queue
+        source = canonical_dir(self.vault) / 'Agent提交区' / 'weak.md'
+        source.write_text('- 【待证】同步端口为 9199\n', encoding='utf-8')
+        for failure in (patch.object(queue, 'record_audit', return_value=False),
+                        patch.object(queue, 'atomic_write', side_effect=OSError('interrupted'))):
+            with failure, self.assertRaises(OSError):
+                promoter.auto_promote_outcome(self.vault)
+            self.assertTrue(source.is_file())
+            self.assertNotIn('9199', canonical_path(self.vault, 'env').read_text(encoding='utf-8'))
+            self.assertFalse(list(queue.pending_facts(self.vault)))
+        self.assertEqual(promoter.auto_promote_outcome(self.vault)['held_evidence'], [source.name])
+
+    def test_interrupted_mixed_claim_is_restored_not_archived_on_restart(self):
+        from unified_memory.app.govern import source_tx
+        source = canonical_dir(self.vault) / 'Agent提交区' / 'mixed.md'
+        source.write_text('- 【待证】同步端口为 9199\n- 构建时必须先检查\n', encoding='utf-8')
+        with patch.object(source_tx, 'restore_claim', side_effect=OSError('interrupted')), self.assertRaises(OSError):
+            promoter.auto_promote_outcome(self.vault)
+        result = promoter.auto_promote_outcome(self.vault)
+        self.assertTrue(source.is_file())
+        self.assertEqual(result['held_evidence'], [source.name])
+        self.assertFalse(result['promoted'])
+
     def setUp(self) -> None:
         self.vault = make_scratch_vault()
 

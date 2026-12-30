@@ -20,6 +20,19 @@ FACT = "用户偏好：默认使用简体中文回答技术问题"
 
 
 class ArchiveHandoffTest(unittest.TestCase):
+    def test_digest_first_then_handoff_reuses_processed_candidate(self):
+        from unified_memory.app.ingest import digest
+        with mock.patch.object(digest.embed, 'configured', return_value=True), \
+                mock.patch.object(digest, 'chat_extract_facts', return_value=[FACT]):
+            self.assertEqual(digest.archive_digest_batch(self.root.vault)['written'], 1)
+        inbox = self.root.vault / s.CTX / 'Agent提交区'
+        candidate, = inbox.glob('digest-archive-*.md')
+        (inbox / '已处理').mkdir(exist_ok=True)
+        candidate.rename(inbox / '已处理' / candidate.name)
+        code, result = self.run_job('--apply')
+        self.assertEqual((code, result['data']['existing'], result['data']['created']), (0, 1, 0))
+        self.assertFalse(self.inbox_files())
+
     def setUp(self):
         self.root = s.Root("p5-archive-")
         self.addCleanup(self.root.cleanup)

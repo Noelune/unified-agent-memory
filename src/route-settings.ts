@@ -1,30 +1,16 @@
 import { createConfigResolver } from './utils.ts'
-import type { PluginConfig } from './types.ts'
+import type { ResolveOptions } from './utils.ts'
+import { SETTINGS_KEYS, isSettingsKey, validateSetting } from './settings-validation.ts'
+import { settingField } from './settings-fields.ts'
+import type { SettingsField } from './settings-fields.ts'
+import type { SettingsKey, SettingsValidationFailure, SettingsValue } from './settings-validation.ts'
+
+export { SETTINGS_KEYS }
+export type { SettingsField }
+export type { SettingsKey, SettingsValue }
 
 export const SETTINGS_PATH = '/api/dsh-unified-agent-memory/settings'
-
-export const SETTINGS_KEYS = [
-  'vaultPath', 'pythonPath', 'corePath', 'agentName', 'catchupMode',
-  'recall', 'recallLimit', 'recallMaxChars', 'recallMinQueryChars',
-  'recallTimeoutMs', 'recallInstructions',
-] as const
-
-export type SettingsKey = (typeof SETTINGS_KEYS)[number]
-export type SettingsValue = string | number | boolean
-
-export interface SettingsField {
-  key: SettingsKey
-  label: string
-  group: 'connection' | 'lifecycle' | 'recall'
-  kind: 'text' | 'select' | 'number' | 'checkbox'
-  value: SettingsValue
-  fallback: SettingsValue
-  source: '宿主配置' | '环境变量' | 'profile' | '自动值'
-  overridden: boolean
-  options?: readonly string[]
-  min?: number
-  max?: number
-}
+export const SETTINGS_MIGRATED = '设置写入已迁移到宿主的插件设置卡，此接口只读，仅支持 GET 和 HEAD。'
 
 export interface SettingsPayload {
   ok: true
@@ -42,34 +28,9 @@ export interface SettingsPatchResult {
   config: Record<string, unknown>
 }
 
-export interface SettingsPatchFailure {
-  ok: false
-  error: string
-  field?: string
-}
+export type SettingsPatchFailure = SettingsValidationFailure
 
 const PATCH_BODY_KEYS = new Set(['values', 'reset', 'confirmWrite'])
-
-const LABELS: Record<SettingsKey, string> = {
-  vaultPath: '记忆库路径',
-  pythonPath: 'Python 可执行文件',
-  corePath: 'Core 路径',
-  agentName: '提交前缀',
-  catchupMode: '生命周期模式',
-  recall: '自动召回模式',
-  recallLimit: '每次召回条数',
-  recallMaxChars: '召回字符上限',
-  recallMinQueryChars: '最短查询长度',
-  recallTimeoutMs: '召回超时（毫秒）',
-  recallInstructions: '注入使用规则',
-}
-
-const GROUPS: Record<SettingsKey, SettingsField['group']> = {
-  vaultPath: 'connection', pythonPath: 'connection', corePath: 'connection',
-  agentName: 'lifecycle', catchupMode: 'lifecycle',
-  recall: 'recall', recallLimit: 'recall', recallMaxChars: 'recall',
-  recallMinQueryChars: 'recall', recallTimeoutMs: 'recall', recallInstructions: 'recall',
-}
 
 const ENV_KEYS: Partial<Record<SettingsKey, string>> = {
   vaultPath: 'UNIFIED_MEMORY_VAULT',
@@ -79,21 +40,6 @@ const ENV_KEYS: Partial<Record<SettingsKey, string>> = {
   catchupMode: 'UNIFIED_MEMORY_CATCHUP_MODE',
   recall: 'UNIFIED_MEMORY_RECALL',
 }
-
-const SELECT_OPTIONS: Partial<Record<SettingsKey, readonly string[]>> = {
-  catchupMode: ['write', 'check'],
-  recall: ['auto', 'always', 'off'],
-}
-
-const NUMBER_LIMITS: Partial<Record<SettingsKey, { min: number; max: number }>> = {
-  recallLimit: { min: 1, max: 20 },
-  recallMaxChars: { min: 200, max: 20_000 },
-  recallMinQueryChars: { min: 0, max: 200 },
-  recallTimeoutMs: { min: 1_000, max: 60_000 },
-}
-
-const TEXT_KEYS = new Set<SettingsKey>(['vaultPath', 'pythonPath', 'corePath', 'agentName'])
-const BOOLEAN_KEYS = new Set<SettingsKey>(['recallInstructions'])
 
 function hasOwn(config: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(config, key)
@@ -111,84 +57,36 @@ function sourceOf(
   return '自动值'
 }
 
-function fieldKind(key: SettingsKey): SettingsField['kind'] {
-  if (BOOLEAN_KEYS.has(key)) return 'checkbox'
-  if (NUMBER_LIMITS[key]) return 'number'
-  if (SELECT_OPTIONS[key]) return 'select'
-  return 'text'
-}
-
-function fieldValue(cfg: PluginConfig, key: SettingsKey): SettingsValue {
-  return cfg[key] as SettingsValue
+export function resolveSettingsLayers(raw: Record<string, unknown>, opts: ResolveOptions = {}) {
+  // One resolver for both layers: the core config file is read at most once.
+  const resolveSnapshotConfig = createConfigResolver(opts)
+  const project = (input: Record<string, unknown>) => {
+    const resolved = resolveSnapshotConfig(input)
+    return Object.fromEntries(SETTINGS_KEYS.map((key) => [key, resolved[key]])) as Record<SettingsKey, SettingsValue>
+  }
+  const fallback = { ...raw }
+  for (const key of SETTINGS_KEYS) delete fallback[key]
+  return { value: project(raw), base: project(fallback) }
 }
 
 export function buildSettingsPayload(
   raw: Record<string, unknown>,
-  opts: { profile?: string | null; env?: Record<string, string | undefined> } = {},
+  opts: ResolveOptions = {},
 ): SettingsPayload {
   const env = opts.env ?? process.env
-  const profile = opts.profile ?? null
-  const resolveSnapshotConfig = createConfigResolver({ profile, env })
-  const effective = resolveSnapshotConfig(raw)
-  const fallbackRaw = { ...raw }
-  for (const key of SETTINGS_KEYS) delete fallbackRaw[key]
-  const fallback = resolveSnapshotConfig(fallbackRaw)
+  const profile = opts.profile || env.DSH_PROFILE || null
+  const { value, base } = resolveSettingsLayers(raw, opts)
 
   return {
     ok: true,
-    fields: SETTINGS_KEYS.map(function (key) {
-      const limits = NUMBER_LIMITS[key]
-      return {
-        key,
-        label: LABELS[key],
-        group: GROUPS[key],
-        kind: fieldKind(key),
-        value: fieldValue(effective, key),
-        fallback: fieldValue(fallback, key),
-        source: sourceOf(key, raw, env, profile),
-        overridden: hasOwn(raw, key),
-        ...(SELECT_OPTIONS[key] ? { options: SELECT_OPTIONS[key] } : {}),
-        ...(limits ? { min: limits.min, max: limits.max } : {}),
-      }
-    }),
+    fields: SETTINGS_KEYS.map((key) => settingField(
+      key, value[key], base[key], hasOwn(raw, key), sourceOf(key, raw, env, profile),
+    )),
   }
 }
 
 function bad(error: string, field?: string): SettingsPatchFailure {
   return { ok: false, error, ...(field ? { field } : {}) }
-}
-
-function isAbsolutePath(value: string): boolean {
-  return value.startsWith('/') || value.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(value)
-}
-
-function validateValue(key: SettingsKey, value: unknown): SettingsValue | null | SettingsPatchFailure {
-  if (value === null || value === '') return null
-  if (TEXT_KEYS.has(key)) {
-    if (typeof value !== 'string' || value.length > 4096) return bad('请输入有效文本', key)
-    if ((key === 'vaultPath' || key === 'corePath') && !isAbsolutePath(value)) {
-      return bad('路径必须是绝对路径', key)
-    }
-    if (key === 'agentName' && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)) {
-      return bad('提交前缀只能包含字母、数字、点、下划线和连字符', key)
-    }
-    return value
-  }
-  if (BOOLEAN_KEYS.has(key)) return typeof value === 'boolean' ? value : bad('请输入布尔值', key)
-  if (SELECT_OPTIONS[key]) {
-    return typeof value === 'string' && SELECT_OPTIONS[key]!.includes(value)
-      ? value
-      : bad('请选择有效选项', key)
-  }
-  const limits = NUMBER_LIMITS[key]
-  if (limits) {
-    const number = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN
-    if (!Number.isInteger(number) || number < limits.min || number > limits.max) {
-      return bad(`请输入 ${limits.min} 到 ${limits.max} 之间的整数`, key)
-    }
-    return number
-  }
-  return bad('不支持的设置项', key)
 }
 
 type CheckedSettingsBody = SettingsPatchBody & { reset?: string[] }
@@ -248,16 +146,18 @@ function applyCheckedPatch(
 ): SettingsPatchResult | SettingsPatchFailure {
   const next = { ...current }
   for (const rawKey of body.reset ?? []) {
-    if (!(SETTINGS_KEYS as readonly string[]).includes(rawKey)) return bad('不支持的设置项', rawKey)
+    if (!isSettingsKey(rawKey)) return bad('不支持的设置项', rawKey)
     delete next[rawKey]
   }
   for (const [rawKey, rawValue] of Object.entries(body.values ?? {})) {
-    if (!(SETTINGS_KEYS as readonly string[]).includes(rawKey)) return bad('不支持的设置项', rawKey)
-    const key = rawKey as SettingsKey
-    const checked = validateValue(key, rawValue)
-    if (typeof checked === 'object' && checked !== null && 'ok' in checked && checked.ok === false) return checked
-    if (checked === null) delete next[key]
-    else next[key] = checked
+    if (!isSettingsKey(rawKey)) return bad('不支持的设置项', rawKey)
+    if (rawValue === null || rawValue === '') {
+      delete next[rawKey]
+      continue
+    }
+    const checked = validateSetting(rawKey, rawValue)
+    if (typeof checked === 'object') return checked
+    next[rawKey] = checked
   }
   return { ok: true, config: next }
 }

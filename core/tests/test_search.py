@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Tests for hybrid retrieval (unified_memory.search)."""
+import json
 import os
 import struct
 import unittest
@@ -9,11 +10,13 @@ from unittest.mock import patch
 
 from test_common import destroy_scratch, make_scratch_vault
 from unified_memory.app.retrieve import pipeline as search
+from unified_memory.app.govern import queue
 from unified_memory.infra.store import fts_search
 from unified_memory.infra.store import active_memories, get_conn, lexical_search, update_index
 from unified_memory.infra.store import search_index as index_store
 from unified_memory.infra.vault import canonical_path
-from integrations.hermes.inject_context import _fact_lines
+from integrations.hermes.inject_context import _fact_lines, build_pack
+from integrations.hooks.memory_hook import _render_recall
 
 class RrfFuseTest(unittest.TestCase):
     def test_multi_stream_agreement_ranks_higher(self):
@@ -227,6 +230,74 @@ class HybridSearchTest(unittest.TestCase):
 
 
 class ReviewDateAndSupersessionRecallTest(unittest.TestCase):
+    def test_delivery_rechecks_dispute_pending_and_corrupt_receipts(self):
+        self._append('prefs', '\n- amber first\n- amber other\n- amber control\n')
+        self._append('env', '\n- amber held\n')
+        with patch.object(search.embed, 'configured', return_value=False):
+            proposal = json.dumps(search.hybrid_search(self.vault, 'amber', automatic=True)['proposal'])
+        queue.append_conflict(self.vault, 'amber first', 'amber other', 'test')
+        queue.hold_fact(self.vault, 'amber held', 'test', 'first')
+        for text in (search.recheck_recall(self.vault, proposal), build_pack(self.vault, notes=7),
+                     _render_recall(self.vault, 'amber', 2000, 3000)):
+            self.assertIn('amber control', text)
+            for excluded in ('amber first', 'amber other', 'amber held'):
+                self.assertNotIn(excluded, text)
+        queue.fact_path(self.vault, queue.fact_key('amber held')).write_text('{', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            search.recheck_recall(self.vault, proposal)
+        self.assertEqual(build_pack(self.vault), '')
+        self.assertEqual(_render_recall(self.vault, 'amber', 2000, 3000), '')
+
+    def test_version_and_day_checked_against_original_vault(self):
+        self._append('prefs', '\n- teal timed（写入 2026-01-01｜来源：seed｜有效至 2026-12-28）\n- teal control\n')
+        self._append('env', '\n- teal mutable\n')
+        with patch.object(index_store.time, 'strftime', return_value='2026-12-27'), \
+                patch.object(search.embed, 'configured', return_value=False):
+            proposal = json.dumps(search.hybrid_search(self.vault, 'teal', automatic=True)['proposal'])
+            self.assertIn('teal timed', search.recheck_recall(self.vault, proposal))
+        self._append('env', '\n- new revision\n')
+        with patch.object(index_store.time, 'strftime', return_value='2026-12-28'):
+            rendered = search.recheck_recall(self.vault, proposal)
+            self.assertIn('teal control', rendered)
+            self.assertNotIn('teal timed', rendered)
+            self.assertNotIn('teal mutable', rendered)
+        other = make_scratch_vault()
+        self.addCleanup(destroy_scratch, other)
+        canonical_path(other, 'prefs').write_bytes(canonical_path(self.vault, 'prefs').read_bytes())
+        update_index(other)
+        self.assertNotIn('teal control', search.recheck_recall(other, proposal))
+
+    def test_no_delivery_of_retired_or_unverified_rows(self):
+        self._append('prefs', '\n- ochre control\n- ochre sleeping\n- ochre removed\n')
+        self._append('env', '\n- 【待证】ochre weak\n## 休眠\n- ochre dormant\n')
+        with patch.object(search.embed, 'configured', return_value=False):
+            proposal = json.dumps(search.hybrid_search(self.vault, 'ochre', automatic=True)['proposal'])
+        with get_conn(self.vault) as conn:
+            for line, status in [('ochre sleeping', 'dormant'), ('ochre removed', 'forgotten')]:
+                conn.execute('UPDATE memories SET status = ? WHERE line = ?', (status, line))
+        for text in (search.recheck_recall(self.vault, proposal), build_pack(self.vault, notes=7)):
+            self.assertIn('ochre control', text)
+            self.assertEqual(text.count('ochre'), 1)
+
+    def test_changed_revision_and_unreadable_quarantine_never_reach_delivery(self):
+        self._append('prefs', '\n- violet control\n- violet revised\n')
+        with patch.object(search.embed, 'configured', return_value=False):
+            proposal = json.dumps(search.hybrid_search(self.vault, 'violet', automatic=True)['proposal'])
+        with get_conn(self.vault) as conn:
+            conn.execute("UPDATE memories SET version = version + 1 WHERE line = 'violet revised'")
+        rendered = search.recheck_recall(self.vault, proposal)
+        self.assertIn('violet control', rendered)
+        self.assertNotIn('violet revised', rendered)
+        path = queue.quarantine_path(self.vault, 'unresolved')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            search.recheck_recall(self.vault, proposal)
+        with patch.object(search.embed, 'configured', return_value=False):
+            report = search.hybrid_search(self.vault, 'violet')
+        self.assertFalse(report['ok'])
+        self.assertIsNone(report['count'])
+
     def setUp(self):
         self.vault = make_scratch_vault()
 
