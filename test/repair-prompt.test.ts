@@ -14,8 +14,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { ISSUE_SCHEMA, TASK_TAG, buildRepairPrompt } from '../src/repair-prompt.ts'
-import type { RepairEnv } from '../src/repair-prompt.ts'
-import type { HealthFinding } from '../src/client/view.ts'
+import type { HealthFinding, RepairEnv } from '../src/repair-prompt.ts'
 
 const AT = '2026-10-20T01:02:03.000Z'
 

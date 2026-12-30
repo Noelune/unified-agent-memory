@@ -34,6 +34,13 @@ const MEMORY_PAGES: readonly MemoryPageSpec[] = [
 
 let rememberedPage: MemoryPage = 'overview'
 
+function focusSearch(input: HTMLInputElement | null) {
+  if (!input) return
+  const sheet = input.closest?.<HTMLElement>('.dsh-memory-sheet')
+  if (sheet) sheet.scrollTop = 0
+  input.focus({ preventScroll: true })
+}
+
 interface PanelButtonProps extends HTMLAttributes<HTMLButtonElement> {
   icon: MemoryIconName
   iconOnly?: boolean
@@ -53,26 +60,46 @@ export function MemoryPanel() {
   const [showSearch, setShowSearch] = useState(false)
   const [activePage, setActivePage] = useState<MemoryPage>(rememberedPage)
   const [settingsOpening, setSettingsOpening] = useState(false)
+  const sheetRef = useRef<HTMLElement | null>(null)
   const titleRef = useRef<HTMLHeadingElement | null>(null)
   const tabRefs = useRef<Record<MemoryPage, HTMLButtonElement | null>>({
     overview: null, activity: null, library: null, runtime: null,
   })
-  useEffect(function () { titleRef.current?.focus() }, [])
   useEffect(function () {
-    if (showSearch) titleRef.current?.closest('section')?.querySelector<HTMLInputElement>('.dsh-memory-search-input')?.focus()
+    titleRef.current?.focus({ preventScroll: true })
+    const sheet = sheetRef.current
+    const head = sheet?.querySelector<HTMLElement>('.dsh-memory-head')
+    if (!sheet || !head) return
+    const measure = () => { sheet.style.scrollPaddingTop = `${head.offsetHeight}px` }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(head)
+    return () => observer.disconnect()
+  }, [])
+  useEffect(function () {
+    if (showSearch && sheetRef.current) focusSearch(sheetRef.current.querySelector('.dsh-memory-search-input'))
   }, [showSearch])
 
   function selectPage(page: MemoryPage): void {
+    if (page === activePage) return
+    // Start every new page at the top of the sheet, independent of focus movement.
+    if (sheetRef.current) sheetRef.current.scrollTop = 0
     rememberedPage = page
     setActivePage(page)
   }
 
   function movePage(event: Pick<KeyboardEvent, 'key' | 'preventDefault'>): void {
     const currentIndex = MEMORY_PAGES.findIndex((page) => page.id === activePage)
+    const twoRows = tabRefs.current.overview?.offsetTop !== tabRefs.current.library?.offsetTop
     let nextIndex: number
     if (event.key === 'Home') nextIndex = 0
     else if (event.key === 'End') nextIndex = MEMORY_PAGES.length - 1
-    else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+    else if (twoRows && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+      nextIndex = currentIndex % 2 === 0 ? currentIndex + 1 : currentIndex - 1
+    } else if (twoRows && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      nextIndex = (currentIndex + 2) % MEMORY_PAGES.length
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
       nextIndex = (currentIndex + 1) % MEMORY_PAGES.length
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
       nextIndex = (currentIndex - 1 + MEMORY_PAGES.length) % MEMORY_PAGES.length
@@ -82,7 +109,7 @@ export function MemoryPanel() {
     if (nextIndex === currentIndex) return
     const nextPage = MEMORY_PAGES[nextIndex].id
     selectPage(nextPage)
-    tabRefs.current[nextPage]?.focus()
+    tabRefs.current[nextPage]?.focus({ preventScroll: true })
   }
 
   async function showSettings(): Promise<void> {
@@ -97,6 +124,7 @@ export function MemoryPanel() {
 
   return h('section', {
     className: 'dsh-memory-sheet',
+    ref: sheetRef,
     'data-page': activePage,
     'data-search-open': showSearch,
     role: 'dialog',
@@ -123,26 +151,25 @@ export function MemoryPanel() {
           onClick: showSettings,
         }, '设置'),
       ),
+      h('nav', {
+        className: 'dsh-memory-nav',
+        role: 'tablist',
+        'aria-label': '记忆面板分页',
+        'aria-orientation': 'horizontal',
+      }, ...MEMORY_PAGES.map((page) => h(PanelButton, {
+        key: page.id,
+        icon: page.id,
+        id: `dsh-memory-tab-${page.id}`,
+        className: 'dsh-memory-nav-tab',
+        role: 'tab',
+        'aria-selected': activePage === page.id,
+        'aria-controls': activePage === page.id ? `dsh-memory-page-${page.id}` : undefined,
+        tabIndex: activePage === page.id ? 0 : -1,
+        buttonRef: (element) => { tabRefs.current[page.id] = element },
+        onClick: () => selectPage(page.id),
+        onKeyDown: movePage,
+      }, page.label))),
     ),
-
-    h('nav', {
-      className: 'dsh-memory-nav',
-      role: 'tablist',
-      'aria-label': '记忆面板分页',
-      'aria-orientation': 'horizontal',
-    }, ...MEMORY_PAGES.map((page) => h(PanelButton, {
-      key: page.id,
-      icon: page.id,
-      id: `dsh-memory-tab-${page.id}`,
-      className: 'dsh-memory-nav-tab',
-      role: 'tab',
-      'aria-selected': activePage === page.id,
-      'aria-controls': activePage === page.id ? `dsh-memory-page-${page.id}` : undefined,
-      tabIndex: activePage === page.id ? 0 : -1,
-      buttonRef: (element) => { tabRefs.current[page.id] = element },
-      onClick: () => selectPage(page.id),
-      onKeyDown: movePage,
-    }, page.label))),
 
     h('main', { className: 'dsh-memory-panel-body' },
       h(SearchSurface, null),
@@ -157,7 +184,7 @@ export function MemoryPanel() {
           autonomy,
           onOpenActivity: () => {
             selectPage('activity')
-            tabRefs.current.activity?.focus()
+            tabRefs.current.activity?.focus({ preventScroll: true })
           },
         }))
         : activePage === 'activity'
@@ -241,12 +268,12 @@ export function MemoryOverlay() {
       const input = ref.current?.querySelector<HTMLInputElement>("[data-search-open='true'] .dsh-memory-search-input")
       if (input) {
         if (updateSearch({ type: 'escape' }) === 'dismiss-results') {
-          input.focus()
+          focusSearch(input)
           return
         }
       }
       setOpen(false)
-      triggerRef.current?.focus()
+      triggerRef.current?.focus({ preventScroll: true })
     }
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey)

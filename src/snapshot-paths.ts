@@ -9,7 +9,14 @@ export function vaultTag(vault: string) {
 
 export function snapshotPaths(vaultPath: string) {
   const base = process.env.UNIFIED_MEMORY_INDEX_DB || join(homedir(), '.unified-memory', 'index.db')
-  const vault = realpathSync.native(vaultPath)
+  let vault: string
+  try {
+    vault = realpathSync.native(vaultPath)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    vault = resolve(vaultPath)
+  }
   const vaultId = vaultTag(vault)
   return {
     vault,

@@ -41,40 +41,49 @@ export function buildAutonomyPayload(
   runtime: ReturnType<typeof catchupObservation> = null,
   doctor: DoctorPayload | null = null,
 ) {
-  const { source, observation, index } = snapshot
+  const { source, index } = snapshot
+  const available = source === 'status' || source === 'index_unavailable'
+  const observation = available ? snapshot.observation : null
   const evidence = source === 'status' ? observation?.coverage : null
   const coverage = !evidence ? null : !evidence.complete ? '仅覆盖已接入来源／全局覆盖未知'
     : evidence.expected === 0 ? '本期无适用项'
       : `${evidence.from} 至 ${evidence.to}：已闭环 ${evidence.closed}/${evidence.expected} 个来源版本`
-  const live = source === 'status' || source === 'index_unavailable' ? runtime : null
-  const saved = doctor?.ok && !doctor.stale && (source === 'status' || source === 'index_unavailable') ? doctor.patrol : null
+  const live = available ? runtime : null
+  const saved = doctor?.ok && !doctor.stale && available ? doctor.patrol : null
   const patrol = saved && (!live?.check || (live.check.scope === 'patrol' && live.check.runId === saved.runId
     && Date.parse(live.check.finishedAt) === Date.parse(saved.finishedAt) && live.check.result === saved.result)) ? saved : null
   const check = live?.check ?? patrol
   const verdict = check?.result === 'failed' ? '检查失败' : check?.result === 'partial' ? '检查部分完成'
     : check?.result === 'complete' ? '检查通过' : null
   const condition = indexCondition(snapshot)
-  const effective = condition === 'verified' || condition === 'empty'
-    ? observation?.active ?? null : null
-  const inventory = snapshot.inventory
-  const comparable = !!inventory?.comparable && effective !== null && inventory.effectiveFacts !== null
-    && inventory.effectiveFacts <= effective
-  const health = inventory ? { ...inventory, effective, comparable, effectiveFacts: comparable ? inventory.effectiveFacts : null }
-    : { effective, isolated: null, disputed: null, dormant: null, oldestBacklogHours: null }
+  const indexVerified = condition === 'verified' || condition === 'empty'
+  const effective = observation?.active ?? (available ? snapshot.reportedActive ?? null : null)
+  const inventory = available ? snapshot.inventory : null
+  const exceedsActive = effective !== null && inventory?.effectiveFacts != null && inventory.effectiveFacts > effective
+  const effectiveFacts = exceedsActive ? null : inventory?.effectiveFacts ?? null
+  const comparable = !!inventory?.inventory && inventory.comparable && indexVerified && observation?.active != null && effectiveFacts !== null
+  const health = {
+    effective, effectiveFacts, comparable, metadataVerified: !!inventory?.inventory, inventory: inventory?.inventory ?? null,
+    isolated: inventory?.isolated ?? null, disputed: inventory?.disputed ?? null, dormant: inventory?.dormant ?? null,
+    oldestBacklogHours: inventory?.oldestBacklogHours ?? null, backlogState: inventory?.backlogState ?? 'unknown',
+  }
+  const reportedRecall = available ? snapshot.recall : null
+  const recall = {
+    metadataVerified: !!reportedRecall?.window, window: reportedRecall?.window ?? null,
+    initiated: reportedRecall?.initiated ?? null, injected: reportedRecall?.injected ?? null, adopted: reportedRecall?.adopted ?? null,
+    feedbackRequests: reportedRecall?.feedbackRequests ?? null, feedbackCoverage: reportedRecall?.feedbackCoverage ?? null,
+    degraded: reportedRecall?.degraded ?? null, bySource: reportedRecall?.bySource ?? null,
+  }
   const page = observation?.activity ? activityPage(observation.activity, request.scope, request.url) : null
   const activity = page?.activity ?? null
   const signals = indexAnomalies(snapshot)
   const fromPatrol = patrol && (patrol.incidents.length > 0 || (!signals && patrol.result === 'complete'))
   const anomalies = fromPatrol ? patrol.incidents.map(entry => ({ ...entry, impact: impacts.get(entry.scope) ?? null })) : signals
-  const unknown: Record<string, string> = {
-    'system.inspectionModelCalls': 'inspection_model_calls_unknown',
-    'health.isolated': 'not_reported',
-    'health.disputed': 'not_reported',
-    'health.dormant': 'not_reported',
-    'health.oldestBacklogHours': 'queue_times_unavailable',
-    recall: 'no_attributed_recall_window',
-    'recall.degraded': 'vector_degradation_unknown',
-    'recall.feedbackCoverage': 'feedback_coverage_unknown',
+  const unknown: Record<string, string> = { 'system.inspectionModelCalls': 'inspection_model_calls_unknown' }
+  function missing(key: string, fallback: string) {
+    if (!available) unknown[key] = source
+    else if (key.startsWith('health.') && snapshot.unknown?.['health.inventory'] === 'scope_mismatch') unknown[key] = 'scope_mismatch'
+    else unknown[key] = snapshot.unknown?.[key] ?? fallback
   }
   if (!evidence?.complete) unknown['system.coverage'] = 'capture_coverage_unknown'
   if (!observation) unknown.generatedAt = unknown.batchId = 'no_index_snapshot'
@@ -93,22 +102,25 @@ export function buildAutonomyPayload(
   if (anomalies?.some(item => !item.since)) unknown['anomalies[].since'] = 'no_incident_history'
   if (anomalies?.some(item => !item.action)) unknown['anomalies[].action'] = 'no_linked_receipt'
   if (anomalies?.some(item => !item.verdict)) unknown['anomalies[].verdict'] = 'no_linked_receipt'
-  if (effective === null) unknown['health.effective'] = observation?.active == null ? 'active_count_unavailable' : condition
-  for (const key of ['isolated', 'disputed', 'dormant'] as const) {
-    if (health[key] !== null) delete unknown[`health.${key}`]
-    else if (inventory) unknown[`health.${key}`] = 'incomplete_fact_mapping'
+  if (effective === null) missing('health.effective', 'active_count_unavailable')
+  else if (!indexVerified || observation?.active == null) unknown['health.effectiveVerification'] = indexVerified ? 'active_count_unverified' : condition
+  if (!health.metadataVerified) missing('health.inventory', inventory ? 'inventory_metadata_unverified' : 'not_reported')
+  for (const key of ['isolated', 'disputed', 'dormant', 'effectiveFacts'] as const) {
+    if (health[key] === null) missing(`health.${key}`, inventory ? 'not_reported' : unknown['health.inventory'] ?? 'not_reported')
   }
-  if (inventory && inventory.backlogState !== 'unknown') delete unknown['health.oldestBacklogHours']
-  if (!comparable) unknown['health.effectiveFacts'] = 'incomparable_inventory'
-  const recall = source === 'status' && configuredMode === 'write' ? snapshot.recall : null
-  if (recall) {
-    delete unknown.recall
-    if (recall.injected === null) unknown['recall.injected'] = 'host_receipt_unavailable'
-    if (recall.adopted === null) unknown['recall.adopted'] = 'adoption_unconfirmed'
-    if (recall.feedbackCoverage !== null) delete unknown['recall.feedbackCoverage']
-    if (!recall.bySource) unknown['recall.bySource'] = 'source_attribution_unavailable'
-    if (recall.degraded !== null) delete unknown['recall.degraded']
-    else unknown['recall.degraded'] = recall.initiated ? 'incomplete_recall_observation' : 'no_applicable_requests'
+  if (exceedsActive) unknown['health.effectiveFacts'] = 'invalid_count'
+  if (!comparable) missing('health.comparable', 'incomparable_inventory')
+  if (health.backlogState === 'unknown') missing('health.backlogState', 'queue_state_unavailable')
+  if (health.oldestBacklogHours === null && health.backlogState !== 'empty') missing('health.oldestBacklogHours', 'queue_times_unavailable')
+  if (!reportedRecall) missing('recall', 'no_attributed_recall_window')
+  if (!recall.window) missing('recall.window', unknown.recall ?? 'recall_metadata_unverified')
+  const recallReasons = {
+    initiated: 'not_reported', injected: 'host_receipt_unavailable', adopted: 'adoption_unconfirmed',
+    feedbackRequests: 'feedback_unconfirmed', feedbackCoverage: 'feedback_coverage_unknown', bySource: 'source_attribution_unavailable',
+    degraded: recall.initiated === 0 ? 'no_applicable_requests' : 'incomplete_recall_observation',
+  }
+  for (const key of Object.keys(recallReasons) as (keyof typeof recallReasons)[]) {
+    if (recall[key] === null) missing(`recall.${key}`, unknown.recall ?? recallReasons[key])
   }
   return {
     ok: source !== 'invalid_snapshot' && source !== 'read_failed' && source !== 'scope_changed',
@@ -140,19 +152,18 @@ export function buildAutonomyPayload(
     activityPage: page?.activityPage ?? null,
     anomalies,
     anomalyCheckId: fromPatrol ? patrol.runId : null,
-    health,
-    recall: recall ?? { initiated: null, injected: null, degraded: null, adopted: null, feedbackCoverage: null },
+    health, recall,
     sources: {
       anomalies: fromPatrol ? 'doctor_patrol' : signals ? 'index_signals' : null,
       status: source,
       snapshot: observation ? 'index_read_transaction' : null,
       audit: page ? 'recent_local_records' : null,
-      effective: effective === null ? null : 'index_active_rows',
-      inventoryVersion: inventory?.inventory.version ?? null,
-      inventoryScope: inventory?.inventory.scopeId ?? null,
+      effective: effective === null ? null : observation?.active != null ? 'index_active_rows' : 'reported_health',
+      inventoryVersion: health.inventory?.version ?? null,
+      inventoryScope: health.inventory?.scopeId ?? null,
       inventoryIndexVersion: observation?.indexVersion ?? null,
-      recallScope: recall?.window.scopeId ?? null,
-      recallIndexVersion: recall?.window.indexVersion ?? null,
+      recallScope: recall.window?.scopeId ?? null,
+      recallIndexVersion: reportedRecall ? observation?.indexVersion ?? null : null,
       indexCondition: condition,
       indexVerifiedAt: index?.verifiedAt ?? null,
     },

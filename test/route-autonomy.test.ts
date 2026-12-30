@@ -23,6 +23,10 @@ vi.mock('../src/updater.ts', () => ({
 }))
 
 const STATUS_PATH = '/api/dsh-unified-agent-memory/status'
+const unknownRecall = { metadataVerified: false, window: null, initiated: null, injected: null, adopted: null,
+  feedbackRequests: null, feedbackCoverage: null, bySource: null, degraded: null }
+const unknownInventory = { metadataVerified: false, inventory: null, comparable: false, effectiveFacts: null,
+  isolated: null, disputed: null, dormant: null, oldestBacklogHours: null, backlogState: 'unknown' }
 type Handler = (req: RouteReq, res: RouteRes) => void | Promise<void>
 let root: string
 let vault: string
@@ -131,14 +135,15 @@ afterEach(() => {
 })
 
 describe('GET /autonomy', () => {
-  it.each(['complete', 'partial', 'gap', 'foreign', 'missing', 'invalid', 'empty', 'unconfirmed'])(
-    'B19 returns only validated request-window measurements: %s', async kind => {
+  it.each(['complete', 'partial', 'gap', 'unverified', 'foreign', 'missing', 'invalid', 'empty', 'unconfirmed'])(
+    'B19 separates measured requests from window verification and vault isolation: %s', async kind => {
       seed()
       const info = statSync(indexPath, { bigint: true })
       const indexVersion = createHash('sha256').update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}|-`).digest('hex')
       const scopeId = createHash('sha256').update(vault).digest('hex').slice(0, 16)
       const end = Date.now() - 1000
-      const window = { scopeId: kind === 'foreign' ? 'wrong' : scopeId, indexVersion, unit: 'requests',
+      const window = { scopeId: kind === 'foreign' ? 'f'.repeat(16) : kind === 'unverified' ? 'wrong' : scopeId,
+        indexVersion, unit: 'requests',
         coverage: ['partial', 'gap'].includes(kind) ? 'partial' : 'complete',
         from: new Date(end - (kind === 'invalid' ? 10 : 86_400_000)).toISOString(),
         to: new Date(end).toISOString(), asOf: new Date(end).toISOString(), initiated: kind === 'empty' ? 0 : 3,
@@ -149,42 +154,137 @@ describe('GET /autonomy', () => {
       const { json } = await boot().request()
       const recall = parseAutonomy(json).recall
       expect(inventory()).toEqual(before)
-      if (['missing', 'foreign', 'invalid'].includes(kind)) {
+      if (kind === 'missing' || kind === 'foreign') {
+        const reason = kind === 'foreign' ? 'scope_mismatch' : 'no_attributed_recall_window'
+        expect(json.recall).toEqual(unknownRecall)
         expect(recall).toMatchObject({ initiated: null, injected: null, degraded: null })
+        expect(json.unknown).toMatchObject({ recall: reason, 'recall.window': reason, 'recall.initiated': reason,
+          'recall.injected': reason, 'recall.degraded': reason })
+        expect(json.sources).toMatchObject({ status: 'status', recallScope: null, recallIndexVersion: null })
+        expect(json.health.effective).toBe(0)
         return
       }
-      expect(recall.window).toMatchObject({ from: window.from, to: window.to, unit: 'requests', coverage: window.coverage })
+      if (kind === 'invalid' || kind === 'unverified') {
+        expect(json.recall).toMatchObject({ metadataVerified: false, window: null })
+        expect(recall.metadataVerified).toBe(false)
+        expect(recall.window).toBeUndefined()
+        expect(json.unknown['recall.window']).toBe(kind === 'invalid' ? 'recall_metadata_unverified' : 'scope_unverified')
+      } else {
+        expect(recall.metadataVerified).toBe(true)
+        expect(recall.window).toMatchObject({ from: window.from, to: window.to, unit: 'requests', coverage: window.coverage })
+      }
       expect(recall).toMatchObject({ initiated: window.initiated, injected: window.injected,
         degraded: ['gap', 'empty'].includes(kind) ? null : window.degraded, adopted: null, feedbackCoverage: null })
       if (kind === 'unconfirmed') expect(json.unknown['recall.injected']).toBe('host_receipt_unavailable')
+      if (kind === 'gap') expect(json.unknown['recall.degraded']).toBe('incomplete_recall_observation')
+      if (kind === 'empty') expect(json.unknown['recall.degraded']).toBe('no_applicable_requests')
     })
 
-  it.each(['positive', 'negative', 'partial', 'invalid', 'unresolved', 'missing'])(
-    'B20 exposes only measured feedback and scoped injection categories: %s', async kind => {
+  const bySource = [{ category: 'canonical', injected: 2 }, { category: 'knowledge', injected: 1 }]
+  const invalidSource = { category: 'unlisted/path', injected: 1 }
+  it.each([
+    { kind: 'positive', report: {}, coverage: 0.5 },
+    { kind: 'negative', report: { adopted: 0, feedbackRequests: 2, feedbackCoverage: 1 }, coverage: 1 },
+    { kind: 'partial', report: { coverage: 'partial' }, coverage: null },
+    { kind: 'invalid', report: { feedbackCoverage: 0.75, bySource: [invalidSource] }, coverage: null },
+    { kind: 'mixed', report: { bySource: [bySource[0], invalidSource] }, coverage: 0.5 },
+    { kind: 'duplicate', report: { bySource: [bySource[0], bySource[0]] }, coverage: 0.5 },
+    { kind: 'unresolved', report: { injected: null }, coverage: null },
+    { kind: 'missing', report: { feedbackRequests: null }, coverage: null },
+    { kind: 'no-receipts', report: { adopted: null, feedbackRequests: 0, feedbackCoverage: 0 }, coverage: null },
+    { kind: 'unreported', report: { feedbackCoverage: undefined }, coverage: null },
+    { kind: 'unchecked', report: { metadataVerified: false }, coverage: null },
+  ])(
+    'B20 exposes only measured feedback and scoped injection categories: $kind', async ({ kind, report, coverage }) => {
       seed()
       const info = statSync(indexPath, { bigint: true })
       const indexVersion = createHash('sha256').update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}|-`).digest('hex')
       const scopeId = createHash('sha256').update(vault).digest('hex').slice(0, 16)
       const end = Date.now() - 2000
-      const bySource = [{ category: 'canonical', injected: 2 }, { category: 'knowledge', injected: 1 }]
-      const recallWindow = { scopeId, indexVersion, unit: 'requests', coverage: kind === 'partial' ? 'partial' : 'complete',
+      const recallWindow = { scopeId, indexVersion, unit: 'requests', coverage: 'complete',
         from: new Date(end - 86_400_000).toISOString(), to: new Date(end).toISOString(), asOf: new Date(end + 1000).toISOString(),
-        initiated: 3, injected: kind === 'unresolved' ? null : 2, adopted: kind === 'negative' ? 0 : 1,
-        feedbackRequests: kind === 'missing' ? null : kind === 'negative' ? 2 : 1,
-        feedbackCoverage: kind === 'invalid' ? 0.75 : kind === 'negative' ? 1 : 0.5,
-        bySource: kind === 'invalid' ? [{ category: 'unlisted/path', injected: 1 }] : bySource }
+        initiated: 3, injected: 2, adopted: 1, feedbackRequests: 1, feedbackCoverage: 0.5, bySource, ...report }
       const run = vi.spyOn(utils, 'runCore').mockResolvedValue(status({ vault, index: { path: indexPath, recallWindow } }))
       const before = inventory()
       const { json } = await boot().request()
       expect(run).toHaveBeenCalledOnce()
       expect(inventory()).toEqual(before)
-      const coverage = kind === 'positive' ? 0.5 : kind === 'negative' ? 1 : null
-      expect(json.recall).toMatchObject({ adopted: kind === 'missing' ? null : recallWindow.adopted,
-        feedbackCoverage: coverage, bySource: kind === 'invalid' ? null : bySource })
-      expect('recall.feedbackCoverage' in json.unknown).toBe(coverage === null)
-      expect(parseAutonomy(json).recall).toEqual(json.recall)
+      expect(json.recall).toMatchObject({ initiated: 3, injected: recallWindow.injected, adopted: recallWindow.adopted,
+        feedbackRequests: recallWindow.feedbackRequests, feedbackCoverage: coverage,
+        bySource: kind === 'invalid' || kind === 'duplicate' ? null : kind === 'mixed' ? [bySource[0]] : bySource })
+      expect(json.unknown['recall.feedbackCoverage']).toBe(kind === 'unreported' ? 'feedback_coverage_unknown'
+        : coverage === null ? 'feedback_coverage_unverified' : undefined)
+      if (kind === 'unchecked') {
+        expect(json.recall).toMatchObject({ metadataVerified: false, window: null })
+        expect(json.unknown['recall.window']).toBe('recall_metadata_unverified')
+      }
+      if (kind === 'missing') expect(json.unknown['recall.feedbackRequests']).toBe('feedback_unconfirmed')
+      if (kind === 'no-receipts') expect(json.unknown['recall.adopted']).toBe('adoption_unconfirmed')
+      expect({ window: null, ...parseAutonomy(json).recall }).toEqual(json.recall)
       expect(JSON.stringify(json)).not.toContain('unlisted/path')
     })
+
+  it('reads existing legacy counts and safe field reasons with recording off, without manufacturing a window', async () => {
+    vi.stubEnv('UNIFIED_MEMORY_RECALL', 'off')
+    const run = vi.spyOn(utils, 'runCore')
+      .mockResolvedValueOnce(status({ vault,
+        health: { effective: 3, effectiveFacts: 2, isolated: 0, disputed: -1, unknown: { dormant: 'inventory_time_unverified' } },
+        recall: { initiated: 4, adopted: 1, unknown: { injected: 'hidden-path/detail', feedbackRequests: 'feedback_unconfirmed' } },
+        unknown: { 'health.disputed': 'not_reported', 'recall.injected': 'incomplete_recall_observation',
+          'recall.feedbackRequests': 'not_reported', 'recall.degraded': 'hidden-path/detail' },
+      }))
+      .mockResolvedValueOnce(status({ vault }))
+    const { request } = boot()
+    const { json } = await request()
+    expect(json.sources).toMatchObject({ status: 'index_unavailable', effective: 'reported_health' })
+    expect(json.health).toEqual({ ...unknownInventory, effective: 3, effectiveFacts: 2, isolated: 0 })
+    expect(json.recall).toEqual({ ...unknownRecall, initiated: 4, adopted: 1 })
+    expect(json.unknown).toMatchObject({ 'health.disputed': 'invalid_count', 'health.dormant': 'inventory_time_unverified',
+      'recall.injected': 'incomplete_recall_observation', 'recall.feedbackRequests': 'feedback_unconfirmed',
+      'recall.degraded': 'incomplete_recall_observation', 'recall.window': 'scope_unverified' })
+    expect(json.unknown.recall).toBeUndefined()
+    expect(parseAutonomy(json).unknown).toEqual(json.unknown)
+    expect(JSON.stringify(json)).not.toContain('hidden-path')
+    expect((await request()).json).toMatchObject({ recall: unknownRecall, unknown: {
+      recall: 'recall_recording_disabled', 'recall.injected': 'recall_recording_disabled' } })
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('passes through missing group reasons without overriding more specific field reasons', async () => {
+    vi.spyOn(utils, 'runCore').mockResolvedValue(status({ vault, unknown: {
+      'health.inventory': 'inventory_time_unverified', 'health.dormant': 'not_reported',
+      recall: 'recall_recording_disabled', 'recall.injected': 'host_receipt_unavailable',
+    } }))
+    const { json } = await boot().request()
+    expect(json.health).toEqual({ ...unknownInventory, effective: null })
+    expect(json.recall).toEqual(unknownRecall)
+    expect(json.unknown).toMatchObject({ 'health.inventory': 'inventory_time_unverified',
+      'health.isolated': 'inventory_time_unverified', 'health.dormant': 'not_reported',
+      recall: 'recall_recording_disabled', 'recall.initiated': 'recall_recording_disabled',
+      'recall.injected': 'host_receipt_unavailable' })
+  })
+
+  it.each(['health', 'recall'])('isolates nested foreign %s without losing the same-vault group', async group => {
+    const scopeId = createHash('sha256').update(vault).digest('hex').slice(0, 16)
+    const foreign = 'f'.repeat(16)
+    vi.spyOn(utils, 'runCore').mockResolvedValue(status({ vault,
+      health: { effective: 2, isolated: 1, scopeId, inventory: { scopeId: group === 'health' ? foreign : scopeId } },
+      recall: { initiated: 3, injected: 1, scopeId, window: { scopeId: group === 'recall' ? foreign : scopeId },
+        bySource: [{ category: 'canonical', injected: 1 }] },
+      unknown: { 'health.isolated': 'not_reported', 'recall.injected': 'not_reported' },
+    }))
+    const { json } = await boot().request()
+    expect(json.ok).toBe(true)
+    if (group === 'health') {
+      expect(json.health).toEqual({ ...unknownInventory, effective: null })
+      expect(json.unknown['health.isolated']).toBe('scope_mismatch')
+      expect(json.recall).toMatchObject({ initiated: 3, injected: 1, bySource: [{ category: 'canonical', injected: 1 }] })
+    } else {
+      expect(json.recall).toEqual(unknownRecall)
+      expect(json.unknown['recall.injected']).toBe('scope_mismatch')
+      expect(json.health).toMatchObject({ effective: 2, isolated: 1 })
+    }
+  })
 
   it('reads the actual core inventory without another core call or a vault write', async () => {
     const context = join(vault, '50-Agent-Context')
@@ -207,18 +307,19 @@ describe('GET /autonomy', () => {
       dormant: 0, comparable: true, backlogState: 'unknown', oldestBacklogHours: null })
   }, 15000)
 
-  it.each(['matched', 'empty', 'partial', 'foreign', 'changed', 'invalid', 'missing'])(
-    'N06–N09 binds inventory to one vault and one index revision: %s', async kind => {
+  it.each(['matched', 'empty', 'partial', 'foreign', 'changed', 'unchecked', 'invalid', 'excess', 'missing'])(
+    'N06–N09 isolates foreign inventory and requires matching evidence for comparison: %s', async kind => {
       const empty = kind === 'empty'
       seed(empty ? '' : "INSERT INTO memories VALUES ('active'), ('active');", !empty)
       const info = statSync(indexPath, { bigint: true })
       const indexVersion = createHash('sha256').update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}|-`).digest('hex')
       const scopeId = createHash('sha256').update(vault).digest('hex').slice(0, 16)
       const counts = { identity: 'vault-fact-v1', definition: 'isolated>disputed>dormant>effective',
+        ...(kind === 'unchecked' && { metadataVerified: false }),
         version: 'a'.repeat(64), indexVersion, scopeId: kind === 'foreign' ? 'f'.repeat(16) : scopeId,
         asOf: new Date(Date.now() - 500).toISOString(), queues: ['retry', 'digest'], comparable: true,
         isolated: empty ? 0 : 2, disputed: empty ? 0 : 3, dormant: kind === 'partial' ? null : empty ? 0 : 4,
-        effectiveFacts: kind === 'invalid' ? -1 : empty ? 0 : 1, backlogState: empty ? 'empty' : 'pending',
+        effectiveFacts: kind === 'invalid' ? -1 : kind === 'excess' ? 3 : empty ? 0 : 1, backlogState: empty ? 'empty' : 'pending',
         oldestBacklogHours: empty ? null : 1.25 }
       const size = empty ? 0 : 1
       vi.spyOn(utils, 'runCore').mockResolvedValue(status({ vault, memories: { count: size * 2, vectors: 0 },
@@ -234,16 +335,34 @@ describe('GET /autonomy', () => {
       const health = parseAutonomy(json).health
       expect(inventory()).toEqual(before)
       expect(health.effective).toBe(size * 2)
-      if (['foreign', 'changed', 'missing'].includes(kind)) {
-        expect(health).toMatchObject({ isolated: null, disputed: null, dormant: null, oldestBacklogHours: null })
-        expect(health.comparable).not.toBe(true)
+      expect(json.sources.effective).toBe('index_active_rows')
+      if (kind === 'foreign' || kind === 'missing') {
+        const reason = kind === 'foreign' ? 'scope_mismatch' : 'not_reported'
+        expect(json.health).toEqual({ ...unknownInventory, effective: size * 2 })
+        expect(health).toMatchObject({ isolated: null, disputed: null, dormant: null, effectiveFacts: null,
+          oldestBacklogHours: null, comparable: false, metadataVerified: false })
+        expect(json.unknown).toMatchObject({ 'health.inventory': reason, 'health.effectiveFacts': reason,
+          'health.isolated': reason, 'health.disputed': reason, 'health.dormant': reason })
+        if (kind === 'foreign') expect(json.unknown).toMatchObject({ 'health.backlogState': reason,
+          'health.oldestBacklogHours': reason, 'health.comparable': reason })
         return
       }
-      expect(health.inventory).toMatchObject({ scopeId, indexVersion, version: counts.version, asOf: counts.asOf })
       expect(health).toMatchObject({ isolated: counts.isolated, disputed: counts.disputed, dormant: counts.dormant,
-        comparable: kind === 'matched' || empty, backlogState: counts.backlogState, oldestBacklogHours: counts.oldestBacklogHours })
+        comparable: kind === 'matched' || empty, oldestBacklogHours: counts.oldestBacklogHours })
       expect(json.unknown['health.oldestBacklogHours']).toBeUndefined()
-      expect(health.effectiveFacts).toBe(kind === 'matched' ? 1 : empty ? 0 : null)
+      const invalid = kind === 'invalid' || kind === 'excess'
+      expect(health.effectiveFacts).toBe(invalid ? null : counts.effectiveFacts)
+      expect(json.unknown['health.effectiveFacts']).toBe(invalid ? 'invalid_count' : undefined)
+      if (kind === 'partial') expect(json.unknown['health.dormant']).toBe('not_reported')
+      if (kind === 'changed' || kind === 'unchecked') {
+        expect(json.health).toMatchObject({ inventory: null, metadataVerified: false, comparable: false })
+        expect(health.inventory).toBeUndefined()
+        expect(json.unknown['health.inventory']).toBe(kind === 'changed' ? 'index_version_unverified' : 'inventory_metadata_unverified')
+        if (kind === 'changed') expect(json.sources.inventoryIndexVersion).not.toBe(indexVersion)
+      } else {
+        expect(health).toMatchObject({ metadataVerified: true, backlogState: counts.backlogState })
+        expect(health.inventory).toMatchObject({ scopeId, indexVersion, version: counts.version, asOf: counts.asOf })
+      }
     })
 
   it.each([
@@ -442,7 +561,9 @@ commit(Path(sys.argv[1]))
     const ids = ['9223372036854775807', '9223372036854775806']
     expect([first, second].map(body => parseAutonomy(body).activity![0].id)).toEqual(ids)
     const data = parseAutonomy(await page())
-    expect(data.health.effective).toBeNull()
+    expect(data.health).toMatchObject({ effective: 0, effectiveFacts: null, comparable: false })
+    expect(first.sources.effective).toBe('index_active_rows')
+    expect(first.unknown['health.effectiveVerification']).toBe('coverage_unknown')
     const feed = activityFeed({ ...createPanelState().autonomy, data })
     expect(feed.groups.map(group => group.latest.id)).toEqual(ids)
     expect((await page(`cursor=${first.activityPage.resumeCursor}`)).activity).toEqual([])
@@ -494,8 +615,11 @@ commit(Path(sys.argv[1]))
       { id: '7', groupId: '7', at: '2026-01-02T03:04:05', kind: 'promote', result: 'promoted', resultText: '晋升 1 条',
         reason: null, reasonState: 'unrecorded', object: 'memory', count: 1 },
     ])
-    expect(first.json.health).toEqual({ effective: 1, isolated: null, disputed: null, dormant: null, oldestBacklogHours: null })
-    expect(first.json.recall).toEqual({ initiated: null, injected: null, adopted: null, feedbackCoverage: null, degraded: null })
+    expect(first.json.health).toEqual({ ...unknownInventory, effective: 1, metadataVerified: true,
+      inventory: expect.objectContaining({ scopeId: first.json.sources.inventoryScope, identity: 'vault-fact-v1',
+        indexVersion: first.json.sources.inventoryIndexVersion, version: first.json.sources.inventoryVersion }) })
+    expect(first.json.sources.effective).toBe('index_active_rows')
+    expect(first.json.recall).toEqual(unknownRecall)
     expect(first.json.system).toMatchObject({
       mode: null, state: null, doing: null, reason: null, lastCheckAt: null, nextDueAt: null,
       coverage: null, inspectionModelCalls: null,
@@ -504,8 +628,8 @@ commit(Path(sys.argv[1]))
     expect(first.json.unknown).toMatchObject({
       'system.coverage': 'capture_coverage_unknown',
       'system.inspectionModelCalls': 'inspection_model_calls_unknown',
-      'recall.degraded': 'vector_degradation_unknown',
-      'recall.feedbackCoverage': 'feedback_coverage_unknown',
+      'recall.degraded': 'no_attributed_recall_window',
+      'recall.feedbackCoverage': 'no_attributed_recall_window',
     })
     expect(JSON.stringify(first.json)).not.toContain('hidden-')
     expect(JSON.stringify(first.json)).not.toContain(root)
@@ -719,7 +843,7 @@ commit(Path(sys.argv[1]))
     expect((await request()).json).toMatchObject({ activity: [], health: { effective: 0 }, anomalies: null })
   })
 
-  it('keeps a readable audit batch shared when status counts are unavailable', async () => {
+  it('shares a readable audit and measured active rows when status counts are unavailable', async () => {
     seed(`INSERT INTO audit VALUES (1, '2026-01-02T03:04:05', 'submit', '', '');`)
     const run = vi.spyOn(utils, 'runCore').mockResolvedValue(status({
       vault, memories: null, index: { path: indexPath, fts5: true, missingFiles: 0, staleFiles: 0 },
@@ -729,20 +853,32 @@ commit(Path(sys.argv[1]))
     expect(stats).toBeNull()
     expect(batchId).toEqual(expect.any(String))
     expect((await request()).json).toMatchObject({
-      batchId, generatedAt, activity: [{ kind: 'submit' }], health: { effective: null },
+      batchId, generatedAt, activity: [{ kind: 'submit' }], health: { ...unknownInventory, effective: 0 },
+      sources: { effective: 'index_active_rows' }, unknown: { 'health.effectiveVerification': 'verification_unknown' },
     })
     expect(run).toHaveBeenCalledTimes(1)
   })
 
-  it('does not report an effective count for unverified nonempty indexes', async () => {
+  it('keeps measured zero active rows distinct from verified facts in a nonempty index', async () => {
     seed(`INSERT INTO memories VALUES ('superseded');`)
     vi.spyOn(utils, 'runCore').mockResolvedValue(status({
       vault, memories: { count: 1, vectors: 0 },
       index: { path: indexPath, fts5: true, files: 1, indexedFiles: 1, verifiedAt: null, missingFiles: 0, staleFiles: 0 },
     }))
     expect((await boot().request()).json).toMatchObject({
-      health: { effective: null }, unknown: { 'health.effective': 'verification_unknown' },
+      health: { ...unknownInventory, effective: 0 }, sources: { effective: 'index_active_rows', indexCondition: 'verification_unknown' },
+      unknown: { 'health.effectiveVerification': 'verification_unknown', 'health.effectiveFacts': 'not_reported' },
     })
+  })
+
+  it.each(['missing table', 'conflicting total'])('never substitutes zero for unreadable active rows: %s', async kind => {
+    seed(kind === 'missing table' ? 'DROP TABLE memories;' : "INSERT INTO memories VALUES ('active');")
+    vi.spyOn(utils, 'runCore').mockResolvedValue(status({ vault, memories: { count: 0, vectors: 0 },
+      index: { path: indexPath, fts5: true, missingFiles: 0, staleFiles: 0 } }))
+    const { json } = await boot().request()
+    expect(json).toMatchObject({ activity: [], health: { ...unknownInventory, effective: null },
+      sources: { effective: null }, unknown: { 'health.effective': 'active_count_unavailable' } })
+    expect(json.unknown['health.effectiveVerification']).toBeUndefined()
   })
 
   it('preserves index findings independently of an unreadable audit, without claiming recovery', async () => {
@@ -752,7 +888,9 @@ commit(Path(sys.argv[1]))
     const before = inventory()
     const { json } = await request()
     expect(json.activity).toBeNull()
-    expect(json.health.effective).toBeNull()
+    expect(json.health).toMatchObject({ effective: 0, effectiveFacts: null, comparable: false })
+    expect(json.sources).toMatchObject({ effective: 'index_active_rows', indexCondition: 'incomplete' })
+    expect(json.unknown).toMatchObject({ activity: 'audit_unavailable', 'health.effectiveVerification': 'incomplete' })
     expect(json.anomalies).toEqual(expect.arrayContaining([
       { code: 'index-missing-files', impact: 'incomplete_retrieval', since: null, action: null, verdict: null },
       { code: 'index-stale-files', impact: 'stale_retrieval', since: null, action: null, verdict: null },
@@ -781,9 +919,11 @@ commit(Path(sys.argv[1]))
       index: { path: indexPath, fts5: false, verifiedAt: 1, missingFiles: 0, staleFiles: 0 },
     }))
     const { json } = await boot().request()
-    expect(json.health.effective).toBeNull()
+    expect(json.health).toEqual({ ...unknownInventory, effective: 0 })
+    expect(json.sources).toMatchObject({ effective: 'index_active_rows', indexCondition: 'verification_expired' })
     expect(json.sources.indexVerifiedAt).toBe(1)
-    expect(json.unknown['health.effective']).toBe('verification_expired')
+    expect(json.unknown['health.effectiveVerification']).toBe('verification_expired')
+    expect(json.unknown['health.effective']).toBeUndefined()
     expect(json.anomalies[0].code).toBe('fts5-unavailable')
     expect(json.activity[0].at).toBeNull()
     expect(json.system.lastCheckAt).toBeNull()
@@ -797,11 +937,12 @@ commit(Path(sys.argv[1]))
       index: { path: indexPath, fts5: true, missingFiles: 0, staleFiles: 0 },
     }))
     const { json } = await boot().request()
-    expect(json.recall).toMatchObject({ degraded: null, feedbackCoverage: null })
+    expect(json.recall).toEqual(unknownRecall)
     expect(json.system).toMatchObject({ inspectionModelCalls: null })
     expect(json.unknown).toMatchObject({
-      'recall.degraded': 'vector_degradation_unknown',
-      'recall.feedbackCoverage': 'feedback_coverage_unknown',
+      recall: 'no_attributed_recall_window',
+      'recall.degraded': 'no_attributed_recall_window',
+      'recall.feedbackCoverage': 'no_attributed_recall_window',
       'system.inspectionModelCalls': 'inspection_model_calls_unknown',
     })
   })
@@ -811,19 +952,22 @@ commit(Path(sys.argv[1]))
     const run = vi.spyOn(utils, 'runCore')
       .mockResolvedValueOnce({ ok: true, output: 'broken' })
       .mockResolvedValueOnce({ ok: false, output: '', error: 'hidden-error' })
-      .mockResolvedValueOnce(status({ vault: join(root, 'other'), index: { path: indexPath } }))
-      .mockResolvedValueOnce(status({ memories: { count: null, vectors: 1 }, index: { fts5: true, path: join(root, 'other.db') } }))
+      .mockResolvedValueOnce(status({ vault: join(root, 'other'), index: { path: indexPath }, health: { isolated: 1 } }))
+      .mockResolvedValueOnce(status({ memories: { count: null, vectors: 1 }, index: { fts5: true, path: join(root, 'other.db') },
+        recall: { initiated: 1 }, health: { effective: 1 } }))
+      .mockResolvedValueOnce(status({ vault, scopeId: 'f'.repeat(16), index: { path: indexPath }, recall: { initiated: 1 } }))
     const { request } = boot()
-    for (const source of ['invalid_snapshot', 'read_failed', 'scope_changed', 'status']) {
+    for (const source of ['invalid_snapshot', 'read_failed', 'scope_changed', 'scope_changed', 'scope_changed']) {
       const { json } = await request()
-      expect(json.ok).toBe(source === 'status')
+      expect(json.ok).toBe(false)
       expect(json).toMatchObject({
-        generatedAt: null, batchId: null, activity: null, anomalies: null, health: { effective: null },
-        sources: { status: source }, system: { state: null },
+        generatedAt: null, batchId: null, activity: null, anomalies: null, health: { ...unknownInventory, effective: null },
+        recall: unknownRecall, sources: { status: source, effective: null, snapshot: null }, system: { state: null },
+        unknown: { 'health.effective': source, 'health.inventory': source, 'recall.initiated': source, 'recall.window': source },
       })
       expect(JSON.stringify(json)).not.toContain('hidden-')
     }
-    expect(run).toHaveBeenCalledTimes(4)
+    expect(run).toHaveBeenCalledTimes(5)
   })
 
   it('discards a late batch for both endpoints even if settings switch away and back', async () => {
@@ -835,11 +979,13 @@ commit(Path(sys.argv[1]))
     change({ vaultPath: join(root, 'other') })
     change({ vaultPath: vault, pythonPath: process.env.UAM_TEST_PYTHON ?? 'python' })
     pending.resolve(status({
-      vault, memories: { count: 1, vectors: 0 },
+      vault, memories: { count: 1, vectors: 0 }, health: { isolated: 1 }, recall: { initiated: 1 },
       index: { path: indexPath, fts5: true, missingFiles: 0, staleFiles: 0 },
     }))
     const [autonomy, previous] = await old
-    expect(autonomy.json).toMatchObject({ batchId: null, activity: null, sources: { status: 'scope_changed' } })
+    expect(autonomy.json).toMatchObject({ ok: false, batchId: null, activity: null, sources: { status: 'scope_changed' },
+      health: { ...unknownInventory, effective: null }, recall: unknownRecall,
+      unknown: { 'health.isolated': 'scope_changed', 'recall.initiated': 'scope_changed' } })
     expect(previous.json).toMatchObject({ batchId: null, stats: null })
     expect((await request()).json.health.effective).toBe(1)
     expect(run).toHaveBeenCalledTimes(2)

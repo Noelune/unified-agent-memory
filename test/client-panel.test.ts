@@ -103,9 +103,16 @@ function panelBody(panel: ReactNode): Array<ReactElement<TestProps>> {
   return main ? elementsOf(main) : []
 }
 
-function tabs(panel: ReactNode): Array<ReactElement<TestProps>> {
-  const nav = elementsOf(panel).find(element => element.type === 'nav')
-  return nav ? elementsOf(nav) : []
+type TabProps = TestProps & {
+  onClick: () => void
+  onKeyDown: (event: Pick<KeyboardEvent, 'key' | 'preventDefault'>) => void
+  buttonRef: (button: Pick<HTMLButtonElement, 'offsetTop' | 'focus'>) => void
+}
+
+function tabs(panel: ReactNode) {
+  const header = elementsOf(panel).find(element => element.type === 'header')
+  const nav = elementsOf(header).find(element => element.type === 'nav' && element.props.role === 'tablist')
+  return childrenOf(nav).filter(isValidElement<TabProps>)
 }
 
 function activePagePanel(panel: ReactNode): ReactElement<TestProps> {
@@ -160,7 +167,7 @@ describe('client panel rebuild', () => {
   it('uses one scroll surface and only clamps collapsed activity reasons on the 380px first screen', () => {
     const css = PANEL_CSS
     expect(css).toMatch(/\.dsh-memory-sheet\s*\{[^}]*overflow-y: auto;[^}]*container: obs-body \/ inline-size/)
-    expect(css).toMatch(/\.dsh-memory-head\s*\{[^}]*position: sticky/)
+    expect(css).toMatch(/\.dsh-memory-head\s*\{[^}]*position: sticky;[^}]*top: 0;/)
     expect(css).not.toContain('dsh-memory-pane-scroll')
     expect(css).toMatch(/\.dsh-memory-search\s*\{[^}]*gap: 8px;[^}]*margin: 2px 0 10px/)
     expect(css).toMatch(/\.dsh-memory-bar\s*\{[^}]*min-height: 40px/)
@@ -171,7 +178,7 @@ describe('client panel rebuild', () => {
     expect(css.replace(clamp, '')).not.toMatch(/line-clamp|overflow-x:\s*(?:auto|hidden|scroll)/)
   })
 
-  it('reduces visible activity before stacking summaries and relocating sync, without shrinking text', () => {
+  it('keeps navigation sticky and adapts activity, summaries and sync without shrinking text', () => {
     const responsive = PANEL_CSS.match(/^@(?:media \((?:max-|pointer:)|container obs-body )[\s\S]*?^\}/gm) ?? []
     const rules = (query: string) => responsive.find(block => block.startsWith(query)) ?? ''
     expect(responsive.join('\n')).not.toMatch(/font-size|transform|zoom|dsh-memory-metrics/)
@@ -181,14 +188,37 @@ describe('client panel rebuild', () => {
     const hideSecond = "[data-expanded='false'] li:nth-child(n+2) { display: none; }"
     expect(rules('@media (max-height: 663px)')).toContain(hideThird)
     expect(rules('@media (max-height: 513px)')).toContain(hideSecond)
-    expect(rules('@media (max-height: 365px)')).toContain('.dsh-memory-head { position: static; }')
+    expect(responsive.join('\n')).not.toMatch(/\.dsh-memory-head\s*\{[^}]*position:(?!\s*sticky\b)/)
     const narrow = rules('@container obs-body (width < 320px)')
     const smallest = rules('@container obs-body (width < 256px)')
     expect(narrow).toContain('.dsh-memory-composition { grid-template-columns: minmax(0, 1fr); }')
     expect(narrow).toContain(hideThird)
     expect(smallest).toContain(hideSecond)
-    expect(smallest).toContain(".dsh-memory-sheet[data-page='overview'] .dsh-memory-head .dsh-memory-sync { display: none; }")
+    expect(smallest).toContain(".dsh-memory-sheet[data-page='overview'] .dsh-memory-head .dsh-memory-sync { visibility: hidden; }")
     expect(smallest).toContain('.dsh-memory-now .dsh-memory-sync { display: block; }')
+  })
+
+  it('keeps four icon tabs on one row at 380px with a scrollbar and two rows at 279px without one', () => {
+    const queries = PANEL_CSS.match(/^@container obs-body [\s\S]*?^\}/gm) ?? []
+    const twoRows = queries.find(block => /\.dsh-memory-nav\s*\{[^}]*grid-template-columns: repeat\(2,/.test(block)) ?? ''
+    const breakpoint = Number(/^@container obs-body \(width < (\d+)px\)/.exec(twoRows)?.[1])
+    const contentAt380 = 380 - 24 - 2 - 2 * 16 - 15
+    const contentAt279 = 279 - 24 - 2 - 2 * 8
+    expect(breakpoint).toBeLessThanOrEqual(contentAt380)
+    expect(breakpoint).toBeGreaterThan(contentAt279)
+    expect(PANEL_CSS).toMatch(/\.dsh-memory-nav\s*\{[^}]*grid-template-columns: 24% 24% 18% 34%/)
+    expect(queries.filter(block => block.includes('.dsh-memory-nav-tab .dsh-memory-icon { display: none; }'))).toEqual([twoRows])
+    expect(twoRows).toContain('grid-template-columns: repeat(2, minmax(0, 1fr))')
+    expect(twoRows).toContain('grid-template-rows: repeat(2, 1fr)')
+    expect(twoRows).toContain(".dsh-memory-sheet:is([data-page='library'], [data-page='runtime']) .dsh-memory-nav::after { grid-row: 2 / 3; }")
+  })
+
+  it('keeps narrow counts above full-width tracks and stacks setting restore text with its action', () => {
+    const narrow = PANEL_CSS.match(/@container obs-body \(width < 256px\) \{[\s\S]*?\n\}/)?.[0] ?? ''
+    expect(narrow).toMatch(/\.dsh-memory-independent-counts \{[^}]*grid-template-columns: max-content minmax\(0, 1fr\)/)
+    expect(narrow).toMatch(/\.dsh-memory-distribution-track \{[^}]*grid-area: 2 \/ 1 \/ 3 \/ -1/)
+    expect(PANEL_CSS).toMatch(/@container obs-settings \(width < 320px\)[^}]*\.dsh-memory-setting-restore \{[^}]*flex-direction: column/)
+    expect(PANEL_CSS).toMatch(/\.dsh-memory-reason-toggle[^{]*\{[^}]*min-width: 44px; min-height: 44px/)
   })
 
   // Per the DSH plugin contract, a frame-wide floating surface belongs in the
@@ -228,7 +258,8 @@ describe('main panel header', () => {
     const header = children.find(child => child.type === 'header')
     const body = panelBody(panel)
     const page = activePagePanel(panel)
-    expect(textContent(header)).toBe('记忆观测同步时间未知查找设置')
+    expect(header?.props.className).toBe('dsh-memory-head')
+    expect(textContent(header)).toBe('记忆观测同步时间未知查找设置总览活动库异常与运行')
     expect(body[0]).toMatchObject({ type: SearchSurface })
     expect(childrenOf(page)[0]).toMatchObject({ type: Console, props: { autonomy } })
     expect(children.some(child => child.type === 'dialog')).toBe(false)
@@ -265,13 +296,13 @@ describe('panel navigation and page ownership', () => {
 
     const initialTabs = tabs(panel)
     expect(initialTabs.map(tab => tab.props.children)).toEqual(['总览', '活动', '库', '异常与运行'])
-    initialTabs[0].props.onClick?.()
+    initialTabs[0].props.onClick()
     panel = renderPanel(autonomy)
 
     for (const [id, component] of pages) {
       const currentTabs = tabs(panel)
       const index = pages.findIndex(page => page[0] === id)
-      currentTabs[index].props.onClick?.()
+      currentTabs[index].props.onClick()
       panel = renderPanel(autonomy)
       const active = activePagePanel(panel)
       const page = childrenOf(active)[0]
@@ -281,8 +312,35 @@ describe('panel navigation and page ownership', () => {
       expect(page).toMatchObject({ type: component })
     }
 
-    tabs(panel)[0].props.onClick?.()
+    tabs(panel)[0].props.onClick()
     renderPanel(autonomy)
+  })
+
+  it.each([
+    { columns: 4, target: 1, page: 'activity' },
+    { columns: 2, target: 2, page: 'library' },
+  ])('moves down in a $columns-column tab list and resets only the sheet on page change', ({ columns, target, page }) => {
+    installStateHarness()
+    const { autonomy } = createPanelState()
+    const sheet = { scrollTop: 80 }
+    vi.mocked(deps.useRef).mockReturnValueOnce({ current: sheet })
+    const currentTabs = tabs(renderPanel(autonomy))
+    const buttons = currentTabs.map((tab, index) => {
+      const button = { offsetTop: Math.floor(index / columns), focus: vi.fn() }
+      tab.props.buttonRef(button)
+      return button
+    })
+
+    currentTabs[0].props.onClick()
+    expect(sheet.scrollTop).toBe(80)
+    const preventDefault = vi.fn()
+    currentTabs[0].props.onKeyDown({ key: 'ArrowDown', preventDefault })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(sheet.scrollTop).toBe(0)
+    expect(buttons[target].focus).toHaveBeenCalledWith({ preventScroll: true })
+    const panel = renderPanel(autonomy)
+    expect(activePagePanel(panel).props.id).toBe(`dsh-memory-page-${page}`)
+    tabs(panel)[0].props.onClick()
   })
 
   it('keeps each page responsible for its own information group', () => {

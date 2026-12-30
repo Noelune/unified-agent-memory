@@ -58,9 +58,8 @@ function deferResponse() {
   return finish
 }
 
-function mountOverlay(searchOpen: boolean) {
+function mountOverlay(searchOpen: boolean, input = { focus: vi.fn() }) {
   const events = new EventTarget()
-  const input = { focus: vi.fn() }
   vi.stubGlobal('document', events)
   vi.mocked(useRef).mockReturnValueOnce({ current: {
     querySelector(selector: string) {
@@ -198,6 +197,7 @@ describe('persistent panel search', () => {
     expect(escape(true)).toBe(false)
     expect(isOpen()).toBe(true)
     expect(focus).toHaveBeenCalledOnce()
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true })
     expect(view().sections).toEqual(overview)
     finish(Response.json({ ok: true, results: [hit] }))
     await new Promise(resolve => setImmediate(resolve))
@@ -205,6 +205,20 @@ describe('persistent panel search', () => {
     expect(escape()).toBe(false)
     expect(isOpen()).toBe(false)
     expect(focus).toHaveBeenCalledOnce()
+    cleanup?.()
+  })
+
+  it('scrolls the sheet to the top when Escape returns focus to visible search', () => {
+    const sheet = { scrollTop: 80 }
+    const input = {
+      focus: vi.fn(),
+      closest: (selector: string) => selector === '.dsh-memory-sheet' ? sheet : null,
+    }
+    const { escape, cleanup } = mountOverlay(true, input)
+    view().type('note')
+    expect(escape()).toBe(false)
+    expect(sheet.scrollTop).toBe(0)
+    expect(input.focus).toHaveBeenCalledWith({ preventScroll: true })
     cleanup?.()
   })
 

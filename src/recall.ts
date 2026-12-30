@@ -52,7 +52,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { snapshotPaths } from './snapshot-paths.ts'
+import { realpathSync } from 'node:fs'
+import { vaultTag } from './snapshot-paths.ts'
 import type { PluginConfig } from './types.ts'
 import { buildSearchArgv, encodeUntrusted, runCore } from './utils.ts'
 
@@ -333,7 +334,7 @@ export function recallObservedSince(cfg: PluginConfig) {
 function traceFor(cfg: PluginConfig, payload: PreStepPayload, messages: unknown[], started: number): RecallTrace | undefined {
   if (cfg.catchupMode !== 'write' || !cfg.vaultPath) return
   try {
-    const scopeId = snapshotPaths(cfg.vaultPath).vaultId
+    const scopeId = vaultTag(realpathSync.native(cfg.vaultPath))
     const message = [...messages].reverse().find(item => extractUserText(item)) as { id?: string }
     let request = payload.turnId || payload.requestId || message.id
     if (!request) {

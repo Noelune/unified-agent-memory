@@ -8,7 +8,8 @@ import type { SettingsFormProps } from './SettingsForm.tsx'
 import { adoptStyles } from './styles.ts'
 
 const LOADING = '正在读取有效配置…'
-const UNAVAILABLE = '当前宿主不支持插件设置卡，可在记忆面板中查看有效配置。'
+const UNAVAILABLE = '当前宿主不支持插件设置卡。'
+const UNREADABLE = '暂时无法读取有效配置，请稍后重试。'
 const CONFLICT = '设置已在其他位置更新，请刷新并核对草稿后再保存。'
 type CardView = SettingsFormProps | string
 
@@ -29,7 +30,7 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
     const writable = canWrite(snapshot)
     if (!writable) confirmed = false
     if (snapshot.status === 'loading') return render(LOADING)
-    if (snapshot.status !== 'ready' || !snapshot.value) return render(UNAVAILABLE)
+    if (snapshot.status !== 'ready' || !snapshot.value) return render(UNREADABLE)
     if (!saving && revision !== undefined && revision !== snapshot.revision) {
       conflict = true
       confirmed = false
@@ -132,7 +133,7 @@ export function SettingsCard(props: {
   const [view, setView] = useState<CardView>(LOADING)
   useEffect(() => adoptStyles(), [])
   useEffect(() => connectSettingsCard(props.settingsScope, setView), [props.settingsScope])
-  if (view === UNAVAILABLE && props.fallback) return props.fallback
+  if ((view === UNAVAILABLE || view === UNREADABLE) && props.fallback) return props.fallback
   if (typeof view === 'string') {
     return h('section', { className: 'dsh-memory-settings' },
       settingsHeader(props.onClose),

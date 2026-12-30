@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { readActivity } from './autonomy-activity.ts'
+import { inventoryMetrics, snapshotCount } from './autonomy-metrics.ts'
 import { snapshotPaths } from './snapshot-paths.ts'
 
 function indexRevision(path: string) {
@@ -16,41 +17,42 @@ function indexRevision(path: string) {
   return createHash('sha256').update(parts.join('|')).digest('hex')
 }
 
-export function readInventory(vaultPath: string, raw: unknown, observation: ReturnType<typeof readAutonomyIndex>) {
+export function foreignScope(vaultId: string, scope: unknown) {
+  return typeof scope === 'string' && /^[a-f0-9]{16}$/i.test(scope) && scope.toLowerCase() !== vaultId
+}
+
+export function readInventory(vaultPath: string, raw: unknown, observation: ReturnType<typeof readAutonomyIndex>,
+  unknown: Record<string, string> = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const value = raw as Record<string, unknown>
-  const { vaultId, index } = snapshotPaths(vaultPath)
-  const asOf = typeof value.asOf === 'string' ? Date.parse(value.asOf) : NaN
-  const age = (observation ? Date.parse(observation.generatedAt) : Date.now()) - asOf
-  if (value.scopeId !== vaultId || value.identity !== 'vault-fact-v1' || typeof value.version !== 'string'
-    || !/^[a-f0-9]{64}$/.test(value.version) || !(age >= 0 && age < 86_400_000)
-    || value.definition !== 'isolated>disputed>dormant>effective'
-    || (observation ? !observation.indexVersion || observation.indexVersion !== value.indexVersion
-      : value.indexVersion !== null || existsSync(index))) return null
-  const count = (input: unknown) => typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : null
-  const isolated = count(value.isolated)
-  const disputed = count(value.disputed)
-  const dormant = count(value.dormant)
-  const effectiveFacts = count(value.effectiveFacts)
-  const comparable = value.comparable === true && [isolated, disputed, dormant, effectiveFacts].every(item => item !== null)
-  const queues = Array.isArray(value.queues) && value.queues.length === 2 && value.queues[0] === 'retry' && value.queues[1] === 'digest'
-  const hours = value.oldestBacklogHours
-  const oldestBacklogHours = queues && value.backlogState === 'pending' && typeof hours === 'number'
-    && Number.isFinite(hours) && hours >= 0 ? hours : null
-  const backlogState = queues && value.backlogState === 'empty' && hours === null ? 'empty'
-    : oldestBacklogHours !== null ? 'pending' : 'unknown'
-  if (isolated === null && disputed === null && dormant === null && !comparable && backlogState === 'unknown') return null
-  return { isolated, disputed, dormant, effectiveFacts, comparable, oldestBacklogHours, backlogState,
-    inventory: { scopeId: vaultId, identity: value.identity, version: value.version, asOf: value.asOf as string,
-      indexVersion: observation?.indexVersion ?? null, definition: value.definition, queues: queues ? ['retry', 'digest'] : null } }
+  const meta = value.inventory && typeof value.inventory === 'object' && !Array.isArray(value.inventory)
+    ? value.inventory as Record<string, unknown> : value
+  const { vaultId } = snapshotPaths(vaultPath)
+  if (foreignScope(vaultId, value.scopeId) || foreignScope(vaultId, meta.scopeId)) {
+    unknown['health.inventory'] = 'scope_mismatch'
+    return null
+  }
+  const queues = Array.isArray(meta.queues) && meta.queues.length === 2 && meta.queues.includes('retry') && meta.queues.includes('digest')
+  const metrics = inventoryMetrics(value, queues, null, unknown)
+  const age = observation && typeof meta.asOf === 'string' ? Date.parse(observation.generatedAt) - Date.parse(meta.asOf) : NaN
+  const inventory = value.metadataVerified !== false && meta.scopeId === vaultId
+    && meta.identity === 'vault-fact-v1' && meta.definition === 'isolated>disputed>dormant>effective'
+    && typeof meta.version === 'string' && /^[a-f0-9]{64}$/.test(meta.version) && age >= 0 && age < 86_400_000
+    && observation?.indexVersion && meta.indexVersion === observation.indexVersion
+    ? { scopeId: vaultId, identity: meta.identity, version: meta.version, asOf: meta.asOf as string,
+        indexVersion: observation.indexVersion, definition: meta.definition, queues: queues ? ['retry', 'digest'] : null } : null
+  if (!inventory) unknown['health.inventory'] = meta.scopeId !== vaultId ? 'scope_unverified'
+    : !observation?.indexVersion || meta.indexVersion !== observation.indexVersion ? 'index_version_unverified'
+      : !(age >= 0 && age < 86_400_000) ? 'inventory_time_unverified' : 'inventory_metadata_unverified'
+  return { ...metrics, comparable: !!inventory && metrics.comparable, inventory }
 }
 
 function readActive(db: DatabaseSync, total: number | null) {
   try {
     const counts = db.prepare(`SELECT (SELECT COUNT(*) FROM memories) AS total,
       (SELECT COUNT(*) FROM memories WHERE status = 'active') AS active`).get()
-    if (!counts || counts.total !== total || typeof counts.active !== 'number') return null
-    return counts.active
+    if (!counts || (total !== null && counts.total !== total)) return null
+    return snapshotCount(counts.active)
   } catch {
     return null
   }

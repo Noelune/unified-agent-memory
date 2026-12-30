@@ -31,12 +31,43 @@ const snapshot = {
   recall: { initiated: 17, injected: 9, adopted: 3, feedbackCoverage: 0.75, degraded: false },
 } satisfies AutonomySnapshot
 
+const unverifiedHealth = { metadataVerified: false, comparable: false, effectiveFacts: null, backlogState: 'unknown' }
+const unverifiedRecall = { metadataVerified: false, feedbackRequests: null, feedbackCoverage: null, bySource: null }
+
 function measuredHealth(overrides: Record<string, unknown> = {}, source: Record<string, unknown> = {}) {
   const inventory = { scopeId: 'a'.repeat(16), version: 'b'.repeat(64), indexVersion: 'c'.repeat(64),
     asOf: snapshot.generatedAt, identity: 'vault-fact-v1', definition: 'isolated>disputed>dormant>effective', queues: ['retry', 'digest'] }
   return parseAutonomy({ ...snapshot, health: { ...snapshot.health, effective: 51, effectiveFacts: 32, comparable: true,
     backlogState: 'pending', inventory, ...overrides }, sources: { inventoryScope: inventory.scopeId,
     inventoryVersion: inventory.version, inventoryIndexVersion: inventory.indexVersion, ...source } })
+}
+
+const recallWindow = { from: '2026-12-26T10:00:00Z', to: '2026-12-27T10:00:00Z', asOf: snapshot.generatedAt,
+  unit: 'requests', scopeId: 'a'.repeat(16), indexVersion: 'b'.repeat(64), coverage: 'complete' }
+
+function recallReport(metrics: Record<string, unknown> = {}, changes: Record<string, unknown> = {}) {
+  return { ...snapshot, health: {}, sources: { recallScope: recallWindow.scopeId, recallIndexVersion: recallWindow.indexVersion },
+    recall: { initiated: 4, injected: 2, ...metrics, window: { ...recallWindow, ...changes } } }
+}
+
+function chartMarks(tree: ReactNode) {
+  const widths: string[] = []
+  let tracks = 0
+  let rings = 0
+  function visit(node: ReactNode) {
+    if (!isValidElement<{ children?: ReactNode; className?: string; style?: { width: string } }>(node)) return
+    if (node.props.className === 'dsh-memory-distribution-fill') widths.push(node.props.style!.width)
+    if (node.props.className === 'dsh-memory-distribution-track') tracks++
+    if (node.props.className === 'dsh-memory-ring-track') rings++
+    Children.forEach(node.props.children, visit)
+  }
+  visit(tree)
+  return { widths, tracks, rings }
+}
+
+function library(data: AutonomySnapshot) {
+  const tree = LibraryPage({ read: live(data) })
+  return { tree, content: renderText([tree]), ...chartMarks(tree) }
 }
 
 describe('autonomy snapshot contract', () => {
@@ -50,84 +81,112 @@ describe('autonomy snapshot contract', () => {
     expect(partial).toContain('仅统计已记录请求，覆盖不完整')
     expect(partial).toContain('发起 2')
     expect(partial).toContain('注入 未知')
+    expect(partial).toContain('降级情况未知')
     expect(partial).not.toContain('未见降级信号')
     expect(page(live(observed({}, window.scopeId, 1, true)), LibraryPage)).toContain('已降级')
     const complete = page(live(observed({ coverage: 'complete' }, window.scopeId, 0)), LibraryPage)
     expect(complete).toContain('完整覆盖')
     expect(complete).toContain('未见降级信号')
     expect(complete).toContain('注入 0')
-    expect(observed({}, 'other').recall.initiated).toBeNull()
-    expect(observed({ unit: 'hits' }).recall.initiated).toBeNull()
-    expect(observed({ from: window.to }).recall.initiated).toBeNull()
-    expect(observed({}, window.scopeId, 3).recall.injected).toBeNull()
+    for (const data of [observed({}, 'other'), observed({ unit: 'hits' }), observed({ from: window.to })]) {
+      expect(data.recall).toMatchObject({ metadataVerified: false, reportedPartial: true, initiated: 2, degraded: null })
+      expect(data.recall.window).toBeUndefined()
+      expect(library(data).content).toContain('上报为部分窗 · 仅统计已记录请求 · 口径未核验')
+    }
+    expect(observed({}, window.scopeId, 3).recall).toMatchObject({ initiated: 2, injected: null })
   })
 
   it('B20 renders independent counts, late feedback and only attributed injection sources', () => {
-    const window = { from: '2026-12-26T10:00:00Z', to: '2026-12-27T10:00:00Z', asOf: snapshot.generatedAt,
-      unit: 'requests', scopeId: 'a'.repeat(16), indexVersion: 'b'.repeat(64), coverage: 'complete' }
+    const window = recallWindow
     const render = (metrics = {}, changes = {}) => {
-      const data = parseAutonomy({ ...snapshot, health: {}, sources: { recallScope: window.scopeId,
-        recallIndexVersion: window.indexVersion, bySource: [{ category: 'unlisted/path', injected: 99 }] },
-        recall: { initiated: 4, injected: 2, ...metrics, window: { ...window, ...changes } } })
-      const tree = LibraryPage({ read: live(data) })
-      const widths: string[] = []
-      function visit(node: ReactNode) {
-        if (!isValidElement<{ children?: ReactNode; className?: string; style?: { width: string } }>(node)) return
-        if (node.props.className === 'dsh-memory-distribution-fill') widths.push(node.props.style!.width)
-        Children.forEach(node.props.children, visit)
-      }
-      visit(tree)
-      return { tree, content: renderText([tree]), widths }
+      const report = recallReport(metrics, changes)
+      return library(parseAutonomy({ ...report, sources: { ...report.sources, bySource: [{ category: 'unlisted/path', injected: 99 }] } }))
     }
     const measured = { adopted: 1, feedbackRequests: 2, feedbackCoverage: 1,
       bySource: [{ category: 'canonical', injected: 2 }, { category: 'knowledge', injected: 1 }] }
     const full = render(measured)
     expect(full.widths).toEqual(['100%', '50%', '25%'])
     expectTimes(full.tree, window.from, window.to, window.asOf)
-    for (const text of ['采纳 1', '采用 1', '反馈覆盖率为 100%', `${timeLabel(window.from)} 至 ${timeLabel(window.to)}`,
+    for (const text of ['采纳 1 次', '其中 2 次注入有明确反馈', '反馈覆盖率为100%', `${timeLabel(window.from)} 至 ${timeLabel(window.to)}`,
       `回执截至 ${timeLabel(window.asOf)}`, '规范记忆注入 2', '知识库注入 1',
       '按来源内去重，多来源不可相加', '三项独立统计']) expect(full.content).toContain(text)
-    expect(full.content).not.toMatch(/未提供分来源|unlisted|知识库采用|规范记忆采用/)
+    expect(full.content).not.toMatch(/未提供分来源|unlisted|(?:知识库|规范记忆)采[用纳]/)
     const missing = render()
-    expect(missing.content).toContain('采纳未知')
+    expect(missing.content).toContain('采纳 未知')
+    expect(missing.content).toContain('明确反馈 未知')
     expect(missing.content).toContain('未提供分来源统计')
-    expect(missing.content).not.toMatch(/unlisted|采用 0|反馈覆盖率为/)
+    expect(missing.content).not.toMatch(/unlisted|采纳 0|明确反馈 0|反馈覆盖率为/)
     expect(missing.widths).toEqual(['100%', '50%'])
-    const zero = render({ initiated: 0, injected: 0, adopted: 0, feedbackRequests: 0, feedbackCoverage: 0 })
-    expect(zero.content).toContain('已知计数均为 0')
-    expect(zero.content).not.toMatch(/采用 0|反馈覆盖率为/)
+    const zero = render({ initiated: 0, injected: 0, adopted: 0, feedbackRequests: 0, feedbackCoverage: 0, degraded: false })
+    for (const label of ['发起', '注入', '采纳', '明确反馈']) expect(zero.content).toContain(`${label} 0 次`)
+    expect(zero.content).toContain('反馈覆盖率不适用（注入为 0）')
+    expect(zero.content).not.toMatch(/未见降级信号|反馈覆盖率为/)
+    expect(zero.tracks).toBe(4)
     expect(zero.widths).toEqual([])
     const partial = render(measured, { coverage: 'partial' })
-    expect(partial.content).toContain('采用 1')
+    expect(partial.content).toContain('部分窗 · 仅统计已记录请求，覆盖不完整')
+    expect(partial.content).toContain('采纳 1 次')
+    expect(partial.content).toContain('明确反馈 2 次')
     expect(partial.content).not.toContain('反馈覆盖率为')
-    expect(partial.widths).toEqual([])
+    expect(partial.widths).toEqual(['100%', '50%', '25%', '50%'])
     for (const change of [{ unit: 'hits' }, { from: window.to }, { asOf: window.from }]) {
       const invalid = render(measured, change)
-      expect(invalid.content).toContain('发起、注入和采用次数均未知')
-      expect(invalid.content).not.toMatch(/规范记忆注入|三项独立统计|反馈覆盖率为/)
-      expect(invalid.widths).toEqual([])
+      expect(invalid.content).toContain('仅统计已记录请求 · 口径未核验')
+      expect(invalid.content).toContain('规范记忆注入 2')
+      expect(invalid.content).toContain('口径未核验。仅列有来源回执')
+      expect(invalid.content).not.toMatch(/完整覆盖|回执截至|反馈覆盖率为/)
+      expectTimes(invalid.tree)
+      expect(invalid.widths).toEqual(partial.widths)
     }
   })
 
-  it('N06–N09 never adds legacy rows or stale, mixed and incomplete fact measurements', () => {
+  it('isolates only the group with a confirmed foreign scope, including its sources and derived values', () => {
+    const foreign = 'd'.repeat(16)
+    const inventory = measuredHealth({}, { inventoryScope: foreign })
+    expect(inventory.health).toEqual({ metadataVerified: false, comparable: false, effective: null, effectiveFacts: null,
+      isolated: null, disputed: null, dormant: null, oldestBacklogHours: null, backlogState: 'unknown' })
+    expect(inventory.recall.initiated).toBe(snapshot.recall.initiated)
+    expect(library(inventory).content).not.toMatch(/索引活跃行 51|有效 32|最老积压：1.25|有效占总存量/)
+
+    const report = recallReport({ adopted: 1, feedbackRequests: 2, feedbackCoverage: 1, degraded: true,
+      bySource: [{ category: 'canonical', injected: 1 }] }, { scopeId: foreign })
+    const data = parseAutonomy({ ...report, health: snapshot.health })
+    expect(data.health.effective).toBe(snapshot.health.effective)
+    expect(data.recall).toEqual({ metadataVerified: false, initiated: null, injected: null, adopted: null,
+      feedbackRequests: null, feedbackCoverage: null, bySource: null, degraded: null })
+    expect(library(data).content).not.toMatch(/发起 4|规范记忆注入|已降级|反馈覆盖率为|回执截至/)
+  })
+
+  it('N06–N09 keeps independent counts but never combines legacy, mixed or incomplete measurements', () => {
     const legacy = fullPanel(live(parseAutonomy(snapshot)))
-    expect(legacy).toContain('索引活跃行 32')
-    expect(legacy).not.toContain('有效占总存量')
-    for (const mismatch of [{ inventoryScope: 'd'.repeat(16) }, { inventoryVersion: 'e'.repeat(64) },
-      { inventoryIndexVersion: 'f'.repeat(64) }]) {
-      const content = fullPanel(live(measuredHealth({}, mismatch)))
-      expect(content).not.toMatch(/有效占总存量|其余分类共|最老积压：1.25/)
-      expect(content).toContain('索引活跃行 51')
+    expect(legacy).toContain('索引活跃行 32 行')
+    expect(legacy).toContain('有效 未知')
+    expect(legacy).not.toMatch(/有效占总存量|有效 32 条/)
+    for (const mismatch of [{ inventoryVersion: 'e'.repeat(64) }, { inventoryIndexVersion: 'f'.repeat(64) },
+      { inventoryVersion: undefined }]) {
+      const data = measuredHealth({}, mismatch)
+      expect(data.health).toMatchObject({ metadataVerified: false, comparable: false })
+      const { content, rings } = library(data)
+      for (const label of ['库存口径未核验', '索引活跃行 51 行', '有效 32 条', '最老积压：1.25 小时', '各类独立计数']) {
+        expect(content).toContain(label)
+      }
+      expect(content).not.toMatch(/有效占总存量|其余分类共|\d+%/)
+      expect(rings).toBe(0)
+      expect(chartMarks(AutonomyOverview({ read: live(data) })).rings).toBe(0)
     }
     const partial = fullPanel(live(measuredHealth({ dormant: null, oldestBacklogHours: null, backlogState: 'unknown' })))
-    expect(partial).toContain('隔离 1')
-    expect(partial).toContain('争议 0')
+    expect(partial).toContain('隔离 1 条')
+    expect(partial).toContain('争议 0 条')
+    expect(partial).toContain('休眠 未知')
     expect(partial).toContain('最老积压：未知')
-    expect(partial).not.toMatch(/有效占总存量|其余分类共|休眠 未知/)
-    const complete = fullPanel(live(measuredHealth()))
+    expect(partial).not.toMatch(/有效占总存量|其余分类共|休眠 0 条/)
+    const verified = measuredHealth()
+    const complete = fullPanel(live(verified))
     expect(complete).toContain('共 38 条，有效占总存量 84%')
     expect(complete).toContain('其余分类共 6 条')
     expect(complete).not.toContain('共 57 条')
+    expect(library(verified).rings).toBe(1)
+    expect(chartMarks(AutonomyOverview({ read: live(verified) })).rings).toBe(1)
   })
 
   it('shows a verified empty inventory and empty queues without a zero-hour substitute', () => {
@@ -137,7 +196,98 @@ describe('autonomy snapshot contract', () => {
     expect(content).toContain('四类存量均为 0')
     expect(content).toContain('最老积压：无积压')
     expect(content).not.toMatch(/0 小时|NaN|有效占总存量/)
+    expect(library(data).rings).toBe(0)
+    expect(chartMarks(AutonomyOverview({ read: live(data) })).rings).toBe(0)
   })
+
+  it('requires explicit comparability and a safe total even when all four fact counts are present', () => {
+    for (const data of [measuredHealth({ comparable: false }), measuredHealth({ dormant: Number.MAX_SAFE_INTEGER })]) {
+      expect(data.health.metadataVerified).toBe(true)
+      const result = library(data)
+      expect(result.content).toContain('各类独立计数，不合计、不计算占比')
+      expect(result.content).toContain('有效 32 条')
+      expect(result.content).not.toMatch(/有效占总存量|其余分类共|\d+%/)
+      expect(result.rings).toBe(0)
+      const preview = AutonomyOverview({ read: live(data) })
+      expect(chartMarks(preview).rings).toBe(0)
+      expect(renderText([preview])).toContain('有效记忆占比 未知')
+    }
+  })
+
+  it('shows a single measured count on a labelled scale, leaving absent receipts and sources unknown', () => {
+    const data = parseAutonomy({ recall: { initiated: 4 }, unknown: {
+      'recall.injected': 'host_receipt_unavailable', 'recall.adopted': 'adoption_unconfirmed',
+      'recall.feedbackRequests': 'feedback_unconfirmed', 'recall.bySource': 'source_attribution_unavailable',
+    } })
+    const result = library(data)
+    expect(result.tracks).toBe(1)
+    expect(result.widths).toEqual(['80%'])
+    for (const label of ['发起 4 次', '刻度 0–5 次', '注入 未知（等宿主回执）', '采纳 未知（等宿主确认是否采纳）',
+      '明确反馈 未知（等宿主反馈回执）', '快照未提供分来源统计（缺少来源回执）']) expect(result.content).toContain(label)
+    expect(result.content).not.toMatch(/注入 0|采纳 0|明确反馈 0|反馈覆盖率为|\d+%/)
+    const preview = AutonomyOverview({ read: live(data) })
+    expect(renderText([preview])).toContain('反馈覆盖率 未知（等宿主回执） 发起 4 次')
+    expect(chartMarks(preview).tracks).toBe(0)
+    const single = library(parseAutonomy({ health: { isolated: 1 } }))
+    expect(single.content).toContain('隔离 1 条 刻度 0–2 条')
+    expect(single.widths).toEqual(['50%'])
+    expect(single.tracks).toBe(1)
+    expect(single.rings).toBe(0)
+  })
+
+  it('retains measured inventory and partial requests without sources, but never a share or verified window', () => {
+    const { recall } = recallReport({ feedbackRequests: 1, feedbackCoverage: 0.5 }, { coverage: 'partial' })
+    const data = parseAutonomy({ generatedAt: snapshot.generatedAt, health: measuredHealth().health, recall })
+    expect(data.health).toMatchObject({ metadataVerified: false, comparable: false, effective: 51, effectiveFacts: 32 })
+    expect(data.recall).toMatchObject({ metadataVerified: false, reportedPartial: true, initiated: 4, injected: 2,
+      feedbackRequests: 1, feedbackCoverage: null, bySource: null })
+    const result = library(data)
+    expect(result.content).toContain('上报为部分窗 · 仅统计已记录请求 · 口径未核验')
+    expect(result.content).toContain('明确反馈 1 次')
+    expect(result.content).not.toMatch(/完整覆盖|反馈覆盖率为|有效占总存量|\d+%/)
+    expect(result.rings).toBe(0)
+  })
+
+  it('shows sparse feedback only with a verified denominator, explicit receipts and a matching reported ratio', () => {
+    const verified = parseAutonomy(recallReport({ feedbackRequests: 1, feedbackCoverage: 0.5 }))
+    expect(library(verified).content).toContain('反馈覆盖率为50%')
+    expect(chartMarks(AutonomyOverview({ read: live(verified) })).widths).toEqual(['50%'])
+    for (const metrics of [{ feedbackCoverage: 0.5 }, { feedbackRequests: 1 },
+      { injected: null, feedbackRequests: 1, feedbackCoverage: 0.5 }, { feedbackRequests: 1, feedbackCoverage: 1 },
+      { feedbackRequests: 0, feedbackCoverage: 0 }, { feedbackRequests: 3, feedbackCoverage: 1 }]) {
+      const data = parseAutonomy(recallReport(metrics))
+      expect(data.recall.feedbackCoverage).toBeNull()
+      expect(library(data).content).not.toMatch(/反馈覆盖率为|\d+%/)
+      const preview = AutonomyOverview({ read: live(data) })
+      expect(chartMarks(preview).tracks).toBe(0)
+      expect(renderText([preview])).toContain('发起 4 次')
+    }
+  })
+
+  it('rejects only out-of-range counts and invalid attribution, retaining independent observations', () => {
+    const data = parseAutonomy(recallReport({ feedbackRequests: 1, feedbackCoverage: 0.5, adopted: 2,
+      bySource: [{ category: 'canonical', injected: 3 }] }))
+    expect(data.recall).toMatchObject({ initiated: 4, injected: 2, feedbackRequests: 1, feedbackCoverage: 0.5,
+      adopted: null, bySource: null })
+    const sparse = parseAutonomy(recallReport({ injected: null, feedbackRequests: 5, adopted: 5, degraded: 0 }))
+    expect(sparse.recall).toMatchObject({ initiated: 4, injected: null, feedbackRequests: null, adopted: null, degraded: 0 })
+    expect(library(sparse).content).toContain('降级 0 次')
+    expect(measuredHealth({ effectiveFacts: 52 }).health).toMatchObject({ effective: 51, effectiveFacts: null,
+      comparable: false, isolated: 1, disputed: 0, dormant: 5 })
+  })
+
+  it('requires an attribution bound and rejects mixed or duplicate sources in the client', () => {
+    const source = { category: 'canonical', injected: 2 }
+    const read = (overrides: Record<string, unknown>) => parseAutonomy(recallReport({ bySource: [source], ...overrides })).recall
+    expect(read({ injected: null }).bySource).toEqual([source])
+    expect(read({ injected: undefined }).bySource).toBeNull()
+    expect(read({ bySource: [source, { ...source, injected: 0 }] }).bySource).toBeNull()
+    expect(read({ bySource: [source, source] }).bySource).toBeNull()
+    expect(read({ initiated: null, feedbackRequests: 1, feedbackCoverage: 0.5 })).toMatchObject({
+      injected: 2, feedbackRequests: 1, feedbackCoverage: null, bySource: null,
+    })
+  })
+
   it('distinguishes envelope availability from business success and legacy evidence', () => {
     const partial = parseAutonomy({ ok: true, health: { effective: 0 } })
     expect(partial.ok).toBe(true)
@@ -163,13 +313,14 @@ describe('autonomy snapshot contract', () => {
     expect(groups.slice(2).every(group => group.rows.length === 1 && group.latest.id === null)).toBe(true)
   })
 
-  it('preserves all contract fields and tolerates additional metadata at each depth', () => {
+  it('keeps legacy observations, drops unsupported ratios and ignores extra metadata at each depth', () => {
     expect(parseAutonomy({
       ...snapshot, future: true,
       system: { ...snapshot.system, revision: 2 },
       activity: [{ ...snapshot.activity[0], extra: true }],
       anomalies: [{ ...snapshot.anomalies[0], extra: true }],
-    })).toEqual(snapshot)
+    })).toEqual({ ...snapshot, health: { ...snapshot.health, ...unverifiedHealth },
+      recall: { ...snapshot.recall, ...unverifiedRecall } })
   })
 
   it('uses a fresh complete, entirely unknown fallback rather than empty feeds or zeroes', () => {
@@ -177,7 +328,8 @@ describe('autonomy snapshot contract', () => {
     const unknown = (section: object) => Object.fromEntries(Object.keys(section).map(key => [key, null]))
     expect(mock).toEqual({
       generatedAt: null, batchId: null, activityCoveredSince: null, lastChangeAt: null, activity: null, anomalies: null,
-      system: unknown(snapshot.system), health: unknown(snapshot.health), recall: unknown(snapshot.recall),
+      system: unknown(snapshot.system), health: { ...unknown(snapshot.health), ...unverifiedHealth },
+      recall: { ...unknown(snapshot.recall), ...unverifiedRecall },
     })
     expect(parseAutonomy(mock)).toEqual(mock)
     expect(parseAutonomy({ ...mock, system: null, health: null, recall: null })).toEqual(mock)
@@ -196,8 +348,8 @@ describe('autonomy snapshot contract', () => {
       ...createAutonomyMock(), system: { ...createAutonomyMock().system, coverage: 0 },
       activity: [{ id: 'one', batchId: null, at: null, kind: null, result: null, reason: null, object: null }],
       anomalies: [{ code: null, impact: null, since: null, action: null, verdict: null }],
-      health: { ...createAutonomyMock().health, effective: 0 },
-      recall: { initiated: null, injected: 0, adopted: null, feedbackCoverage: 0, degraded: false },
+      health: { ...createAutonomyMock().health, ...unverifiedHealth, effective: 0 },
+      recall: { ...unverifiedRecall, initiated: null, injected: 0, adopted: null, degraded: false },
     })
   })
 
@@ -630,8 +782,8 @@ describe('read-only autonomy overview', () => {
       '状态 未知', '模式 未知', '当前动作 未知', '原因 未知', '上次检查 未知', '检查结论 未知',
       '下次到期 未知', '对账覆盖 0', '时间未知 类型未知 结果未知 · 对象未知 未记录原因',
       '异常与自愈 影响未知 · 复查结论未知', '异常码：未知', '开始时间 未知', '自动处置 未记录处置',
-      '四类计数均未知，暂时无法判断存量分布。', '最老积压：0 小时',
-      '发起 未知', '注入 未知', '采用 0', '反馈覆盖率未知，未见降级信号。']) {
+      '有效、休眠、隔离、争议：未知', '最老积压：0 小时',
+      '发起 未知', '注入 未知', '采纳 0 次', '反馈覆盖率未知（缺少注入数），已记录请求中未见降级信号。']) {
       expect(content).toContain(value)
     }
     expect(content).not.toMatch(/undefined|null|未记录异常|未记录变化|已恢复/)
@@ -663,6 +815,15 @@ describe('read-only autonomy overview', () => {
     expect(syncLabel(createPanelState().autonomy)).toBe('同步时间未知')
   })
 
+  it('formats receipt and snapshot times consistently and never renders invalid dates as evidence', () => {
+    const read = live({ ...snapshot, system: { ...snapshot.system, nextDueAt: 'not-a-time' } })
+    const content = page({ ...read, receivedAt: Date.parse(snapshot.generatedAt) }, RuntimePage)
+    expect(content).toContain(`上次读到：${timeLabel(snapshot.generatedAt)}`)
+    expect(content).toContain('下次到期 未知')
+    expect(content).not.toContain('not-a-time')
+    expect(page({ ...read, receivedAt: NaN }, RuntimePage)).toContain('上次读到：未知')
+  })
+
   it('leads with three conclusions and exposes the first impact and verdict before details', () => {
     const content = fullPanel(live({ ...snapshot, anomalies: [
       ...snapshot.anomalies, { ...snapshot.anomalies[0], impact: '同步中断', verdict: null },
@@ -686,19 +847,23 @@ describe('read-only autonomy overview', () => {
     const data = createAutonomyMock()
     const preview = () => fullPanel(live(data))
     expect(preview()).toContain('库健康')
-    expect(preview()).toContain('四类计数均未知，暂时无法判断存量分布。')
-    expect(preview()).toContain('反馈覆盖率和降级情况均未知。')
+    expect(preview()).toContain('有效、休眠、隔离、争议：未知')
+    expect(preview()).toContain('反馈覆盖率未知（缺少注入数），降级情况未知。')
     data.health.effective = 0
-    expect(preview()).toContain('索引活跃行 0')
-    expect(preview()).toContain('发起、注入和采用次数均未知。')
+    expect(preview()).toContain('索引活跃行 0 行')
+    expect(preview()).toContain('发起、注入、采纳、明确反馈：未知')
     data.recall.injected = 0
-    expect(preview()).toContain('注入 0')
+    expect(preview()).toContain('注入 0 次')
     expect(preview()).toContain('发起 未知')
+    expect(library(data)).toMatchObject({ tracks: 2, widths: [], rings: 0 })
+    expect(preview()).not.toMatch(/发起 0|采纳 0|有效 0 条|\d+%/)
   })
 
   it('distinguishes loading, fallback, unavailable fields and observed empty lists', () => {
     const initial = createPanelState().autonomy
     expect(overview(initial)).toContain('正在读取自治快照')
+    expect(page(initial, ActivityPage)).toBe('正在读取活动记录…')
+    expect(fullPanel(initial)).not.toMatch(/暂不可读|未知|未见|未记录|0 组/)
     const fallback = fullPanel({
       ...initial, phase: 'error', error: { code: 'unavailable', message: '暂不可读', retryable: true },
     })
@@ -724,10 +889,10 @@ describe('read-only autonomy overview', () => {
       `开始时间 ${timeLabel(since)}`, `上次检查 ${timeLabel(lastCheckAt)}`, `下次到期 ${timeLabel(nextDueAt)}`,
       `快照生成： ${timeLabel(snapshot.generatedAt)}`, '复核 已隔离 · 记录甲', '原因：证据不足',
       '有效占总存量 84%', '有效', '隔离', '争议', '休眠', '最老积压：1.25 小时',
-      '发起 17', '注入 9', '采用 3', '反馈覆盖率为 75%，未见降级信号']) {
+      '发起 17 次', '注入 9 次', '采纳 3 次', '反馈覆盖率未知（需明确反馈回执），已记录请求中未见降级信号']) {
       expect(content).toContain(value)
     }
-    expect(content).not.toMatch(/待处理|裁决确认|重试|派发|安装更新|健康良好/)
+    expect(content).not.toMatch(/待处理|裁决确认|重试|派发|安装更新|健康良好|75%/)
   })
 
   it('draws only evidence-backed comparisons and states degradation separately', () => {
@@ -736,12 +901,16 @@ describe('read-only autonomy overview', () => {
     expect(partialContent).toContain('部分分类计数未知，无法计算有效占比。')
     expect(partialContent).not.toContain('84%')
 
-    const degraded = live({ ...snapshot, recall: { ...snapshot.recall, degraded: true } })
-    expect(fullPanel(degraded)).toContain('反馈覆盖率为 75%，已降级。')
+    const degraded = live(parseAutonomy({ ...snapshot, recall: { ...snapshot.recall, degraded: true } }))
+    expect(fullPanel(degraded)).toContain('反馈覆盖率未知（需明确反馈回执），已降级。')
+    expect(fullPanel(degraded)).not.toContain('75%')
+    const verified = parseAutonomy(recallReport({ injected: 4, feedbackRequests: 3, feedbackCoverage: 0.75, degraded: true }))
+    expect(library(verified).content).toContain('反馈覆盖率为75%，已降级。')
 
     const empty = live({ ...createAutonomyMock(), activity: [], anomalies: [] })
-    expect(fullPanel(empty)).toContain('四类计数均未知，暂时无法判断存量分布。')
-    expect(fullPanel(empty)).toContain('发起、注入和采用次数均未知。')
+    expect(fullPanel(empty)).toContain('有效、休眠、隔离、争议：未知')
+    expect(fullPanel(empty)).toContain('发起、注入、采纳、明确反馈：未知')
+    expect(library(empty.data)).toMatchObject({ tracks: 0, widths: [], rings: 0 })
   })
 
   it('labels the last good snapshot as stale, keeping the original anomaly and source time', () => {

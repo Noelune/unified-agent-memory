@@ -35,6 +35,7 @@ export interface AutonomyAnomaly {
 
 export interface AutonomySnapshot {
   ok?: true
+  unknown?: Record<string, string>
   generatedAt: string | null
   batchId: string | null
   activityCoveredSince: string | null
@@ -67,6 +68,7 @@ export interface AutonomySnapshot {
   }
   anomalies: AutonomyAnomaly[] | null
   health: {
+    metadataVerified?: boolean
     effective: number | null
     isolated: number | null
     disputed: number | null
@@ -86,6 +88,8 @@ export interface AutonomySnapshot {
     }
   }
   recall: {
+    metadataVerified?: boolean
+    reportedPartial?: true
     window?: {
       from: string
       to: string
@@ -100,7 +104,7 @@ export interface AutonomySnapshot {
     adopted: number | null
     feedbackRequests?: number | null
     feedbackCoverage: number | null
-    bySource?: import('../recall-metrics.ts').RecallSource[] | null
+    bySource?: import('../autonomy-metrics.ts').RecallSource[] | null
     degraded: boolean | number | null
   }
 }
@@ -117,8 +121,14 @@ export function createAutonomyMock(): AutonomySnapshot {
     },
     activity: null,
     anomalies: null,
-    health: { effective: null, isolated: null, disputed: null, dormant: null, oldestBacklogHours: null },
-    recall: { initiated: null, injected: null, adopted: null, feedbackCoverage: null, degraded: null },
+    health: {
+      metadataVerified: false, effective: null, effectiveFacts: null, isolated: null, disputed: null,
+      dormant: null, oldestBacklogHours: null, comparable: false, backlogState: 'unknown',
+    },
+    recall: {
+      metadataVerified: false, initiated: null, injected: null, adopted: null, feedbackRequests: null,
+      feedbackCoverage: null, bySource: null, degraded: null,
+    },
   }
 }
 
@@ -286,14 +296,6 @@ export interface SearchPanelState {
   draftQuery: string
   submittedQuery: string
   results: ReadState<SearchHit[]>
-}
-
-export type UpdatePhase = 'idle' | 'running' | 'installed' | 'current' | 'failed'
-
-export interface UpdateProgress {
-  phase: UpdatePhase
-  version: string | null
-  reason: string | null
 }
 
 export interface PanelState {

@@ -1,5 +1,5 @@
-import { recallMetrics } from '../recall-metrics.ts'
-import type { AutonomySnapshot } from './types.ts'
+import { inventoryMetrics, measurement, recallMetrics, snapshotCount as count } from '../autonomy-metrics.ts'
+import { createAutonomyMock, type AutonomySnapshot } from './types.ts'
 
 type Fields = Record<string, unknown>
 
@@ -18,67 +18,58 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null
 }
 
-function measurement(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+function unknownReasons(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return Object.fromEntries(Object.entries(value).filter(([path, reason]) =>
+    /^[a-z][a-zA-Z]*(?:\[\])?(?:\.[a-z][a-zA-Z]*)?$/.test(path)
+    && typeof reason === 'string' && /^[a-z][a-z0-9_]{1,63}$/.test(reason)))
 }
 
-function count(value: unknown): number | null {
-  return Number.isSafeInteger(value) ? measurement(value) : null
+function checkedScope(value: unknown, source: unknown): string | false | null {
+  const valid = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id)
+  if (!valid(value) || !valid(source)) return null
+  return value === source ? value : false
+}
+
+function verifiedVersion(value: unknown, source: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) && value === source
 }
 
 function inventoryFields(snapshot: Fields, health: Fields): AutonomySnapshot['health'] {
-  const effective = count(health.effective)
-  const isolated = count(health.isolated)
-  const disputed = count(health.disputed)
-  const dormant = count(health.dormant)
-  const legacy = { effective, isolated, disputed, dormant, oldestBacklogHours: measurement(health.oldestBacklogHours) }
-  if (!('inventory' in health)) return legacy
   const meta = health.inventory as Fields | null
   const sources = snapshot.sources as Fields | null
+  const scopeId = checkedScope(meta?.scopeId, sources?.inventoryScope)
+  if (scopeId === false) return createAutonomyMock().health
+
+  const effective = count(health.effective)
+  const queues = Array.isArray(meta?.queues) && meta.queues.length === 2 && meta.queues[0] === 'retry' && meta.queues[1] === 'digest'
+  const metrics = inventoryMetrics(health, queues, effective)
   const asOf = text(meta?.asOf)
-  if (!meta || !asOf || !Number.isFinite(Date.parse(asOf)) || meta.identity !== 'vault-fact-v1'
-    || meta.definition !== 'isolated>disputed>dormant>effective' || meta.indexVersion !== sources?.inventoryIndexVersion
-    || (typeof snapshot.generatedAt === 'string' && !(Date.parse(asOf) <= Date.parse(snapshot.generatedAt)))
-    || typeof meta.scopeId !== 'string' || !/^[a-f0-9]{16}$/.test(meta.scopeId) || meta.scopeId !== sources?.inventoryScope
-    || typeof meta.version !== 'string' || !/^[a-f0-9]{64}$/.test(meta.version) || meta.version !== sources?.inventoryVersion) {
-    return { effective, isolated: null, disputed: null, dormant: null, oldestBacklogHours: null }
-  }
-  const indexVersion = text(meta.indexVersion)
-  const queues = Array.isArray(meta.queues) && meta.queues.length === 2 && meta.queues[0] === 'retry' && meta.queues[1] === 'digest'
-  const oldestBacklogHours = queues && health.backlogState === 'pending' ? measurement(health.oldestBacklogHours) : null
-  const effectiveFacts = count(health.effectiveFacts)
-  const comparable = health.comparable === true && !!indexVersion && /^[a-f0-9]{64}$/.test(indexVersion)
-    && effectiveFacts !== null && effective !== null && effectiveFacts <= effective
-    && isolated !== null && disputed !== null && dormant !== null
-  return { effective, isolated, disputed, dormant, oldestBacklogHours, comparable, effectiveFacts: comparable ? effectiveFacts : null,
-    backlogState: queues && health.backlogState === 'empty' && health.oldestBacklogHours === null ? 'empty'
-      : oldestBacklogHours !== null ? 'pending' : 'unknown',
-    inventory: { scopeId: meta.scopeId, version: meta.version, asOf, identity: meta.identity, indexVersion,
-      definition: meta.definition, queues: queues ? ['retry', 'digest'] : null } }
+  const inventory = health.metadataVerified !== false && meta && scopeId && asOf && Date.parse(asOf) <= Date.parse(text(snapshot.generatedAt) ?? '')
+    && meta.identity === 'vault-fact-v1' && meta.definition === 'isolated>disputed>dormant>effective'
+    && verifiedVersion(meta.version, sources?.inventoryVersion) && verifiedVersion(meta.indexVersion, sources?.inventoryIndexVersion)
+    ? { scopeId, version: meta.version, asOf, identity: meta.identity, indexVersion: meta.indexVersion,
+        definition: meta.definition, queues: queues ? ['retry', 'digest'] : null } : undefined
+  return { ...metrics, effective, comparable: !!inventory && metrics.comparable && effective !== null,
+    metadataVerified: !!inventory, ...(inventory && { inventory }) }
 }
 
 function recallFields(snapshot: Fields, recall: Fields): AutonomySnapshot['recall'] {
-  const legacy = { initiated: count(recall.initiated), injected: count(recall.injected), adopted: count(recall.adopted),
-    feedbackCoverage: measurement(recall.feedbackCoverage),
-    degraded: typeof recall.degraded === 'boolean' ? recall.degraded : count(recall.degraded) }
-  if (!('window' in recall)) return legacy
-  const window = recall.window as Fields | null
+  const meta = recall.window as Fields | null
   const sources = snapshot.sources as Fields | null
-  const from = text(window?.from), to = text(window?.to), asOf = text(window?.asOf)
-  const { initiated } = legacy
-  if (!window || !from || !to || !asOf || ![from, to, asOf].every(value => /(?:Z|[+-]\d\d:\d\d)$/.test(value))
-    || Date.parse(to) - Date.parse(from) !== 86_400_000 || !(Date.parse(to) <= Date.parse(asOf))
-    || !(Date.parse(asOf) <= Date.parse(text(snapshot.generatedAt) ?? ''))
-    || typeof window.scopeId !== 'string' || !/^[a-f0-9]{16}$/.test(window.scopeId) || window.scopeId !== sources?.recallScope
-    || typeof window.indexVersion !== 'string' || !/^[a-f0-9]{64}$/.test(window.indexVersion) || window.indexVersion !== sources?.recallIndexVersion
-    || window.unit !== 'requests' || (window.coverage !== 'partial' && window.coverage !== 'complete')
-    || initiated === null || (!initiated && window.coverage !== 'complete')) {
-    return { initiated: null, injected: null, degraded: null, adopted: null, feedbackCoverage: null }
-  }
-  const coverage = window.coverage === 'complete' ? 'complete' : 'partial'
-  return { initiated, ...recallMetrics(recall, initiated, coverage === 'complete'),
-    degraded: initiated && (recall.degraded === true || (coverage === 'complete' && recall.degraded === false)) ? recall.degraded : null,
-    window: { from, to, asOf, scopeId: window.scopeId, indexVersion: window.indexVersion, coverage, unit: 'requests' } }
+  const scopeId = checkedScope(meta?.scopeId, sources?.recallScope)
+  if (scopeId === false) return createAutonomyMock().recall
+
+  const from = text(meta?.from), to = text(meta?.to), asOf = text(meta?.asOf)
+  const window: AutonomySnapshot['recall']['window'] = recall.metadataVerified !== false && meta && scopeId && from && to && asOf
+    && [from, to, asOf].every(value => /(?:Z|[+-]\d\d:\d\d)$/.test(value))
+    && Date.parse(to) - Date.parse(from) === 86_400_000 && Date.parse(to) <= Date.parse(asOf)
+    && Date.parse(asOf) <= Date.parse(text(snapshot.generatedAt) ?? '') && verifiedVersion(meta.indexVersion, sources?.recallIndexVersion)
+    && meta.unit === 'requests' && (meta.coverage === 'partial' || meta.coverage === 'complete')
+    ? { from, to, asOf, scopeId, indexVersion: meta.indexVersion, coverage: meta.coverage, unit: meta.unit } : undefined
+  return { metadataVerified: !!window, ...(window && { window }),
+    ...(!window && meta?.coverage === 'partial' && { reportedPartial: true as const }),
+    ...recallMetrics(recall, meta?.coverage, !!window) }
 }
 
 export function parseAutonomy(value: unknown): AutonomySnapshot {
@@ -90,10 +81,12 @@ export function parseAutonomy(value: unknown): AutonomySnapshot {
   const system = fields(snapshot.system ?? {})
   const health = fields(snapshot.health ?? {})
   const recall = fields(snapshot.recall ?? {})
+  const unknown = unknownReasons(snapshot.unknown)
   const page = snapshot.activityPage && typeof snapshot.activityPage === 'object' && !Array.isArray(snapshot.activityPage)
     ? fields(snapshot.activityPage) : null
   return {
     ...(snapshot.ok === true ? { ok: true as const } : {}),
+    ...(unknown && { unknown }),
     generatedAt: text(snapshot.generatedAt),
     batchId: text(snapshot.batchId),
     activityCoveredSince: text(snapshot.activityCoveredSince),

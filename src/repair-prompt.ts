@@ -26,8 +26,18 @@
  * @module src/repair-prompt
  */
 
-import type { HealthFinding } from './client/view.ts'
-import type { DoctorCounts } from './client/types.ts'
+import type { DoctorCounts, DoctorIssue } from './client/types.ts'
+
+export interface HealthFinding {
+  key: string
+  severity: DoctorIssue['severity']
+  title: string
+  detail: string
+  fix: string
+  command: string | null
+  agent: { mode: 'fix' | 'judge' | 'analyze' | 'none'; label: string; risk: string }
+  core: Pick<DoctorIssue, 'message' | 'hint'> | null
+}
 
 /** What the pane knows about the environment, independent of the finding. */
 export interface RepairEnv {
