@@ -7,12 +7,13 @@ import { readActivity } from './autonomy-activity.ts'
 import { inventoryMetrics, snapshotCount } from './autonomy-metrics.ts'
 import { snapshotPaths } from './snapshot-paths.ts'
 
-function indexRevision(path: string) {
+export function indexRevision(path: string) {
   const parts = [path, `${path}-wal`].map(file => {
     const info = lstatSync(file, { bigint: true, throwIfNoEntry: false })
     if (!info) return '-'
     if (!info.isFile()) throw new Error('Invalid index scope')
-    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`
+    // Windows ctime semantics and dev/ino widths differ across runtimes; align mtime to NTFS 100 ns ticks.
+    return `${info.size}:${info.mtimeNs / 100n * 100n}`
   })
   return createHash('sha256').update(parts.join('|')).digest('hex')
 }

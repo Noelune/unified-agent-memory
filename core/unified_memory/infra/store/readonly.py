@@ -103,7 +103,8 @@ def index_revision(vault: Path) -> str | None:
         except FileNotFoundError:
             parts.append('-')
         else:
-            parts.append(f'{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}')
+            # Windows ctime semantics and dev/ino widths differ across runtimes; align mtime to NTFS 100 ns ticks.
+            parts.append(f'{info.st_size}:{info.st_mtime_ns // 100 * 100}')
     return hashlib.sha256('|'.join(parts).encode()).hexdigest()
 
 

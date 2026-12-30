@@ -139,7 +139,7 @@ describe('GET /autonomy', () => {
     'B19 separates measured requests from window verification and vault isolation: %s', async kind => {
       seed()
       const info = statSync(indexPath, { bigint: true })
-      const indexVersion = createHash('sha256').update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}|-`).digest('hex')
+      const indexVersion = createHash('sha256').update(`${info.size}:${info.mtimeNs / 100n * 100n}|-`).digest('hex')
       const scopeId = createHash('sha256').update(vault).digest('hex').slice(0, 16)
       const end = Date.now() - 1000
       const window = { scopeId: kind === 'foreign' ? 'f'.repeat(16) : kind === 'unverified' ? 'wrong' : scopeId,
@@ -198,7 +198,7 @@ describe('GET /autonomy', () => {
     'B20 exposes only measured feedback and scoped injection categories: $kind', async ({ kind, report, coverage }) => {
       seed()
       const info = statSync(indexPath, { bigint: true })
-      const indexVersion = createHash('sha256').update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}|-`).digest('hex')
+      const indexVersion = createHash('sha256').update(`${info.size}:${info.mtimeNs / 100n * 100n}|-`).digest('hex')
       const scopeId = createHash('sha256').update(vault).digest('hex').slice(0, 16)
       const end = Date.now() - 2000
       const recallWindow = { scopeId, indexVersion, unit: 'requests', coverage: 'complete',
@@ -312,7 +312,7 @@ describe('GET /autonomy', () => {
       const empty = kind === 'empty'
       seed(empty ? '' : "INSERT INTO memories VALUES ('active'), ('active');", !empty)
       const info = statSync(indexPath, { bigint: true })
-      const indexVersion = createHash('sha256').update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}|-`).digest('hex')
+      const indexVersion = createHash('sha256').update(`${info.size}:${info.mtimeNs / 100n * 100n}|-`).digest('hex')
       const scopeId = createHash('sha256').update(vault).digest('hex').slice(0, 16)
       const counts = { identity: 'vault-fact-v1', definition: 'isolated>disputed>dormant>effective',
         ...(kind === 'unchecked' && { metadataVerified: false }),
