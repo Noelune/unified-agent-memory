@@ -210,7 +210,7 @@ describe('autonomy snapshot contract', () => {
       expect(result.rings).toBe(0)
       const preview = AutonomyOverview({ read: live(data) })
       expect(chartMarks(preview).rings).toBe(0)
-      expect(renderText([preview])).toContain('有效记忆占比 未知')
+      expect(renderText([preview])).toContain('有效记忆占比 未知（暂不可比）')
     }
   })
 
@@ -514,7 +514,7 @@ describe('autonomous activity groups', () => {
     }
     expect(subset(2)).toContain('同批 2 项')
     expect(subset(2)).not.toContain('同批 9 项')
-    expect(subset(null)).toContain('裁决项数未知')
+    expect(subset(null)).toContain('裁决项数未知（组内计数未核验）')
     expect(subset(null)).not.toContain('同批')
     expect(subset(10)).not.toContain('同批')
   })
@@ -605,7 +605,7 @@ describe('autonomous activity groups', () => {
     const content = recentText(read)
     expect(content).toContain('已隔离 · 记录甲 原因：证据不足')
     expect(content).toContain('已隔离 · 记录乙 原因：证据不足')
-    expect(content).toContain('类型未知 结果未知 · 对象未知 未记录原因')
+    expect(content).toContain('类型未知（快照未上报） 结果未知（快照未上报） · 对象未知（快照未上报） 未记录原因')
     expect(content).not.toContain(snapshot.system.reason)
   })
 
@@ -675,12 +675,39 @@ describe('autonomous activity groups', () => {
       live({ ...day, activityCoveredSince: 'invalid' }), live({ ...day, activity: [{ ...entry, at: null }] }),
     ]) expect(overview(read)).not.toContain('近 24 小时没有记录到变化')
     expect(overview(partial)).toContain('开始观测，未记录变化')
-    expect(overview(stale)).toContain('活动同步中断')
+    expect(overview(stale)).toContain('最近变化未知（活动同步中断）')
     expect(overview(missing)).toContain('最近变化明细暂不可读')
   })
 })
 
 describe('read-only autonomy overview', () => {
+  it.each([
+    [undefined, '快照未上报', '快照未上报'],
+    [{}, '快照未上报', '快照未上报'],
+    [{ system: 'runtime_not_reported' }, '等插件上报运行状态', '等插件上报运行状态'],
+    [{ system: 'read_failed', 'system.doing': 'not_reported', 'system.reason': 'new_code' }, '快照未上报', '暂无可核验记录'],
+  ] as const)('explains missing actions and reasons in both views with unknown=%j', (unknown, action, reason) => {
+    const read = live(parseAutonomy({ system: { doing: null, reason: null }, unknown }))
+    expect(overview(read)).toContain(`当前动作未知（${action}） 原因未知（${reason}）`)
+    expect(page(read, RuntimePage)).toContain(`当前动作 未知（${action}） 原因 未知（${reason}）`)
+    expect(fullPanel(read)).not.toMatch(/未知(?!（[^（）]+）)/)
+  })
+
+  it('explains missing check evidence, plugin times and the partial coverage label supplied by the host', () => {
+    const read = live(parseAutonomy({
+      system: { lastCheckId: 'same', runtimeSource: 'plugin', coverage: '仅覆盖已接入来源／全局覆盖未知' },
+      anomalyCheckId: 'same', anomalies: [], activity: [],
+      unknown: { 'system.lastCheckResult': 'no_finished_check', 'health.inventory': 'coverage_unknown' },
+    }))
+    const content = fullPanel({ ...read, receivedAt: null })
+    for (const label of ['时间未知（快照未上报）', '结论未知（等下次巡检完成）', '运行原因：未知（快照未上报）',
+      '上次心跳 未知（快照未上报）', '重试任务最早到期 未知（快照未上报）', '全局覆盖未知（来源覆盖未确认）',
+      '近 24 小时覆盖未知（缺少连续观测记录）', '上次读到：未知（尚未读到快照）', '有效记忆占比 未知（索引覆盖未确认）']) {
+      expect(content).toContain(label)
+    }
+    expect(content).not.toMatch(/未知(?!（[^（）]+）)/)
+  })
+
   it('R03–R06 shows a reason only with its matching empty patrol and keeps incomplete checks unknown', () => {
     const system = { lastCheckId: 'current', lastCheckAt: snapshot.generatedAt, lastCheckResult: '检查通过', reason: '补跑巡检' }
     const summary = (anomalies: unknown, anomalyCheckId: string, reason: string | null) => page(live(parseAutonomy({
@@ -728,14 +755,16 @@ describe('read-only autonomy overview', () => {
     const read = live(parseAutonomy({ system }))
     expect(page(read, RuntimePage)).toMatch(/模式 仅检查.*当前动作 正在补跑.*配置模式 写入模式/)
     const stale = live(parseAutonomy({ system: { ...system, state: 'stale', doing: null, lastDoing: 'catchup' } }))
-    expect(overview(stale)).toContain('上次已知／当前未知')
+    expect(overview(stale)).toContain('上次已知／当前未知（运行心跳已过期）')
+    expect(page(stale, RuntimePage)).toContain('当前动作 未知（运行心跳已过期）')
+    expect(overview(live(parseAutonomy({ system: { state: 'stale' } })))).toContain('上次动作：未知（快照未上报）')
     expect(page(stale, RuntimePage)).not.toMatch(/当前动作 正在补跑|空闲/)
   })
 
   it('O05 keeps the vault reason separate from an explicitly reported check conclusion', () => {
     const system = { reason: 'vault_missing' }
     const missing = overview(live(parseAutonomy({ system })))
-    expect(missing).toContain('当前动作未知 vault_missing')
+    expect(missing).toContain('当前动作未知（快照未上报） vault_missing')
     expect(missing).toContain('关键结论 上次检查结论未知')
     expect(missing.match(/vault_missing/g)).toHaveLength(1)
     const known = overview(live(parseAutonomy({ system: { ...system, lastCheckResult: '上次仅检查' } })))
@@ -753,7 +782,7 @@ describe('read-only autonomy overview', () => {
   })
 
   it('R23 keeps missing, partial and expired reconciliation distinct from a measured empty period', () => {
-    expect(page(live(parseAutonomy({ system: {} })), RuntimePage)).toContain('仅覆盖已接入来源／全局覆盖未知')
+    expect(page(live(parseAutonomy({ system: {} })), RuntimePage)).toContain('仅覆盖已接入来源／全局覆盖未知（来源覆盖未确认）')
     const empty = live(parseAutonomy({ system: { coverage: '本期无适用项' } }))
     expect(page(empty, RuntimePage)).toContain('对账覆盖 本期无适用项')
     expect(page({ ...empty, stale: true }, RuntimePage)).not.toContain('本期无适用项')
@@ -778,22 +807,22 @@ describe('read-only autonomy overview', () => {
       system: { coverage: 0 }, activity: [{}], anomalies: [{}], health: { oldestBacklogHours: 0 },
       recall: { adopted: 0, degraded: false },
     })))
-    for (const value of ['现在 未知 当前动作未知 原因未知', '快照生成： 未知', '批次：未知', '活动覆盖起点 未知', '最后变化时间 未知',
+    for (const value of ['现在 未知（快照未上报） 当前动作未知（快照未上报） 原因未知（快照未上报）', '快照生成： 未知', '批次：未知', '活动覆盖起点 未知', '最后变化时间 未知',
       '状态 未知', '模式 未知', '当前动作 未知', '原因 未知', '上次检查 未知', '检查结论 未知',
-      '下次到期 未知', '对账覆盖 0', '时间未知 类型未知 结果未知 · 对象未知 未记录原因',
-      '异常与自愈 影响未知 · 复查结论未知', '异常码：未知', '开始时间 未知', '自动处置 未记录处置',
+      '下次到期 未知', '对账覆盖 0', '时间未知（快照未上报） 类型未知（快照未上报）', '未记录原因',
+      '异常与自愈 影响未知（快照未上报） · 复查结论未知（快照未上报）', '异常码：未知', '开始时间 未知', '自动处置 未记录处置',
       '有效、休眠、隔离、争议：未知', '最老积压：0 小时',
       '发起 未知', '注入 未知', '采纳 0 次', '反馈覆盖率未知（缺少注入数），已记录请求中未见降级信号。']) {
       expect(content).toContain(value)
     }
-    expect(content).not.toMatch(/undefined|null|未记录异常|未记录变化|已恢复/)
+    expect(content).not.toMatch(/未知(?!（[^（）]+）)|undefined|null|未记录异常|未记录变化|已恢复/)
   })
 
   it('does not substitute a code or an action for missing impact and verdict', () => {
     const content = fullPanel(live(parseAutonomy({ ...snapshot, anomalies: [
       { code: 'gap', action: '已自动补查' }, { code: 'gap', impact: '同步延迟', verdict: '等待复查' },
     ] })))
-    expect(content).toContain('异常与自愈 影响未知 · 复查结论未知')
+    expect(content).toContain('异常与自愈 影响未知（快照未上报） · 复查结论未知（快照未上报）')
     expect(content).toMatch(/异常码：gap.*自动处置 已自动补查.*异常码：gap.*影响 同步延迟.*复查结论 等待复查/)
   })
 
@@ -812,16 +841,16 @@ describe('read-only autonomy overview', () => {
     expect(syncLabel({ ...read, data: { ...snapshot, generatedAt: null } })).toBe('10:43 读到')
     expect(syncLabel({ ...read, data: { ...snapshot, generatedAt: 'not-a-time' } })).toBe('10:43 读到')
     expect(syncLabel(live({ ...snapshot, generatedAt: new Date(2020, 1, 4, 15, 6).toISOString() }))).toBe('上次同步 2020-02-04 15:06')
-    expect(syncLabel(createPanelState().autonomy)).toBe('同步时间未知')
+    expect(syncLabel(createPanelState().autonomy)).toBe('同步时间未知（尚未读到快照）')
   })
 
   it('formats receipt and snapshot times consistently and never renders invalid dates as evidence', () => {
     const read = live({ ...snapshot, system: { ...snapshot.system, nextDueAt: 'not-a-time' } })
     const content = page({ ...read, receivedAt: Date.parse(snapshot.generatedAt) }, RuntimePage)
     expect(content).toContain(`上次读到：${timeLabel(snapshot.generatedAt)}`)
-    expect(content).toContain('下次到期 未知')
+    expect(content).toContain('下次到期 未知（时间无效）')
     expect(content).not.toContain('not-a-time')
-    expect(page({ ...read, receivedAt: NaN }, RuntimePage)).toContain('上次读到：未知')
+    expect(page({ ...read, receivedAt: NaN }, RuntimePage)).toContain('上次读到：未知（时间无效）')
   })
 
   it('leads with three conclusions and exposes the first impact and verdict before details', () => {
@@ -848,7 +877,7 @@ describe('read-only autonomy overview', () => {
     const preview = () => fullPanel(live(data))
     expect(preview()).toContain('库健康')
     expect(preview()).toContain('有效、休眠、隔离、争议：未知')
-    expect(preview()).toContain('反馈覆盖率未知（缺少注入数），降级情况未知。')
+    expect(preview()).toContain('反馈覆盖率未知（缺少注入数），降级情况未知（快照未上报）。')
     data.health.effective = 0
     expect(preview()).toContain('索引活跃行 0 行')
     expect(preview()).toContain('发起、注入、采纳、明确反馈：未知')
@@ -868,6 +897,10 @@ describe('read-only autonomy overview', () => {
       ...initial, phase: 'error', error: { code: 'unavailable', message: '暂不可读', retryable: true },
     })
     expect(fallback).toContain('占位数据')
+    expect(fallback).toContain('原因未知（快照读取失败）')
+    expect(fallback).toContain('当前动作未知（快照读取失败）')
+    expect(fallback).toContain('反馈覆盖率 未知（快照读取失败）')
+    expect(fallback).not.toMatch(/未知(?!（[^（）]+）)/)
     expect(fallback).toContain('活动记录暂不可读')
     expect(fallback).toContain('裁决记录未知')
     expect(fallback).toContain('库快照暂不可读')
@@ -898,7 +931,8 @@ describe('read-only autonomy overview', () => {
   it('draws only evidence-backed comparisons and states degradation separately', () => {
     const partial = live({ ...snapshot, health: { ...snapshot.health, disputed: null } })
     const partialContent = fullPanel(partial)
-    expect(partialContent).toContain('部分分类计数未知，无法计算有效占比。')
+    expect(partialContent).toContain('部分分类计数未知（快照未上报），无法计算有效占比。')
+    expect(partialContent).toContain('有效记忆占比 未知（分类计数不全）')
     expect(partialContent).not.toContain('84%')
 
     const degraded = live(parseAutonomy({ ...snapshot, recall: { ...snapshot.recall, degraded: true } }))
@@ -922,7 +956,10 @@ describe('read-only autonomy overview', () => {
     expectTimes(RuntimePage({ read }), snapshot.anomalies[0].since, snapshot.system.lastCheckAt, snapshot.generatedAt)
     expect(content).toContain(`快照生成： ${timeLabel(snapshot.generatedAt)}`)
     expect(content).not.toContain(snapshot.generatedAt)
-    expect(content).toContain('下次到期 未知')
+    expect(content).toContain('下次到期 未知（快照读取失败）')
+    expect(content).toContain('当前运行状态未知（快照读取失败）')
+    expect(content).toContain('全局覆盖未知（快照读取失败）')
+    expect(content).not.toMatch(/未知(?!（[^（）]+）)/)
     expect(content).toContain('归档缺口')
     expect(content).toContain('尚未恢复')
   })

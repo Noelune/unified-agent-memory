@@ -7,6 +7,7 @@ and infra.vault (indexed_files).
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import re
@@ -182,6 +183,37 @@ def _insert_doc_rows(conn: sqlite3.Connection, records: list[tuple]) -> None:
 
 
 _VERIFY_INTERVAL_S = 24 * 60 * 60
+_kernel32 = ctypes.WinDLL("kernel32") if os.name == "nt" else None
+if _kernel32 is not None:
+    _kernel32.CreateFileW.restype = ctypes.c_void_p
+
+
+class _FileBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("CreationTime", ctypes.c_int64), ("LastAccessTime", ctypes.c_int64),
+        ("LastWriteTime", ctypes.c_int64), ("ChangeTime", ctypes.c_int64),
+        ("FileAttributes", ctypes.c_uint32),
+    ]
+
+    @classmethod
+    def change_time_ns(cls, path: Path, info: os.stat_result) -> int:
+        """Use metadata change time, never Windows st_ctime (creation time)."""
+        if _kernel32 is None:
+            return getattr(info, "st_ctime_ns", 0) or 0
+        # Attribute-only, sharing read/write/delete so a snapshot cannot block atomic replacement.
+        read_attributes, share_all, open_existing = 0x80, 7, 3
+        handle = ctypes.c_void_p(_kernel32.CreateFileW(
+            str(path), read_attributes, share_all, None, open_existing, 0, None))
+        if handle.value == ctypes.c_void_p(-1).value:
+            return 0
+        try:
+            basic = cls()
+            if not _kernel32.GetFileInformationByHandleEx(handle, 0, ctypes.pointer(basic), ctypes.sizeof(basic)):
+                return 0
+            # FILETIME ticks since 1601 -> Unix nanoseconds, like POSIX st_ctime_ns.
+            return (basic.ChangeTime - 116_444_736_000_000_000) * 100
+        finally:
+            _kernel32.CloseHandle(handle)
 
 
 class _ScanChanged(RuntimeError):
@@ -216,24 +248,18 @@ class _IndexScan:
             info = target.stat()
             files[path] = (
                 getattr(info, "st_dev", 0) or 0, getattr(info, "st_ino", 0) or 0, info.st_size,
-                getattr(info, "st_mtime_ns", 0) or 0, getattr(info, "st_ctime_ns", 0) or 0,
+                getattr(info, "st_mtime_ns", 0) or 0, _FileBasicInfo.change_time_ns(target, info),
             )
         return files
 
     def _refresh_file(
-        self,
-        conn: sqlite3.Connection,
-        path: Path,
-        version: tuple[int, ...],
-        checked_at: int,
-        temporal_refresh: bool,
-        now: str,
-        force: bool,
+        self, conn: sqlite3.Connection, path: Path, version: tuple[int, ...],
+        checked_at: int, temporal_refresh: bool, now: str, force: bool,
     ) -> int:
         rel = str(path)
         device, inode, size, mtime_ns, ctime_ns = version
         reliable = (
-            os.name == "posix" and device > 0 and inode > 0 and size >= 0
+            os.name in ("posix", "nt") and device > 0 and inode > 0 and size >= 0
             and mtime_ns > 0 and ctime_ns > 0 and ctime_ns % 1_000_000_000 != 0
         )
         row = conn.execute(
@@ -241,7 +267,9 @@ class _IndexScan:
             "ON v.path = d.path AND v.digest = d.digest AND v.verified_at > ? AND v.verified_at <= ? "
             "WHERE d.path = ?", (checked_at - _VERIFY_INTERVAL_S, checked_at, rel),
         ).fetchone()
-        if not force and reliable and row and row["version"] == str(version) and not temporal_refresh:
+        # Windows records the verified observation for inventory, but never skips a digest check.
+        if (os.name == "posix" and reliable and not force and not temporal_refresh
+                and row and row["version"] == str(version)):
             return 0
         target = self.paths.resolve(path, indexed=True)
         if target is None:
@@ -273,7 +301,7 @@ class _IndexScan:
     def refresh(
         self, conn: sqlite3.Connection, sweep_orphans: bool, *, backfill: bool, force: bool = False,
     ) -> tuple[int, int]:
-        """Trust only a stable identity with a subsecond POSIX change time, not a creation time."""
+        """Check the same file identities and change times before and after the scan."""
         versions = self._file_versions()
         current_paths = {str(path) for path in versions}
         changed = 0

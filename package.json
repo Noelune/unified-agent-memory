@@ -98,7 +98,7 @@
     "client": {
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings-plugins"
+        "@deepseek-ai/dsh-client-ui-settings-general"
       ],
       "platform": "web"
     }

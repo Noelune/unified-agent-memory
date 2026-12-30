@@ -559,9 +559,13 @@ class IncrementalRefreshReadBudgetTest(unittest.TestCase):
     def test_non_posix_rechecks_even_subsecond_versions(self):
         self.platform.name = "nt"
         update_index(self.vault)
+        target = self.notes[5]
+        replacement = target.read_bytes().replace(b"stable", b"freshx")
+        target.write_bytes(replacement)
         result, reads, byte_count = self._refresh_with_read_count()
-        self.assertEqual(result["changed_docs"], 0)
+        self.assertEqual(result["changed_docs"], 1)
         self._assert_refresh_budget(reads, byte_count, self.notes)
+        self._assert_indexed_body(target, replacement)
 
     def _assert_indexed_body(self, target, raw):
         with closing(get_conn(self.vault)) as conn:

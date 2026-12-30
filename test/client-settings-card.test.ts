@@ -128,9 +128,9 @@ describe('settings card disclosure', () => {
   })
 
   it.each([
-    [undefined, '覆盖情况未知'], [{}, '未覆盖'], [{ recallLimit: 5 }, '未覆盖'],
+    [undefined, '覆盖情况未知（宿主未完整上报）'], [{}, '未覆盖'], [{ recallLimit: 5 }, '未覆盖'],
     [{ agentName: 'desk', recallLimit: 5 }, '1 项已覆盖'],
-    [{ agentName: 'desk', pythonPath: undefined }, '1 项已覆盖 · 其余覆盖情况未知'],
+    [{ agentName: 'desk', pythonPath: undefined }, '1 项已覆盖 · 其余覆盖情况未知（宿主未完整上报）'],
   ] as const)('S32 counts only confirmed environment overrides: %j', (user, expected) => {
     const value = { vaultPath: '/vault', agentName: 'desk', pythonPath: 'python', corePath: '/core', recallLimit: 5 }
     const card = mount(snapshot({ value, base: value, user }))
@@ -155,8 +155,8 @@ describe('settings card disclosure', () => {
     expect(text(SettingsForm(card.form()))).toContain('提交前缀profile')
     card.publish({ revision: 1 })
     const content = text(SettingsForm(card.form()))
-    expect(content).toContain('提交前缀来源未知')
-    expect(content).toContain('覆盖情况未知')
+    expect(content).toContain('提交前缀来源未知（缺少当前版本的来源记录）')
+    expect(content).toContain('覆盖情况未知（宿主未完整上报）')
     expect(content).not.toContain('profile')
     expect(fetch).not.toHaveBeenCalled()
   })

@@ -22,7 +22,7 @@ import { clearBridgeContext, setBridgeContext } from './agent-bridge.ts'
 import { MemoryOverlay, MemoryTrigger } from './Panel.tsx'
 import { SettingsCard } from './SettingsCard.tsx'
 import { NS } from './settings.ts'
-import { SETTINGS_SLOT, settingsScopeOf } from './settings-host.ts'
+import { SETTINGS_SECTION, SETTINGS_SECTION_ID, SETTINGS_SLOT, settingsScopeOf } from './settings-host.ts'
 
 export const name = 'dsh-unified-agent-memory'
 
@@ -55,20 +55,18 @@ const SEAT_ID = 'dsh-unified-agent-memory'
 /** Distinct cell key in the overlay; a fresh id never replaces a shipped entry. */
 const OVERLAY_ID = 'dsh-unified-agent-memory-sheet'
 
+type SettingsEntry = (
+  | { name: typeof SETTINGS_SLOT; key: string; locale: string }
+  | { name: typeof SETTINGS_SECTION; id: string; label: string; order: number }
+) & { inject: () => { settingsScope: ReturnType<typeof settingsScopeOf> } }
+
 /** Minimal shape of the client `slots` service used here. */
 interface SlotsService {
+  spec?(name: string): unknown
   /** Defer registration until the slot exists, disposing it with the plugin. */
   inject(name: string, callback: () => void | (() => void)): unknown
   /** Occupy a seat with a component; returns the disposer. */
-  register(
-    entry: { name: string; id: string } | {
-      name: typeof SETTINGS_SLOT
-      key: string
-      locale: string
-      inject: () => { settingsScope: ReturnType<typeof settingsScopeOf> }
-    },
-    component: unknown,
-  ): () => void
+  register(entry: { name: string; id: string } | SettingsEntry, component: unknown): () => void
 }
 
 // ── Plugin entry ────────────────────────────────────────────────────
@@ -101,8 +99,9 @@ export function apply(ctx: Context): void {
     MemoryOverlay,
   ))
 
-  slots.inject(SETTINGS_SLOT, () => slots.register(
-    { name: SETTINGS_SLOT, key: NS, locale: NS, inject: () => ({ settingsScope: settingsScopeOf(ctx) }) },
-    SettingsCard,
-  ))
+  const inject = () => ({ settingsScope: settingsScopeOf(ctx) })
+  const entry: SettingsEntry = slots.spec?.(SETTINGS_SLOT)
+    ? { name: SETTINGS_SLOT, key: NS, locale: NS, inject }
+    : { name: SETTINGS_SECTION, id: SETTINGS_SECTION_ID, label: '记忆系统', order: 35, inject }
+  slots.inject(entry.name, () => slots.register(entry, SettingsCard))
 }

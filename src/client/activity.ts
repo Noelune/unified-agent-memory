@@ -106,9 +106,9 @@ function resultLabel(result: string): string {
 export function activityResult(rows: AutonomyActivity[]) {
   const results = new Map<string, Set<string>>()
   for (const row of rows) {
-    const result = row.result ?? '结果未知'
+    const result = row.result ?? '结果未知（快照未上报）'
     const objects = results.get(result) ?? new Set<string>()
-    objects.add(row.object ?? '对象未知')
+    objects.add(row.object ?? '对象未知（快照未上报）')
     results.set(result, objects)
   }
   return Array.from(results, ([result, objects]) => `${resultLabel(result)} · ${Array.from(objects).join('、')}`).join('；')

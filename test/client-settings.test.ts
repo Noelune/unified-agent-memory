@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { clearBridgeContext, setBridgeContext } from '../src/client/agent-bridge.ts'
+import { apply } from '../src/client/index.ts'
+import { SettingsCard } from '../src/client/SettingsCard.tsx'
 import { loadSettings, NS, sameSettingValue, SETTINGS_URL } from '../src/client/settings.ts'
 import { openPluginSettings, settingsScopeOf } from '../src/client/settings-host.ts'
 import { planSettings, type ScopeSnapshot } from '../src/client/settings-scope.ts'
@@ -91,13 +93,34 @@ describe('client settings transport', () => {
   })
 })
 
+describe('settings card registration', () => {
+  it.each([
+    { keyed: true, expected: { name: 'settings.plugin.item', key: NS, locale: NS } },
+    { keyed: false, expected: { name: 'settings.section', id: 'dsh-unified-agent-memory-settings', label: '记忆系统', order: 35 } },
+  ])('registers one card when the keyed slot is declared: $keyed', ({ keyed, expected }) => {
+    const register = vi.fn()
+    const slots = {
+      spec: (name: string) => name === 'settings.plugin.item' ? (keyed ? { kind: 'keyed' } : undefined) : { kind: 'list' },
+      entries: () => [],
+      inject: (name: string, callback: () => void) => slots.spec(name) && callback(),
+      register,
+    }
+    const ctx = { slots, settingsScope: { bind: vi.fn() } }
+    apply(ctx as unknown as Parameters<typeof apply>[0])
+    expect(register).toHaveBeenCalledTimes(3)
+    expect(register).toHaveBeenLastCalledWith({ ...expected, inject: expect.any(Function) }, SettingsCard)
+    expect(register.mock.calls[2][0].inject().settingsScope).toBe(ctx.settingsScope)
+  })
+})
+
 describe('plugin settings navigation', () => {
   const settingsScope = { bind: vi.fn() }
   const slots = { entries: (name: string) => name === 'settings.plugin.item' ? [{ options: { key: NS } }] : [] }
 
   it('targets the registered namespace through the live host and stops after disposal', async () => {
     const openItem = vi.fn()
-    const services = { slots, settingsScope, pluginNavigation: { openItem } }
+    const open = vi.fn()
+    const services = { slots, settingsScope, pluginNavigation: { openItem }, settingsNavigation: { open } }
     setBridgeContext({ get: (name: keyof typeof services) => services[name] })
     expect(settingsScopeOf()).toBe(settingsScope)
     expect(await openPluginSettings()).toBe(true)
@@ -105,6 +128,7 @@ describe('plugin settings navigation', () => {
     expect(settingsScopeOf()).toBeUndefined()
     expect(await openPluginSettings()).toBe(false)
     expect(openItem).toHaveBeenCalledExactlyOnceWith(NS)
+    expect(open).not.toHaveBeenCalled()
   })
 
   it('keeps the panel scope when navigation or the matching card is absent', async () => {
@@ -131,9 +155,30 @@ describe('plugin settings navigation', () => {
     () => false,
     () => { throw new Error('missing item') },
     async () => { throw new Error('unavailable') },
-  ])('falls back when the host declines or fails to navigate', async (openItem) => {
-    setBridgeContext({ slots, settingsScope, pluginNavigation: { openItem } })
-    expect(await openPluginSettings()).toBe(false)
+  ])('opens the owning Plugins section when item navigation fails', async (openItem) => {
+    const open = vi.fn()
+    const entries = (name: string) => name === 'settings.section' ? [{ options: { id: 'plugins' } }] : slots.entries(name)
+    setBridgeContext({ slots: { entries }, settingsScope, pluginNavigation: { openItem }, settingsNavigation: { open } })
+    expect(await openPluginSettings()).toBe(true)
+    expect(open).toHaveBeenCalledExactlyOnceWith({ section: 'plugins' })
     expect(settingsScopeOf()).toBe(settingsScope)
+  })
+
+  it('does not open an unrelated Plugins section when neither card is registered', async () => {
+    const open = vi.fn()
+    const entries = (name: string) => name === 'settings.section' ? [{ options: { id: 'plugins' } }] : []
+    setBridgeContext({ slots: { entries }, settingsNavigation: { open } })
+    expect(await openPluginSettings()).toBe(false)
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    () => false,
+    () => { throw new Error('missing section') },
+    async () => { throw new Error('unavailable') },
+  ])('reports a failed global settings fallback', async (open) => {
+    const entries = (name: string) => name === 'settings.section' ? [{ options: { id: `${NS}-settings` } }] : []
+    setBridgeContext({ slots: { entries }, settingsNavigation: { open } })
+    expect(await openPluginSettings()).toBe(false)
   })
 })

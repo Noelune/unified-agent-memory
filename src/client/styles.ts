@@ -154,6 +154,7 @@ export const PANEL_CSS = `
 }
 .dsh-memory-head .dsh-memory-mark { height: 34px; }
 .dsh-memory-head-info { display: grid; gap: 2px; }
+.dsh-memory-head .dsh-memory-settings-error { grid-column: 1 / -1; }
 .dsh-memory-head-actions {
   display: flex; align-items: center; gap: 3px; grid-column: 3; grid-row: 1;
 }

@@ -59,7 +59,8 @@ export function MemoryPanel() {
   const autonomy = useMemoryState()
   const [showSearch, setShowSearch] = useState(false)
   const [activePage, setActivePage] = useState<MemoryPage>(rememberedPage)
-  const [settingsOpening, setSettingsOpening] = useState(false)
+  const [settingsState, setSettingsState] = useState<'idle' | 'opening' | 'failed'>('idle')
+  const settingsOpening = settingsState === 'opening'
   const sheetRef = useRef<HTMLElement | null>(null)
   const titleRef = useRef<HTMLHeadingElement | null>(null)
   const tabRefs = useRef<Record<MemoryPage, HTMLButtonElement | null>>({
@@ -114,12 +115,9 @@ export function MemoryPanel() {
 
   async function showSettings(): Promise<void> {
     if (settingsOpening) return
-    setSettingsOpening(true)
-    try {
-      if (await openPluginSettings()) setOpen(false)
-    } finally {
-      setSettingsOpening(false)
-    }
+    setSettingsState('opening')
+    if (await openPluginSettings()) setOpen(false)
+    else setSettingsState('failed')
   }
 
   return h('section', {
@@ -146,7 +144,7 @@ export function MemoryPanel() {
         h(PanelButton, {
           icon: 'settings', iconOnly: true,
           className: 'dsh-memory-settings-action',
-          title: '打开记忆系统的插件设置卡',
+          title: '打开记忆系统设置',
           disabled: settingsOpening,
           onClick: showSettings,
         }, '设置'),
@@ -169,6 +167,8 @@ export function MemoryPanel() {
         onClick: () => selectPage(page.id),
         onKeyDown: movePage,
       }, page.label))),
+      settingsState === 'failed' && h('p', { className: 'dsh-memory-settings-error', role: 'alert' },
+        '无法打开记忆系统设置，请重试或从全局设置手动进入。'),
     ),
 
     h('main', { className: 'dsh-memory-panel-body' },

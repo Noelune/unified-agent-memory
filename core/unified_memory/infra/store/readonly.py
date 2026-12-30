@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .claims import forget_stats_on, inventory_facts
-from .search_index import _IndexScan
+from .search_index import _IndexScan, _VERIFY_INTERVAL_S
 from .schema import index_db_for
 
 
@@ -118,7 +118,7 @@ def inventory_index(vault: Path, day: str, now: float) -> tuple[set[str], dict[s
         rows = conn.execute('SELECT d.path, v.version, v.verified_at FROM docs d LEFT JOIN doc_versions v '
                             'ON d.path=v.path AND d.digest=v.digest').fetchall()
         if len(rows) != len(versions) or any(row['version'] is None or versions.get(row['path']) != row['version']
-                                            or not 0 <= now - row['verified_at'] < 86400 for row in rows):
+                                            or not 0 <= now - row['verified_at'] < _VERIFY_INTERVAL_S for row in rows):
             return None
         return inventory_facts(conn, set(versions), day)
     except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError):

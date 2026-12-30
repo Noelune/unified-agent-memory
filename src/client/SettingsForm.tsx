@@ -148,7 +148,8 @@ export function SettingsForm(props: SettingsFormProps) {
       h('div', { className: 'dsh-memory-setting-copy' },
         h('span', { className: 'dsh-memory-setting-label' }, label),
         h('span', { className: 'dsh-memory-setting-source', 'data-overridden': overridden },
-          overridden && source !== '已覆盖' ? `${source} · 已覆盖` : source),
+          source === '来源未知' ? '来源未知（缺少当前版本的来源记录）'
+            : overridden && source !== '已覆盖' ? `${source} · 已覆盖` : source),
       ),
       settingInput(field, {
         disabled, 'aria-label': label, 'aria-invalid': invalid[key] ? true : undefined,
@@ -182,8 +183,9 @@ export function SettingsForm(props: SettingsFormProps) {
     else if (group.id === 'environment') {
       const overrides = items.filter(field => field.overridden === true).length
       const incomplete = items.some(field => field.overridden === null)
-      summary = overrides ? `${overrides} 项已覆盖` : incomplete ? '覆盖情况未知' : '未覆盖'
-      if (overrides && incomplete) summary += ' · 其余覆盖情况未知'
+      const missing = '覆盖情况未知（宿主未完整上报）'
+      summary = overrides ? `${overrides} 项已覆盖` : incomplete ? missing : '未覆盖'
+      if (overrides && incomplete) summary += ` · 其余${missing}`
     } else if ((draft.recall ?? recall?.value) === 'off') summary = '召回已关闭，保留原值'
     else summary = items.map(field => displayValue(field.key, draft[field.key] ?? field.value)).join(' · ')
 

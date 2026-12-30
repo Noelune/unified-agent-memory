@@ -49,16 +49,16 @@ test('client half mounts through the slots service, not the global DOM', () => {
   assert.match(client, /sidebar\.footer\.action/)
   assert.match(client, /shell\.overlay/)
   assert.match(client, /settings\.plugin\.item/)
-  assert.doesNotMatch(client, /settings\.section/)
+  assert.match(client, /settings\.section/)
   assert.doesNotMatch(client, /method:\s*["']PUT["']/)
   // The client contract forbids reaching for product globals or hard-coded DOM.
   assert.doesNotMatch(client, /__DSH_SIDEBAR_SEATS__/)
 })
 
-test('the generated client manifest declares the settings slot provider package', async () => {
+test('the generated client manifest declares the global settings provider', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   const manifest = JSON.parse(await readFile(new URL('../dsh.plugin.json', import.meta.url), 'utf8'))
-  assert.deepEqual(pkg.dsh.client.inject, ['@deepseek-ai/dsh-client-ui-settings-plugins'])
+  assert.deepEqual(pkg.dsh.client.inject, ['@deepseek-ai/dsh-client-ui-settings-general'])
   assert.deepEqual(manifest.client.inject, pkg.dsh.client.inject)
 })
 
@@ -95,6 +95,7 @@ test('client bundle runs in a ModuleLoader harness and mounts all slots', async 
 
   const mounted = []
   const slots = {
+    spec: (name) => name === 'settings.plugin.item' ? { kind: 'keyed' } : { kind: 'list' },
     inject(slot, callback) {
       mounted.push({ slot })
       callback()
@@ -125,6 +126,19 @@ test('client bundle runs in a ModuleLoader harness and mounts all slots', async 
     assert.equal(seat.name, seat.slot, 'register() must target the slot it was injected into')
     assert.equal(typeof seat.component, 'function', `${seat.slot} needs a React component`)
   }
+
+  mounted.length = 0
+  slots.spec = (name) => name === 'settings.plugin.item' ? undefined : { kind: 'list' }
+  mod.apply(ctx)
+  assert.deepEqual(mounted.map((seat) => seat.slot), ['sidebar.footer.action', 'shell.overlay', 'settings.section'])
+  const section = mounted[2]
+  assert.equal(section.name, section.slot)
+  assert.equal(section.id, `${id}-settings`)
+  assert.equal(section.label, '记忆系统')
+  assert.equal(section.order, 35)
+  assert.equal('key' in section, false)
+  assert.equal(section.inject().settingsScope, ctx.settingsScope)
+  assert.equal(section.component, card.component)
 })
 
 // ── Host bundle: the /status payload the console polls ──────────────

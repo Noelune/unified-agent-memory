@@ -3,6 +3,7 @@ import json
 import os
 import unittest
 from contextlib import closing
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_common import destroy_scratch, make_scratch_vault
@@ -14,7 +15,7 @@ from unified_memory.domain.conflict import entry_key
 from unified_memory.domain.policy import CONFLICT_FILE
 from unified_memory.infra import hookstate, taskqueue
 from unified_memory.infra.conflicts import fact_path, quarantine_path
-from unified_memory.infra.store import get_conn, update_index
+from unified_memory.infra.store import get_conn, search_index, update_index
 from unified_memory.infra.vault import canonical_path, forget_dir, indexed_files, situation_dir
 
 
@@ -61,6 +62,46 @@ class InventorySnapshotTest(unittest.TestCase):
         self.assertFalse(unrelated['comparable'])
         self.assertIsNone(unrelated['isolated'])
         self.assertIsNone(unrelated['effectiveFacts'])
+
+    @patch.object(search_index, 'os', SimpleNamespace(name='nt'))
+    def test_windows_refresh_repairs_empty_versions_without_rebuilding_docs(self):
+        self.doc.write_text('- violet\n', encoding='utf-8')
+        update_index(self.vault)
+        with closing(get_conn(self.vault)) as conn, conn:
+            count = conn.execute('SELECT COUNT(*) FROM docs').fetchone()[0]
+            self.assertGreater(count, 0)
+            conn.execute('DELETE FROM doc_versions')
+        missing = self.snapshot()
+        self.assertFalse(missing['comparable'])
+        self.assertIsNone(missing['effectiveFacts'])
+        self.assertEqual(update_index(self.vault)['changed_docs'], 0)
+        with closing(get_conn(self.vault)) as conn:
+            verified = conn.execute('SELECT COUNT(*) FROM docs JOIN doc_versions USING (path, digest)').fetchone()[0]
+            self.assertEqual(verified, count)
+        repaired = self.snapshot()
+        self.assertTrue(repaired['comparable'])
+        self.assertEqual(repaired['effectiveFacts'], 1)
+
+    @patch.object(search_index, 'os', SimpleNamespace(name='nt'))
+    @patch.object(search_index, '_kernel32')
+    def test_windows_inventory_requires_change_time_not_creation_time(self, kernel):
+        change_time = 134_000_000_000_000_001
+
+        def basic_info(handle, kind, output, size):
+            output.contents.CreationTime = 133_000_000_000_000_001
+            output.contents.ChangeTime = change_time
+            return bool(change_time)
+
+        kernel.CreateFileW.return_value = 1
+        kernel.GetFileInformationByHandleEx.side_effect = basic_info
+        update_index(self.vault)
+        self.assertTrue(self.snapshot()['comparable'])
+        change_time += 1
+        self.assertFalse(self.snapshot()['comparable'])
+        change_time = 0
+        update_index(self.vault)
+        self.assertFalse(self.snapshot()['comparable'])
+        self.assertEqual(kernel.CloseHandle.call_count, kernel.CreateFileW.call_count)
 
     def test_anchor_versions_disputes_and_deferred_sides_are_exclusive(self):
         self.doc.write_text('- violet ^c-1111111111111111\n- purple ^c-1111111111111111\n- amber\n', encoding='utf-8')

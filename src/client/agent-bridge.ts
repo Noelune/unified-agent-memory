@@ -180,7 +180,7 @@ export async function sendBrief(
         return {
           ok: false,
           sessionId,
-          reason: '会话拒收：' + (result.error?.code ?? '未知错误'),
+          reason: '会话拒收：' + (result.error?.code ?? '错误码未知（宿主未返回）'),
         }
       }
     } catch (error) {

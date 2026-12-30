@@ -139,17 +139,20 @@ describe('sendBrief', () => {
     expect(result).toEqual({ ok: true, sessionId: 'made' })
   })
 
-  it('surfaces a refused prompt as a reason, not an exception', async () => {
+  it.each([
+    ['session/queue-full', 'session/queue-full'],
+    [undefined, '错误码未知（宿主未返回）'],
+  ])('surfaces a refused prompt with or without a host error code: %s', async (code, expected) => {
     const sessions: SessionsLike = {
       retain: () => ({
         ready: Promise.resolve(undefined),
-        binding: { session: { prompt: async () => ({ ok: false, error: { code: 'session/queue-full' } }) } },
+        binding: { session: { prompt: async () => ({ ok: false, error: { code } }) } },
         release: () => {},
       }),
     }
     const result = await sendBrief(sessions, 'brief', 's1')
     expect(result.ok).toBe(false)
-    expect(result.reason).toContain('session/queue-full')
+    expect(result.reason).toBe(`会话拒收：${expected}`)
   })
 
   it('falls back to the scope’s conversation when retain cannot open', async () => {

@@ -305,14 +305,14 @@ PanelState
 ### 11.3 宿主与浏览器接入
 
 - **宿主半**：`NS` 与 `cordis.patch.yml` 的 entry id 同为 `dsh-unified-agent-memory`，不是原全局分区 id。调用 `installSettingsSection(ctx, NS, Config, config, { validate, setSource, onChange })`。`Config` 只声明表中 11 项；`validate` 执行同等严格的校验。`setSource` 复用 `resolveConfig`，传入与运行时相同的环境和 `profileNameOf(ctx)`，分别解析有、无用户覆盖的有效值。不能先填 schema 默认值遮住环境或 profile，也不能把推导值写成用户覆盖。`onChange` 用最新配置同步运行时并清理相关缓存；只在启动时执行的行为仍须注明生效时机。
-- **浏览器半**：在 `settings.plugin.item` 做 keyed 注册，`key=NS`，不再占用 `settings.section`。侧栏和浮层不变。`package.json` 的 `dsh.client.inject` 声明 `@deepseek-ai/dsh-client-ui-settings-plugins`，由 `build.mjs` 生成 `dsh.plugin.json` 的 `client.inject`。这是包依赖声明，不是 Cordis 的 `slots` 服务注入。跨插件只许 `import type`，运行时通过宿主提供的服务和插槽交互。
+- **浏览器半**：按宿主声明的插槽二选一注册，见第 11.7 节。DSH 0.4.0-rc.1 已移除 `@deepseek-ai/dsh-client-ui-settings-plugins`，由 `@deepseek-ai/dsh-client-ui-settings-general` 声明 `settings.section` 并提供 `settingsNavigation`。因此 `package.json` 的 `dsh.client.inject` 与 `build.mjs` 同步的 `dsh.plugin.json` 的 `client.inject` 只替换这一项包名。包名声明不是 Cordis 服务注入；浏览器模块仍只要求 `slots`，不按版本分支。
 
 ### 11.4 快照、写入与确认
 
 1. 用 `namespace = NS` 调用 `settingsScope.bind({ namespace })`。从同一份 snapshot 读取三层：`value` 是卡面展示的当前有效值，`base` 是去掉用户覆盖后的基线，用于预览恢复结果，`user` 是显式覆盖。按 `user` 是否含键判断覆盖，不能比较值是否等于基线，也不能把 `false` 或 `0` 当成缺失。
 2. 只对改动项调用 `scope.set`，恢复自动值调用 `scope.unset`，不回写整份 `value`。两者都用草稿所依据的 `revision` 做版本校验（revision fencing）。成功后采用新快照和新版本；版本冲突时停止写入，重读并保留草稿供核对，不用新版本盲目重放旧改动。
 3. **卡内保留生命周期写入确认。** 从非 `write` 切到有效 `write` 时，首次保存只提示影响，显式再次确认才提交；包括 `unset` 后回到环境值或默认 `write`。修改草稿、恢复字段或版本变化都使旧确认失效，须按最新有效值重新判断。确认不是第 12 个设置键，保存成功也不表示已执行生命周期写入。
-4. **旧宿主回退**：保留面板内表单。缺少卡槽但有 namespace 时仍走同一 scope；无 scope 时仅用 GET/HEAD 展示有效配置，禁用保存和恢复并说明原因。`/settings` 降为只读，拒绝 PUT，不再经编辑器旁路写入；新卡保存失败也不得改走旧路由。
+4. **回退边界**：只切换卡片挂载位置和导航目标，不在面板内另建表单。两种入口均使用同一 scope；`/settings` 只读，保存失败也不改走旧 PUT。
 
 ### 11.5 第 3/6 步：宿主接线和只读边界
 
@@ -324,19 +324,19 @@ PanelState
 ### 11.6 第 4/6 步：浏览器设置卡
 
 - `SettingsCard` 接收可选的 `settingsScope`，挂载后绑定 `NS`，订阅读取三层快照，卸载时退订。未提供服务、绑定失败或 namespace 不可用时提示回退，不请求旧写接口。没有有效版本或持久化写权限时只读。
-- 卡片与面板共用 `SettingsForm`；字段定义、校验与宿主共用，不在浏览器引入宿主配置解析器。恢复时用 `base` 预览，缺少该值则阻止提交；清空输入不是恢复。只有从非 `write` 进入有效 `write` 才需再次确认，恢复同样适用。
+- 两种插槽共用 `SettingsCard` 和 `SettingsForm`；字段定义、校验与宿主共用，不在浏览器引入宿主配置解析器。恢复时用 `base` 预览，缺少该值则阻止提交；清空输入不是恢复。只有从非 `write` 进入有效 `write` 才需再次确认，恢复同样适用。
 - 首次编辑固定草稿版本。单项提交前核对最新版本，调用 `scope.set` / `scope.unset`，宿主队列负责写入时的版本检查；混合修改用 `scope.mutate(ops, revision)` 原子提交，缺批量能力时提示分开编辑，不拆成多次写入。提交返回后核对新版本和 `user` 中的实际结果，不把正常返回当成已经持久化。冲突保留草稿，点击“刷新并核对”才采用最新版本，不自动重放。
 
 ### 11.7 第 5/6 步：注册、跳转与回退
 
-- `src/client/index.ts` 等待 `settings.plugin.item` 可用后注册 `SettingsCard`，`key` 和 `locale` 均为 `NS`，通过条目 `inject()` 取可选的 `settingsScope`。浏览器模块仍只要求 `slots`，侧栏和浮层的 id、组件和注册顺序不变。
-- 面板“设置”在有绑定服务、插槽登记了本 namespace 且宿主提供 `pluginNavigation.openItem` 时尝试按 `NS` 打开，成功后关闭面板。不跳到通用插件列表。缺能力、返回 `false`、抛错或异步拒绝时留在面板；有 scope 则复用同一 `SettingsCard`，确认与版本检查不变。
-- 无 scope、绑定失败或 namespace 不可用时，面板内仅用 `GET /settings` 展示有效配置和来源，说明只读原因，禁用输入、恢复与保存。读取失败可重试，退出中止请求。浏览器已删除旧 PUT 写入；新卡保存失败不会转去旧接口。
-- 本地仅验证了模拟服务、注册和打包结果。真实宿主是否同时提供该 keyed 插槽、相同的导航目标及可持久化的 scope，须在目标版本逐一核实；导航方法存在不代表已验证卡片落点。
+- `src/client/index.ts` 用 `slots.spec('settings.plugin.item')` 探测声明，不以已注册条目数推断空槽不存在。有声明时沿用 keyed 卡（`key`、`locale` 均为 `NS`）；否则通过 `slots.inject` 等待 `settings.section`，以 `dsh-unified-agent-memory-settings`、顺序 35 注册。沿用“记忆系统”便于老用户按原分类名查找。侧栏和浮层不变。
+- 两种条目都通过 `inject()` 取可选的 `settingsScope`。缺少绑定服务或读取失败时，卡片显示原有不可用提示；没有第二套保存、校验或冲突处理逻辑。
+- 齿轮优先用 `pluginNavigation.openItem(NS)` 定位已登记且有绑定服务的插件卡。不能直达时用 `settingsNavigation.open({ section })` 打开已登记的全局分类：独立卡为 `dsh-unified-agent-memory-settings`，旧插件卡所属分类为 `plugins`。不向宿主传未知分类，避免误开默认页。
+- 只有导航成功才关闭面板。两条路径都不可用、返回 `false`、抛错或异步拒绝时，在面板顶栏提示失败，可重试或手动进入全局设置。真实宿主的落点与可写能力仍需分别复验。
 
 ### 11.8 第 6a/6 步：全仓静态核对
 
-- **注册**：源码和现有 `lib` 产物均无 `settings.section` 注册。测试中仅 `test/client-panel.test.ts` 和 `test/web-ui-contract.test.mjs` 反向断言旧插槽不存在。本篇、`docs/superpowers/` 下的历史计划与设计、`HANDOFF.md` 中的旧插槽和旧分区 id 仅用于记录迁移前后差异。
+- **注册**：`test/client-settings.test.ts` 与产物契约 `test/web-ui-contract.test.mjs` 分别覆盖两种宿主，每次只注册一张卡；`test/client-panel.test.ts` 检查齿轮失败提示和重试成功后的关闭行为。第 11.1 节为迁移前记录，不恢复面板内表单。
 - **标识**：`src/settings-fields.ts` 定义的 `NS` 与 `cordis.patch.yml` 的 entry id 同为 `dsh-unified-agent-memory`。宿主安装、卡片 `key` / `locale`、scope 绑定和面板跳转共用该值；浮层 id 的 `-sheet` 后缀不属于 namespace。
 - **写入**：设置只经该 namespace 的 `scope.set`、`scope.unset` 或 `scope.mutate` 提交。浏览器无 PUT 回退；宿主只有一处设置路由，PUT 通过安全检查后返回 `405`（`Allow: GET, HEAD`）并结束。旧的 `parseSettingsBody`、`applySettingsPatch` 仅保留定义和测试，不接入路由。
 
@@ -344,11 +344,11 @@ PanelState
 
 使用隔离 profile 和可丢弃的测试库。记录宿主版本、原始覆盖和有效值，保留脱敏截图及核对结果；结束后恢复原配置。以下各项均不能用模拟服务或同进程回读代替。
 
-- [ ] **插件页卡出现**：插件设置页只出现一张记忆设置卡，11 项与第 11.2 节一致，无旧全局分区。面板“设置”直接定位该卡并关闭浮层，不只打开插件列表。
+- [ ] **设置卡出现**：有 keyed 槽时仅在插件页显示一张卡，否则仅在全局设置 → 记忆系统显示一张卡。核对 11 项与第 11.2 节一致，齿轮打开对应位置并关闭浮层。
 - [ ] **保存落盘**：将 `recallLimit` 改为不同的合法值并保存。检查该 profile 的磁盘配置，只有目标插件的预期字段改变；核对卡片和 `GET /settings` 的有效值、来源及覆盖标记。另用过期版本提交，确认提示冲突且不覆盖较新的值。
 - [ ] **重载生效**：重载插件或重启 DSH，重新打开卡片并独立回读。开启召回，用足量匹配数据验证实际召回条数上限随设置改变，不能只看保存提示。
 - [ ] **恢复默认**：选择“恢复自动值”，核对 `base` 预览，保存后确认磁盘中删除该覆盖而非写入空值或固定默认值。重载后值和来源应符合环境、profile 或默认回退规则。直接修改或恢复导致从非 `write` 进入 `write` 时，均须再次确认才可提交。
-- [ ] **旧宿主回退**：无卡槽或导航失败时留在面板；有可写 scope 时复用同一卡，无可用 scope 时仅 GET 展示且禁止编辑、恢复、保存。让宿主拒绝一次保存，确认不会改发 PUT；直接对旧接口发起符合安全检查的 PUT 应返回 `405` 且配置不变。
+- [ ] **导航回退**：插件卡不能直达时打开相应全局分类；全局导航也失败时面板不关闭，顶栏有提示，齿轮可重试。让宿主拒绝一次保存，确认不会改发 PUT；直接对旧接口发起符合安全检查的 PUT 应返回 `405` 且配置不变。
 
 ## 12. redo2 主面板
 
@@ -419,7 +419,7 @@ PanelState
 
 1. **KPI**：记忆、向量、待晋升、累计访问和类型数。前三项优先用状态快照，缺值分别回退到统计的 `totals.memories`、`totals.vectors`、`totals.inbox`；累计访问取 `totals.accesses`，类型数取 `types.length`。
 2. **增长趋势 → 高频访问项**：默认可见；构成图与访问热力图放在「更多」中，默认折叠。统计区分加载中、无数据和读取失败；失败可就地重试，不遮挡待处理。
-3. **运行与配置**：只读摘要，保留索引、生命周期执行状态和 Agent 前缀来源等运行事实。这里不重复版本、库数字或整张设置表单；编辑从头部「设置」进入，沿用第 11 节的插件卡跳转和面板内回退。
+3. **运行与配置**：只读摘要，保留索引、生命周期执行状态和 Agent 前缀来源等运行事实。这里不重复版本、库数字或整张设置表单；编辑从头部「设置」进入，沿用第 11 节的插件卡跳转和全局分类回退。
 
 #### 全面板规则
 
@@ -444,7 +444,7 @@ PanelState
 | 搜索 → 常驻框 | 空框聚焦不切换，输入非空白内容后查找独占主体。回车提交，保留 `hybrid`、命中高亮和按需展开的只读正文、路径。 | 区分零命中、查询失败和正文不可读。清空或 `Esc` 回到两段工作台；迟到响应不恢复旧结果。 | `search-mode.ts`、`Console.tsx` 的 `SearchBar`、`SearchResults`、`SearchHits` |
 | 健康 → 空状态 + findings | 冲突与体检都成功且为空、基础检查正常且无处理中任务时才报健康。否则按严重度混排问题卡和冲突卡，冲突汇总不重复计数。可重新体检、复制任务包、确认交给 Agent、查看进度和复查。 | 加载、未配置或读取失败不报健康；详细体检不可用时保留基础检查和已读冲突。复制不发送，发送不算修复。 | `pending-queue.ts` 的 `pendingQueue`、`Console.tsx` 的 `FindingActions`、`RepairStatus` |
 | 统计 → 库 | 记忆、向量、待晋升、累计访问、类型数 → 增长趋势 → 高频访问项；「更多」默认折叠构成和访问热力图。其后是只读「运行与配置」。 | 状态与统计独立降级，未知值显示 `—`。统计失败可在库内重试，不阻断裁决或隐藏已知运行事实。 | `library-model.ts` 的 `libraryModel`、`Console.tsx` 的 `LibrarySection`、`Figures.tsx` |
-| 设置 → 插件卡 + 回退表单 | 点击头部「设置」，优先定位本插件卡；支持查看有效值、覆盖来源、修改和恢复。进入有效 `write` 前仍需确认。 | 无法定位或跳转失败时在面板内复用同一张卡；有可用 scope 仍经同一 namespace 写入，无可用绑定则只读，不回退到旧写接口。 | `Panel.tsx` 的 `showSettings`、`MemorySettingsSection`、`settings-host.ts`、`SettingsCard.tsx`；宿主待验项见第 11.9 节 |
+| 设置 → 插件卡或全局分类 | 点击头部「设置」，优先定位本插件卡；支持查看有效值、覆盖来源、修改和恢复。进入有效 `write` 前仍需确认。 | 不能直达时转到全局对应分类；仍失败则留在面板并提示，不回退到旧写接口。 | `Panel.tsx` 的 `showSettings`、`settings-host.ts`、`SettingsCard.tsx`；宿主待验项见第 11.9 节 |
 
 回归入口（`test/`）：`client-pending-section.test.ts`、`client-search-panel.test.ts`、`client-pending-queue.test.ts`、`client-library-section.test.ts`、`client-panel.test.ts` 和 `client-settings-card.test.ts`。`client-console.test.ts` 防止旧导航、摘要和指标模型回流；`client-store.test.ts` 检查冲突、统计和体检读取的卸载保护。
 
@@ -460,5 +460,5 @@ PanelState
 - [ ] **查找与返回**：空框聚焦或纯空白仍是工作台；输入非空白即独占主体，回车才查询。截取未提交、`hybrid` 查询、高亮命中、只读正文与路径，区分零命中、查询失败和正文不可读。清空恢复两段，迟到结果不回填；`Esc` 每次只处理一层：取消确认、退出查找、关闭浮层。
 - [ ] **库与图表**：对照测试库核实记忆、向量、待晋升、累计访问、类型数。截取增长趋势、高频访问项和「更多」默认折叠及展开后的构成、访问热力图。末尾「运行与配置」只读，不复报版本号或库总量；空数据不画虚假峰值。
 - [ ] **局部失败与恢复**：核对加载、未配置和读取失败不误报健康，未知值为 `—` 而非零。冲突和统计分别原位重试，失败不遮住另一段；体检不可用保留基础检查，状态与统计任一路失败仍展示另一路的有效数据。
-- [ ] **设置入口**：从头部定位本插件卡并关闭浮层；导航不可用时留在面板，无可用绑定只读。按第 11.9 节另存五项证据，不能只截插件列表或保存提示。
+- [ ] **设置入口**：从头部定位本插件卡或对应全局分类并关闭浮层；导航均不可用时留在面板并提示。按第 11.9 节另存五项证据，不能只截插件列表或保存提示。
 - [ ] **主题、窄窗与键盘**：深浅主题分别检查 380px 单列和更窄窗口，覆盖长版本、长标题、图例及确认框。滚动到底仍可操作，无横向截断；焦点可见，查找、开合和进度不只靠颜色区分，宿主快捷键不抢焦点。

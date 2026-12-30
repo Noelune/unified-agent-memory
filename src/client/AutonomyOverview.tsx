@@ -22,7 +22,7 @@ const REASONS: Record<string, string> = {
   invalid_duration: '时长无效', inventory_time_unverified: '库存时间未确认',
   inventory_metadata_unverified: '库存定义或版本未确认', incomparable_inventory: '四类不可比',
   active_count_unavailable: '未读到活跃行数', active_count_unverified: '缺少索引计数',
-  unavailable: '索引不可用', incomplete: '索引不全', coverage_unknown: '索引覆盖未知',
+  unavailable: '索引不可用', incomplete: '索引不全', coverage_unknown: '索引覆盖未确认',
   verification_unknown: '索引尚未核验', verification_expired: '索引核验已过期', invalid_time: '核验时间无效',
   queue_state_unavailable: '队列状态未确认', queue_times_unavailable: '缺少队列时间',
   no_attributed_recall_window: '暂无本库召回窗口', recall_recording_disabled: '召回记录未开启',
@@ -38,24 +38,29 @@ const REASONS: Record<string, string> = {
   no_incident_history: '缺少异常历史', no_linked_receipt: '等关联处置回执',
 }
 
-function withReason(data: AutonomySnapshot, path: string, label = '未知', fallback = '') {
+const UNREPORTED = `未知（${REASONS.not_reported}）`
+const READ_FAILED = `未知（${REASONS.read_failed}）`
+const HEARTBEAT_EXPIRED = '未知（运行心跳已过期）'
+
+function withReason(data: AutonomySnapshot, path: string, label = '未知', fallback = label.endsWith('未知') ? REASONS.not_reported : '') {
   const code = data.unknown?.[path] ?? data.unknown?.[path.split('.')[0]]
   const reason = !code ? fallback : Object.hasOwn(REASONS, code) ? REASONS[code] : '暂无可核验记录'
   return reason ? `${label}（${reason}）` : label
 }
 
 function display(value: Value): string {
-  if (value === null) return '未知'
+  if (value === null) return UNREPORTED
   if (typeof value === 'boolean') return value ? '是' : '否'
   return String(value)
 }
 
-function stateLabel(state: string | null): string {
+function stateLabel(data: AutonomySnapshot): string {
+  const { state } = data.system
   switch (state) {
     case 'idle': return '空闲'
     case 'ready': return '就绪'
     case 'running': return '运行中'
-    case 'stale': return '上次已知／当前未知'
+    case 'stale': return `上次已知／当前${HEARTBEAT_EXPIRED}`
     case 'failed': return '补跑失败'
     case 'timeout': return '补跑超时'
     case 'busy': return '忙碌'
@@ -66,7 +71,7 @@ function stateLabel(state: string | null): string {
     case 'error': return '异常'
     case 'disabled': return '已停用'
     case 'unconfigured': return '未配置'
-    default: return display(state)
+    default: return state ?? withReason(data, 'system.state')
   }
 }
 
@@ -112,17 +117,17 @@ function clock(value: string | number | null, includeDate = false): string | nul
   return `${year}${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${time}`
 }
 
-function timestamp(value: string | null | undefined, missing = '未知') {
+function timestamp(value: string | null | undefined, missing = UNREPORTED) {
   if (value == null) return missing
   const label = clock(value, true)
-  return label ? h('time', { dateTime: value, title: value }, label) : missing
+  return label ? h('time', { dateTime: value, title: value }, label) : '未知（时间无效）'
 }
 
 export function syncLabel(read: AutonomyRead): string {
   const generated = clock(read.data.generatedAt)
   if (generated) return `上次同步 ${generated}`
   const received = clock(read.receivedAt)
-  return received ? `${received} 读到` : '同步时间未知'
+  return received ? `${received} 读到` : withReason(read.data, 'generatedAt', '同步时间未知', read.error ? REASONS.read_failed : '尚未读到快照')
 }
 
 function facts(values: Facts) {
@@ -254,7 +259,7 @@ function healthBlock(data: AutonomySnapshot, stale: boolean) {
     !composition && known.length > 0 ? h('p', { className: 'dsh-memory-chart-note' },
       total === 0 ? '四类存量均为 0，暂无可比较的记忆。'
       : known.length === rows.length ? withReason(data, 'health.comparable', '各类独立计数，不合计、不计算占比')
-      : '部分分类计数未知，无法计算有效占比。') : null,
+      : withReason(data, 'health.inventory', '部分分类计数未知') + '，无法计算有效占比。') : null,
     !composition ? independentCounts(data, [
       { label: '索引活跃行', value: health.effective, path: 'health.effective' },
     ], '索引活跃行独立计数', '行') : null,
@@ -383,17 +388,17 @@ function ActivityReason({ reason }: { reason: string }) {
 }
 
 function quietActivitySummary(read: AutonomyRead, feed: ReturnType<typeof activityFeed>) {
-  return read.stale ? '活动同步中断，最近变化未知'
+  return read.stale ? '最近变化未知（活动同步中断）'
     : feed.missingChanges ? '最近变化明细暂不可读'
     : feed.completeDay ? '近 24 小时没有记录到变化'
     : feed.observedSince !== null ? `仅从 ${clock(feed.observedSince)} 开始观测，未记录变化`
-    : '当前范围未记录变化，仅限本页，近 24 小时覆盖未知'
+    : withReason(read.data, 'activityCoveredSince', '当前范围未记录变化，仅限本页，近 24 小时覆盖未知', REASONS.continuous_range_unavailable)
 }
 
 function quietActivity(read: AutonomyRead, feed: ReturnType<typeof activityFeed>) {
   const { lastCheckAt, lastCheckResult } = read.data.system
   const last = feed.lastChangeAt === null ? null : new Date(feed.lastChangeAt)
-  const date = last ? `${last.getFullYear()}-${pad(last.getMonth() + 1)}-${pad(last.getDate())}` : '未知'
+  const date = last ? `${last.getFullYear()}-${pad(last.getMonth() + 1)}-${pad(last.getDate())}` : withReason(read.data, 'lastChangeAt')
   const check = clock(lastCheckAt)
   return h('div', { className: 'dsh-memory-quiet' },
     h('strong', null, quietActivitySummary(read, feed)),
@@ -425,12 +430,12 @@ function activityKindLabel(kind: string | null): string {
     case 'repair': return '修复'
     case 'recovery':
     case 'recover': return '恢复'
-    default: return kind ?? '类型未知'
+    default: return kind ?? `类型${UNREPORTED}`
   }
 }
 
 function batchCount(count: number | null, decisions: boolean) {
-  const label = count === null && decisions ? '裁决项数未知' : count !== null && count > 1 ? `同批 ${count} 项` : null
+  const label = count === null && decisions ? '裁决项数未知（组内计数未核验）' : count !== null && count > 1 ? `同批 ${count} 项` : null
   return label ? h('span', { className: 'dsh-memory-event-batch' }, label) : null
 }
 
@@ -559,7 +564,7 @@ export function ActivityPage({ read }: { read: AutonomyRead }) {
   )
 }
 
-function verdictChip(verdict: string | null, fallback = '未知') {
+function verdictChip(verdict: string | null, fallback: string) {
   const verified = verdict === '已修复，复查通过'
   const className = verified ? 'dsh-memory-chip dsh-memory-chip-brand'
     : verdict === '处置失败' ? 'dsh-memory-chip dsh-memory-chip-error'
@@ -574,9 +579,9 @@ function verdictChip(verdict: string | null, fallback = '未知') {
 function anomalyList(data: AutonomySnapshot, anomalies: AutonomyAnomaly[]) {
   return h('ul', { className: 'dsh-memory-anomalies' },
     ...anomalies.map((entry, index) => h('li', { key: entry.incidentId ?? `${index}:${entry.code ?? ''}` },
-      h('strong', null, '异常码：' + display(entry.code)),
+      h('strong', null, '异常码：' + (entry.code ?? withReason(data, 'anomalies[].code'))),
       facts({
-        影响: entry.impact, 开始时间: timestamp(entry.since, withReason(data, 'anomalies[].since')),
+        影响: entry.impact ?? withReason(data, 'anomalies[].impact'), 开始时间: timestamp(entry.since, withReason(data, 'anomalies[].since')),
         自动处置: entry.action ?? withReason(data, 'anomalies[].action', '未记录处置'),
         复查结论: verdictChip(entry.verdict, withReason(data, 'anomalies[].verdict')),
         检查范围: entry.scope ?? withReason(data, 'anomalies'),
@@ -597,7 +602,7 @@ export function recovery(read: AutonomyRead) {
         h('span', { className: 'dsh-memory-disclosure-copy' },
           h('strong', null, h(MemoryIcon, { name: 'repair' }), '异常与自愈'),
           h('span', { className: 'dsh-memory-anomaly-lead' },
-            (first.impact ?? '影响未知') + ' · ',
+            (first.impact ?? withReason(read.data, 'anomalies[].impact', '影响未知')) + ' · ',
             verdictChip(first.verdict, since ? `始于 ${since}` : withReason(read.data, 'anomalies[].verdict', '复查结论未知')),
           ),
         ),
@@ -609,8 +614,8 @@ export function recovery(read: AutonomyRead) {
       anomalies === null
         ? h('span', null, withReason(read.data, 'anomalies', '异常记录暂不可读，无法判断是否发生异常或自愈'))
         : h('span', null, `${scope}未记录异常，暂无自愈过程可展示。`),
-      sameCheck ? h('span', null, `上次检查（${clock(system.lastCheckAt) ?? '时间未知'}）：${system.lastCheckResult ?? '结论未知'}`) : null,
-      sameCheck ? h('span', null, '运行原因：' + (system.reason ?? '未知')) : null,
+      sameCheck ? h('span', null, `上次检查（${clock(system.lastCheckAt) ?? withReason(read.data, 'system.lastCheckAt', '时间未知')}）：${system.lastCheckResult ?? withReason(read.data, 'system.lastCheckResult', '结论未知')}`) : null,
+      sameCheck ? h('span', null, '运行原因：' + (system.reason ?? withReason(read.data, 'system.reason'))) : null,
     ),
   )
 }
@@ -625,10 +630,11 @@ export function RuntimePage({ read }: { read: AutonomyRead }) {
   if (read.source === 'mock') return pageState(read.error ? '运行快照暂不可读，无法判断异常与自愈情况。' : '正在读取运行快照…')
   const { generatedAt, batchId, lastChangeAt, system } = read.data
   const feed = activityFeed(read)
-  const expired = read.stale || system.state === 'stale'
+  const expired = read.stale ? READ_FAILED : system.state === 'stale' ? HEARTBEAT_EXPIRED : null
+  const coverage = system.coverage ?? '仅覆盖已接入来源／全局覆盖未知'
   const plugin = system.runtimeSource === 'plugin'
   return h('div', { className: 'dsh-memory-runtime-page' },
-    read.stale ? pageState('读取失败，以下为上次快照，当前运行状态未知。') : null,
+    read.stale ? pageState(`当前运行状态${READ_FAILED}，以下为上次快照。`) : null,
     recovery(read),
     h('details', { className: 'dsh-memory-evidence', open: true },
       h('summary', { className: 'dsh-memory-disclosure' },
@@ -636,25 +642,28 @@ export function RuntimePage({ read }: { read: AutonomyRead }) {
         h(MemoryIcon, { name: 'chevron' }),
       ),
       runtimeGroup('运行状态', {
-        状态: stateLabel(expired ? 'stale' : system.state), 模式: modeLabel(system.mode),
-        当前动作: expired ? null : actionLabel(system.doing), 原因: system.reason ?? withReason(read.data, 'system'),
+        状态: expired ? `上次已知／当前${expired}` : stateLabel(read.data),
+        模式: modeLabel(system.mode ?? withReason(read.data, 'system.mode')),
+        当前动作: expired ?? actionLabel(system.doing ?? withReason(read.data, 'system.doing')),
+        原因: system.reason ?? withReason(read.data, 'system.reason'),
         ...(system.configuredMode ? { 配置模式: modeLabel(system.configuredMode) } : {}),
-        ...(plugin ? { 运行来源: '插件进程', 上次心跳: timestamp(system.heartbeatAt) } : {}),
+        ...(plugin ? { 运行来源: '插件进程', 上次心跳: timestamp(system.heartbeatAt, withReason(read.data, 'system.heartbeatAt')) } : {}),
       }),
       runtimeGroup('检查与调度', {
         上次检查: timestamp(system.lastCheckAt, withReason(read.data, 'system.lastCheckAt')),
         检查结论: system.lastCheckResult ?? withReason(read.data, 'system.lastCheckResult'),
-        下次到期: expired ? null : timestamp(system.nextDueAt),
-        ...(plugin ? { 重试任务最早到期: expired ? null : timestamp(system.taskDueAt) } : {}),
+        下次到期: expired ?? timestamp(system.nextDueAt, withReason(read.data, 'system.nextDueAt')),
+        ...(plugin ? { 重试任务最早到期: expired ?? timestamp(system.taskDueAt, withReason(read.data, 'system.taskDueAt')) } : {}),
       }),
       runtimeGroup('观测范围', {
-        对账覆盖: read.stale ? '全局覆盖未知' : system.coverage ?? withReason(read.data, 'system.coverage', '仅覆盖已接入来源／全局覆盖未知'),
+        对账覆盖: read.stale ? `全局覆盖${READ_FAILED}` : typeof coverage === 'string' && coverage.endsWith('未知')
+          ? withReason(read.data, 'system.coverage', coverage, REASONS.capture_coverage_unknown) : coverage,
         活动覆盖起点: timestamp(feed.coveredSince, withReason(read.data, 'activityCoveredSince')),
         最后变化时间: feed.lastChangeAt === null ? withReason(read.data, 'lastChangeAt') : timestamp(lastChangeAt),
       }),
       h('footer', { className: 'dsh-memory-note' },
         h('div', null, '快照生成：', timestamp(generatedAt, withReason(read.data, 'generatedAt'))),
-        h('div', null, '上次读到：' + (clock(read.receivedAt, true) ?? '未知')),
+        h('div', null, '上次读到：' + (clock(read.receivedAt, true) ?? (read.receivedAt === null ? '未知（尚未读到快照）' : '未知（时间无效）'))),
         h('div', null, '批次：' + (batchId ?? withReason(read.data, 'batchId'))),
       ),
     ),
@@ -665,12 +674,13 @@ function effectiveDial(read: AutonomyRead) {
   const { health } = read.data
   const { total, known, rows } = healthDistribution(health)
   if (read.source !== 'live' || total === null || total === 0) {
-    const limit = health.metadataVerified === false ? withReason(read.data, 'health.inventory', '口径未核验')
-      : known.length < rows.length ? '分类计数不全' : withReason(read.data, 'health.comparable', '暂不可比')
+    const limit = read.source !== 'live' ? READ_FAILED
+      : health.metadataVerified === false ? withReason(read.data, 'health.inventory', '未知', '口径未核验')
+      : known.length < rows.length ? '未知（分类计数不全）' : withReason(read.data, 'health.comparable', '未知', '暂不可比')
     return h('div', { className: 'dsh-memory-share-note' },
       h('span', null, '有效记忆占比'),
-      h('strong', null, total === 0 ? '不适用' : '未知'),
-      read.source === 'live' ? h('span', null, total === 0 ? '四类存量均为 0' : limit) : null,
+      h('strong', null, total === 0 ? '不适用' : limit),
+      total === 0 ? h('span', null, '四类存量均为 0') : null,
     )
   }
   const effective = health.effectiveFacts!
@@ -689,7 +699,7 @@ function effectiveDial(read: AutonomyRead) {
 
 function feedbackBar(read: AutonomyRead) {
   const live = read.source === 'live'
-  const { share, label } = live ? feedbackMetric(read.data) : { share: null, label: '未知' }
+  const { share, label } = live ? feedbackMetric(read.data) : { share: null, label: READ_FAILED }
   const counts = live && share === null ? recallRows(read.data.recall, share).filter(row => row.value !== null) : []
   return h('div', { className: 'dsh-memory-feedback' },
     h('span', null, '反馈覆盖率'),
@@ -705,13 +715,14 @@ function feedbackBar(read: AutonomyRead) {
 function now(read: AutonomyRead) {
   const { state, doing, reason, lastDoing } = read.data.system
   const unavailable = read.source === 'mock' && Boolean(read.error)
-  const status = read.stale ? '数据可能已过期' : unavailable ? '自治快照暂不可读' : stateLabel(state)
+  const status = read.stale ? '数据可能已过期' : unavailable ? '自治快照暂不可读' : stateLabel(read.data)
   const explanation = read.stale ? '读取失败，以下为上次读到的快照。'
-    : unavailable ? '原因未知，以下为占位数据。' : reason ?? withReason(read.data, 'system', '原因未知')
+    : unavailable ? `原因${READ_FAILED}，以下为占位数据。` : reason ?? withReason(read.data, 'system.reason', '原因未知')
   const actionLine = h('div', { className: 'dsh-memory-now-action' },
-    read.stale ? '上次状态：' + stateLabel(state)
-      : state === 'stale' ? '上次动作：' + (lastDoing === 'catchup' ? '补跑' : actionLabel(lastDoing ?? null))
-        : doing === null ? '当前动作未知' : actionLabel(doing))
+    read.stale ? '上次状态：' + stateLabel(read.data)
+      : state === 'stale' ? '上次动作：' + (lastDoing === 'catchup' ? '补跑' : actionLabel(lastDoing ?? withReason(read.data, 'system.lastDoing')))
+      : unavailable ? `当前动作${READ_FAILED}`
+      : doing === null ? withReason(read.data, 'system.doing', '当前动作未知') : actionLabel(doing))
   const reasonLine = h('div', { className: 'dsh-memory-reason' }, explanation)
   return h('section', {
     className: 'dsh-memory-now', 'aria-label': '现在', 'data-stale': read.stale, 'data-unavailable': unavailable,

@@ -17,6 +17,7 @@ import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
 import * as deps from '../src/deps.ts'
+import { clearBridgeContext, setBridgeContext } from '../src/client/agent-bridge.ts'
 import { ActivityPage, AutonomyOverview, LibraryPage, RuntimePage } from '../src/client/AutonomyOverview.tsx'
 import { Console, SearchSurface } from '../src/client/Console.tsx'
 import { MemoryPanel } from '../src/client/Panel.tsx'
@@ -229,10 +230,6 @@ describe('client panel rebuild', () => {
     const entry = read('src/client/index.ts')
     expect(entry).toContain("'shell.overlay'")
     expect(entry).toContain("'sidebar.footer.action'")
-    expect(entry).not.toContain("'settings.section'")
-    expect(entry).toContain('key: NS')
-    expect(entry).toContain('locale: NS')
-    expect(entry).toContain('settingsScope: settingsScopeOf(ctx)')
     // The overlay layer is click-through, so the sheet's own cell must opt back
     // into pointer events or every click falls through to the app underneath.
     const css = read('src/client/styles.ts')
@@ -259,7 +256,7 @@ describe('main panel header', () => {
     const body = panelBody(panel)
     const page = activePagePanel(panel)
     expect(header?.props.className).toBe('dsh-memory-head')
-    expect(textContent(header)).toBe('记忆观测同步时间未知查找设置总览活动库异常与运行')
+    expect(textContent(header)).toBe('记忆观测同步时间未知（尚未读到快照）查找设置总览活动库异常与运行')
     expect(body[0]).toMatchObject({ type: SearchSurface })
     expect(childrenOf(page)[0]).toMatchObject({ type: Console, props: { autonomy } })
     expect(children.some(child => child.type === 'dialog')).toBe(false)
@@ -267,13 +264,40 @@ describe('main panel header', () => {
 })
 
 describe('panel action states', () => {
-  it('keeps settings in the plugin settings page and exposes only its panel entry point', () => {
+  afterEach(() => {
+    clearBridgeContext()
+    vi.restoreAllMocks()
+    resetStateMock()
+  })
+
+  it('keeps the settings form out of the panel', () => {
     const panel = read('src/client/Panel.tsx')
-    expect(panel).toContain('await openPluginSettings()')
-    expect(panel).toContain('if (await openPluginSettings()) setOpen(false)')
     expect(panel).not.toContain('SettingsCard')
     expect(panel).not.toContain('SettingsForm')
     expect(panel).not.toContain('setSettingsView')
+  })
+
+  it('shows a failed gear action and closes only after retry opens the memory section', async () => {
+    installStateHarness()
+    const { autonomy } = createPanelState()
+    const setOpen = vi.spyOn(store, 'setOpen').mockImplementation(() => {})
+    const open = vi.fn().mockResolvedValueOnce(false)
+    const section = 'dsh-unified-agent-memory-settings'
+    const entries = (name: string) => name === 'settings.section' ? [{ options: { id: section } }] : []
+    setBridgeContext({ slots: { entries }, settingsNavigation: { open } })
+    const header = () => elementsOf(renderPanel(autonomy)).find(node => node.type === 'header')
+    const clickGear = () => {
+      const actions = elementsOf(header()).find(node => node.props.className === 'dsh-memory-head-actions')
+      const gear = elementsOf(actions).find(node => node.props.icon === 'settings')
+      return (gear?.props.onClick as () => Promise<void>)()
+    }
+    await clickGear()
+    expect(setOpen).not.toHaveBeenCalled()
+    expect(textContent(elementsOf(header()).find(node => node.props.role === 'alert'))).toContain('无法打开记忆系统设置')
+    await clickGear()
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(open).toHaveBeenLastCalledWith({ section })
+    expect(setOpen).toHaveBeenCalledExactlyOnceWith(false)
   })
 })
 
