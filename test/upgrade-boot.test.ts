@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   _resetUpgradeForTesting,
+  deployScriptPath,
   getUpgradeReport,
   reconcile,
   startUpgradeReconcile,
@@ -97,6 +98,15 @@ function copyTemplate(from: string, to: string): void {
     }
   }
 }
+
+describe('deploy script resolution', () => {
+  it('ships beside the installed package, not beside an arbitrary corePath', () => {
+    const script = deployScriptPath()
+    expect(script.replace(/\\/g, '/')).toContain('/setup/deploy.py')
+    expect(script.startsWith(join(import.meta.dirname, '..'))).toBe(true)
+    expect(script.startsWith(core)).toBe(false)
+  })
+})
 
 describe('the boot pass never reports before it has planned', () => {
   it('is null on a fresh process', () => {

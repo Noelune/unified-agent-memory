@@ -132,9 +132,13 @@ function currentVersion(): string {
   return versionCache
 }
 
-/** `deploy.py`, run with the configured interpreter. */
+/** The deploy script always ships with the installed plugin package. */
+export function deployScriptPath(): string {
+  return join(INSTALL_ROOT, 'setup', 'deploy.py')
+}
+
 function deployRunner(cfg: PluginConfig) {
-  const script = join(cfg.corePath, '..', 'setup', 'deploy.py')
+  const script = deployScriptPath()
   return async function apply(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
       execFile(

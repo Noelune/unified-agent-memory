@@ -188,6 +188,32 @@ describe('DSH 0.4.1 configForms adapter', () => {
   })
 })
 
+describe('configForms runtime overlay (DSH 0.4.1)', () => {
+  it('merges the plugin resolved config into host values and source labels', async () => {
+    const snapshot = {
+      status: 'ready' as const, writable: true, revision: 3,
+      value: { recall: 'auto', recallLimit: 5 },
+      base: { recall: 'auto', recallLimit: 5 },
+      user: {},
+    }
+    const mutate = vi.fn().mockResolvedValue(true)
+    const subscribe = vi.fn(() => () => {})
+    const configForms = { get: vi.fn(() => ({ getSnapshot: () => snapshot, subscribe, mutate })) }
+    setBridgeContext({ configForms })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true, fields: [
+      { key: 'recall', value: 'off', fallback: 'auto', source: '环境变量' },
+      { key: 'recallLimit', value: 7, fallback: 5, source: '自动值' },
+    ] })))
+    const scope = settingsScopeOf()!.bind({ namespace: NS })
+    await vi.waitFor(() => expect(scope.getSnapshot().value).toMatchObject({ recall: 'off', recallLimit: 7 }))
+    expect(scope.getSnapshot().sources).toEqual({
+      revision: 3,
+      fields: { recall: '环境变量', recallLimit: '自动值' },
+    })
+    expect(scope.getSnapshot().base).toMatchObject({ recall: 'auto', recallLimit: 5 })
+  })
+})
+
 describe('host-normalised restore (DSH 0.4.1)', () => {
   it('accepts an unset that the host rewrites as a set of the inherited value', async () => {
     const base = { recallLimit: 5 }

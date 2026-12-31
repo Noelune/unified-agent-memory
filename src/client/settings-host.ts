@@ -38,12 +38,43 @@ interface ConfigFormsLike {
 
 type ValueMap = Partial<Record<SettingsKey, SettingsValue>>
 const configScopeBinders = new WeakMap<object, SettingsScopeBinderLike>()
+interface RuntimeLayer {
+  values: ValueMap
+  fallbacks: ValueMap
+  sources: Partial<Record<SettingsKey, string>>
+}
+const runtimeLayers = new WeakMap<object, RuntimeLayer>()
+const runtimeListeners = new WeakMap<object, Set<() => void>>()
+
+/** Fetch the plugin's own resolved config so the card shows effective values. */
+async function loadRuntimeLayer(forms: ConfigFormsLike): Promise<void> {
+  if (typeof fetch !== 'function') return
+  try {
+    const response = await fetch('/api/dsh-unified-agent-memory/settings', { cache: 'no-store' })
+    if (!response.ok) return
+    const body = await response.json() as { ok?: boolean; fields?: Array<{
+      key?: string; value?: unknown; fallback?: unknown; source?: string }> } | null
+    if (!body || body.ok !== true || !Array.isArray(body.fields)) return
+    const layer: RuntimeLayer = { values: {}, fallbacks: {}, sources: {} }
+    for (const field of body.fields) {
+      if (typeof field.key !== 'string' || !field.key) continue
+      const key = field.key as SettingsKey
+      if (field.value !== undefined) layer.values[key] = field.value as SettingsValue
+      if (field.fallback !== undefined) layer.fallbacks[key] = field.fallback as SettingsValue
+      if (typeof field.source === 'string' && field.source) layer.sources[key] = field.source
+    }
+    runtimeLayers.set(forms, layer)
+    runtimeListeners.get(forms)?.forEach(listener => listener())
+  } catch {
+    // The host route is a read-only convenience; configForms still works.
+  }
+}
 
 function valueMap(raw: unknown): ValueMap | undefined {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as ValueMap : undefined
 }
 
-function fromConfigForm(form: ConfigFormLike): SettingsScopeLike {
+function fromConfigForm(form: ConfigFormLike, forms: ConfigFormsLike): SettingsScopeLike {
   async function write(ops: readonly SettingsOp[], revision: number): Promise<void> {
     if (!await form.mutate(ops, revision)) throw new Error('settings write refused')
   }
@@ -53,26 +84,45 @@ function fromConfigForm(form: ConfigFormLike): SettingsScopeLike {
       const value = valueMap(snapshot.value)
       const base = valueMap(snapshot.base)
       const user = valueMap(snapshot.user)
+      const runtime = runtimeLayers.get(forms)
+      const runtimeValue = value && runtime
+        ? Object.fromEntries(Object.entries(value).map(([key, current]) => [key,
+          Object.hasOwn(runtime.values, key) ? runtime.values[key as SettingsKey] : current])) as ValueMap
+        : value
+      const runtimeBase = base && runtime
+        ? Object.fromEntries(Object.entries(base).map(([key, current]) => [key,
+          Object.hasOwn(runtime.fallbacks, key) ? runtime.fallbacks[key as SettingsKey] : current])) as ValueMap
+        : base
       const sources: ScopeSnapshot['sources'] = value && typeof snapshot.revision === 'number'
         ? {
           revision: snapshot.revision,
           fields: Object.fromEntries(Object.keys(value).map((key) => [
             key as SettingsKey,
-            user && Object.hasOwn(user, key) ? '宿主配置' as const : '自动值' as const,
+            user && Object.hasOwn(user, key) ? '宿主配置' as const
+              : runtime?.sources[key as SettingsKey] ?? '自动值' as const,
           ])),
         }
-        : undefined
+      : undefined
       return {
         status: snapshot.status,
-        value,
-        base,
+        value: runtimeValue,
+        base: runtimeBase,
         user,
         revision: snapshot.revision,
         writable: snapshot.writable,
         ...(sources ? { sources } : {}),
       }
     },
-    subscribe: (listener) => form.subscribe(listener),
+    subscribe(listener) {
+      if (!runtimeListeners.has(forms)) runtimeListeners.set(forms, new Set())
+      runtimeListeners.get(forms)!.add(listener)
+      const unsubscribe = form.subscribe(listener)
+      void loadRuntimeLayer(forms)
+      return () => {
+        runtimeListeners.get(forms)?.delete(listener)
+        unsubscribe()
+      }
+    },
     set: (key, value, revision) => write([{ op: 'set', path: [key], value }], revision),
     unset: (key, revision) => write([{ op: 'unset', path: [key] }], revision),
     mutate: (ops, revision) => write(ops, revision),
@@ -91,7 +141,9 @@ export function settingsScopeOf(ctx?: unknown): SettingsScopeBinderLike | undefi
   if (binder) return binder
   binder = {
     bind() {
-      return fromConfigForm(forms.get(NS))
+      const scope = fromConfigForm(forms.get(NS), forms)
+      void loadRuntimeLayer(forms)
+      return scope
     },
   }
   configScopeBinders.set(forms, binder)
