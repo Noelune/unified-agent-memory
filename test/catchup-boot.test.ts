@@ -473,6 +473,30 @@ describe('startMemoryCatchup', () => {
     }
   })
 
+  it('coalesces scope changes during a pass and runs only the latest scope after it exits', async () => {
+    const config = cfg()
+    let finish!: () => void
+    const scopes: string[] = []
+    const runner = async (current: PluginConfig) => {
+      scopes.push(current.vaultPath)
+      if (scopes.length === 1) await new Promise<void>(resolve => { finish = resolve })
+      return { ok: true, output: current.vaultPath }
+    }
+    startMemoryCatchup(config, runner)
+    await nextTick()
+    for (const vault of ['/middle', '/latest']) {
+      config.vaultPath = vault
+      refreshCatchupScope(config, true)
+      await nextTick()
+      expect(scopes).toEqual(['/tmp/vault'])
+    }
+    finish()
+    await nextTick()
+    await nextTick()
+    expect(scopes).toEqual(['/tmp/vault', '/latest'])
+    expect(catchupState(config).detail).toBe('/latest')
+  })
+
   it('kicks an immediate pass when settings change the catchup scope', async () => {
     vi.useFakeTimers()
     try {

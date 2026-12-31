@@ -204,7 +204,8 @@ def cmd_retry(args: Namespace) -> int:
 
     def body():
         vault = _ready_vault(args)
-        return run_retries(vault, key=args.key)
+        status, data = run_retries(vault, key=args.key)
+        return ("locked" if status == "deferred" else status), data
     return run_verb("retry", body, as_json=args.json, vault_hint=lambda: _vault(args))
 
 

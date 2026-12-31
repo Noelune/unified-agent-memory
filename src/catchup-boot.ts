@@ -69,6 +69,7 @@ let watchdog: ReturnType<typeof setTimeout> | undefined
 let nextWake: number | null = null
 let wake: (() => void) | undefined
 let activePass = false
+let pendingScope = false
 
 type Check = { runId: string; finishedAt: string; result: 'complete' | 'partial' | 'failed'; scope: 'due' | 'patrol' }
 interface Runtime {
@@ -99,6 +100,10 @@ export function refreshCatchupScope(cfg: PluginConfig, immediate = false) {
   lastState = { ran: false, detail: null, at: null, failed: false }
   armWake()
   if (immediate && wake) {
+    if (activePass) {
+      pendingScope = true
+      return
+    }
     if (launch) clearImmediate(launch)
     launch = setImmediate(() => {
       launch = undefined
@@ -198,6 +203,7 @@ export function stopMemoryCatchup(cfg?: PluginConfig): void {
   timer = launch = watchdog = undefined
   wake = undefined
   activePass = false
+  pendingScope = false
   owner = scope = undefined
   runtime = null
   nextWake = null
@@ -327,18 +333,20 @@ export function startMemoryCatchup(cfg: PluginConfig, runner: CatchupRunner = de
     return 'skipped-test-process'
   }
   started = true
+  const finish = (due: string | null) => {
+    if (wake !== tick) return
+    activePass = false
+    if (pendingScope) {
+      pendingScope = false
+      tick()
+    } else if (owner === cfg && scope === scopeOf(cfg)) armWake(due)
+  }
   const tick = (): void => {
     refreshCatchupScope(cfg)
     if (blocked()) return
     if (activePass) return
     activePass = true
-    void pass(cfg, runner).then(() => {
-      activePass = false
-      if (owner === cfg && scope === scopeOf(cfg)) armWake(runtime?.taskDueAt ?? null)
-    }, () => {
-      activePass = false
-      if (owner === cfg && scope === scopeOf(cfg)) armWake()
-    })
+    void pass(cfg, runner).then(() => finish(runtime?.taskDueAt ?? null), () => finish(null))
   }
   wake = tick
   launch = setImmediate(tick)

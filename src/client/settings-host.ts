@@ -43,13 +43,22 @@ interface RuntimeLayer {
   fallbacks: ValueMap
   sources: Partial<Record<SettingsKey, string>>
 }
-const runtimeLayers = new WeakMap<object, RuntimeLayer>()
-const runtimeListeners = new WeakMap<object, Set<() => void>>()
+interface RuntimeEntry {
+  revision: number
+  layer?: RuntimeLayer
+}
+const runtimeLayers = new WeakMap<ConfigFormLike, RuntimeEntry>()
+const runtimeListeners = new WeakMap<ConfigFormLike, Set<() => void>>()
 
 /** Fetch the plugin's own resolved config so the card shows effective values. */
-async function loadRuntimeLayer(forms: ConfigFormsLike): Promise<void> {
+async function loadRuntimeLayer(form: ConfigFormLike): Promise<void> {
   if (typeof fetch !== 'function') return
+  let entry: RuntimeEntry | undefined
   try {
+    const { status, revision } = form.getSnapshot()
+    if (status !== 'ready' || typeof revision !== 'number' || runtimeLayers.get(form)?.revision === revision) return
+    entry = { revision }
+    runtimeLayers.set(form, entry)
     const response = await fetch('/api/dsh-unified-agent-memory/settings', { cache: 'no-store' })
     if (!response.ok) return
     const body = await response.json() as { ok?: boolean; fields?: Array<{
@@ -63,10 +72,13 @@ async function loadRuntimeLayer(forms: ConfigFormsLike): Promise<void> {
       if (field.fallback !== undefined) layer.fallbacks[key] = field.fallback as SettingsValue
       if (typeof field.source === 'string' && field.source) layer.sources[key] = field.source
     }
-    runtimeLayers.set(forms, layer)
-    runtimeListeners.get(forms)?.forEach(listener => listener())
+    if (runtimeLayers.get(form) !== entry || form.getSnapshot().revision !== revision) return
+    entry.layer = layer
+    runtimeListeners.get(form)?.forEach(listener => listener())
   } catch {
     // The host route is a read-only convenience; configForms still works.
+  } finally {
+    if (entry && !entry.layer && runtimeLayers.get(form) === entry) runtimeLayers.delete(form)
   }
 }
 
@@ -74,9 +86,11 @@ function valueMap(raw: unknown): ValueMap | undefined {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as ValueMap : undefined
 }
 
-function fromConfigForm(form: ConfigFormLike, forms: ConfigFormsLike): SettingsScopeLike {
+function fromConfigForm(form: ConfigFormLike): SettingsScopeLike {
   async function write(ops: readonly SettingsOp[], revision: number): Promise<void> {
     if (!await form.mutate(ops, revision)) throw new Error('settings write refused')
+    runtimeLayers.delete(form)
+    void loadRuntimeLayer(form)
   }
   return {
     getSnapshot() {
@@ -84,10 +98,12 @@ function fromConfigForm(form: ConfigFormLike, forms: ConfigFormsLike): SettingsS
       const value = valueMap(snapshot.value)
       const base = valueMap(snapshot.base)
       const user = valueMap(snapshot.user)
-      const runtime = runtimeLayers.get(forms)
+      const entry = runtimeLayers.get(form)
+      const runtime = entry && entry.revision === snapshot.revision ? entry.layer : undefined
       const runtimeValue = value && runtime
         ? Object.fromEntries(Object.entries(value).map(([key, current]) => [key,
-          Object.hasOwn(runtime.values, key) ? runtime.values[key as SettingsKey] : current])) as ValueMap
+          !(user && Object.hasOwn(user, key)) && Object.hasOwn(runtime.values, key)
+            ? runtime.values[key as SettingsKey] : current])) as ValueMap
         : value
       const runtimeBase = base && runtime
         ? Object.fromEntries(Object.entries(base).map(([key, current]) => [key,
@@ -106,6 +122,7 @@ function fromConfigForm(form: ConfigFormLike, forms: ConfigFormsLike): SettingsS
       return {
         status: snapshot.status,
         value: runtimeValue,
+        formValue: value,
         base: runtimeBase,
         user,
         revision: snapshot.revision,
@@ -114,12 +131,15 @@ function fromConfigForm(form: ConfigFormLike, forms: ConfigFormsLike): SettingsS
       }
     },
     subscribe(listener) {
-      if (!runtimeListeners.has(forms)) runtimeListeners.set(forms, new Set())
-      runtimeListeners.get(forms)!.add(listener)
-      const unsubscribe = form.subscribe(listener)
-      void loadRuntimeLayer(forms)
+      if (!runtimeListeners.has(form)) runtimeListeners.set(form, new Set())
+      runtimeListeners.get(form)!.add(listener)
+      const unsubscribe = form.subscribe(() => {
+        void loadRuntimeLayer(form)
+        listener()
+      })
+      void loadRuntimeLayer(form)
       return () => {
-        runtimeListeners.get(forms)?.delete(listener)
+        runtimeListeners.get(form)?.delete(listener)
         unsubscribe()
       }
     },
@@ -141,9 +161,9 @@ export function settingsScopeOf(ctx?: unknown): SettingsScopeBinderLike | undefi
   if (binder) return binder
   binder = {
     bind() {
-      const scope = fromConfigForm(forms.get(NS), forms)
-      void loadRuntimeLayer(forms)
-      return scope
+      const form = forms.get(NS)
+      void loadRuntimeLayer(form)
+      return fromConfigForm(form)
     },
   }
   configScopeBinders.set(forms, binder)

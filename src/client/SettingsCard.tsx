@@ -41,7 +41,7 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
       if (closed || saving || conflict || !writable) return
       const field = plan.fields.find((item) => item.key === key)
       if (!field) return
-      if (next !== RESTORE && sameSettingValue(field, next)) delete edits[key]
+      if (next !== RESTORE && sameSettingValue(field, next, snapshot.formValue?.[key])) delete edits[key]
       else edits[key] = next
       revision = Object.keys(edits).length ? snapshot.revision : undefined
       confirmed = false

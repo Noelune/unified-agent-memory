@@ -121,35 +121,32 @@ def _commit(vault: Path, entry: dict, choice: str, why: str, verification: dict)
         raise RuntimeError(result['reason'])
 
 
+def _can_fallback(case: Case, day: dt.date) -> bool:
+    return not case.blocked and all(
+        side.located and side.statement is not None and side.statement.current(day) and not side.withdrawals
+        for side in (case.new, case.old)
+    )
+
+
 def _review(vault: Path, now: dt.datetime, entry: dict, case: Case, trigger: str, state: dict) -> str:
     key = entry_key(entry)
-    verdict = case.assess(now.date())
+    day = now.date()
+    verdict = case.assess(day)
+    fallback = verdict.choice == '暂缓' and state['stage'] >= len(_REVIEWS) and _can_fallback(case, day)
+    choice = '保留旧' if fallback else verdict.choice
+    suffix = '（7天复审后自动）' if fallback else ''
     detail = (f'{trigger}，{verdict.reason}；置信度新={verdict.new_score}，旧={verdict.old_score}；'
-              f'结果={verdict.choice}；{key[:32]}@{case.version[:16]}')
-    if verdict.choice == '暂缓':
-        # Unattended autonomy policy: after the final scheduled review the
-        # conflict must not wait for a human forever. A future-effective new
-        # value still waits for its effective date; otherwise keep the old
-        # value for a contested correction and coexist for an ambiguous one,
-        # recording the automatic ruling in the decision log.
-        if state.get('stage', 0) >= len(_REVIEWS) and not (case.new.statement
-                and case.new.statement.start and case.new.statement.start > now.date()):
-            choice = '并存' if any(token in verdict.reason
-                for token in ('范围', '主语', '有效期', '不明确')) else '保留旧'
-            detail = detail.replace(f'结果={verdict.choice}', f'结果={choice}（7天复审后自动）')
-            # The still_current() guard compares the verdict it saw; a fallback
-            # ruling deliberately overrides that verdict. The case was inspected
-            # under this same lock, so no separate verification receipt is needed.
-            verification = None
-            _commit(vault, entry, choice, detail, verification)
-            return choice
+              f'结果={choice}{suffix}；{key[:32]}@{case.version[:16]}')
+    if choice == '暂缓':
         _defer(vault, key, state, verdict, detail)
-    else:
-        verification = {'version': case.version, 'receipts': case.receipts, 'day': now.date().isoformat(),
-                        'old_from': case.old.statement.start.isoformat(),
-                        'new_from': case.new.statement.start.isoformat()}
-        _commit(vault, entry, verdict.choice, detail, verification)
-    return verdict.choice
+        return choice
+    verification = {'version': case.version, 'receipts': case.receipts, 'day': day.isoformat(),
+                    'old_from': case.old.statement.start.isoformat(),
+                    'new_from': case.new.statement.start.isoformat()}
+    if fallback:
+        verification['fallback'] = True
+    _commit(vault, entry, choice, detail, verification)
+    return choice
 
 
 def _resume(vault: Path, tx: dict, day: dt.date) -> bool:

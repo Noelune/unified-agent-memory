@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { clearBridgeContext, setBridgeContext } from '../src/client/agent-bridge.ts'
 import { apply } from '../src/client/index.ts'
-import { SettingsCard } from '../src/client/SettingsCard.tsx'
+import { connectSettingsCard, SettingsCard } from '../src/client/SettingsCard.tsx'
+import type { SettingsFormProps } from '../src/client/SettingsForm.tsx'
 import { NS, sameSettingValue } from '../src/client/settings.ts'
 import { openPluginSettings, settingsScopeOf } from '../src/client/settings-host.ts'
 import { commitSettings, planSettings, type ScopeSnapshot, type SettingsScopeLike } from '../src/client/settings-scope.ts'
@@ -189,6 +190,92 @@ describe('DSH 0.4.1 configForms adapter', () => {
 })
 
 describe('configForms runtime overlay (DSH 0.4.1)', () => {
+  function resolved(limit: number) {
+    return Response.json({ ok: true, fields: [
+      { key: 'recallLimit', value: limit, fallback: limit, source: '环境变量' },
+    ] })
+  }
+
+  function runtimeForm() {
+    const snapshot = {
+      status: 'ready' as const, writable: true, revision: 1,
+      value: { recallLimit: 5 }, base: { recallLimit: 5 }, user: {},
+    }
+    let publish!: () => void
+    const form = {
+      getSnapshot: () => snapshot,
+      subscribe(listener: () => void) { publish = listener; return () => {} },
+      mutate: vi.fn(),
+    }
+    setBridgeContext({ configForms: { get: () => form } })
+    return { snapshot, mutate: form.mutate, publish: () => publish() }
+  }
+
+  it('ignores a late runtime response after a newer revision has loaded', async () => {
+    const { snapshot, publish } = runtimeForm()
+    let finish!: (response: Response) => void
+    const fetchRuntime = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(resolved(8))
+    vi.stubGlobal('fetch', fetchRuntime)
+    const scope = settingsScopeOf()!.bind({ namespace: NS })
+    const notify = vi.fn()
+    const unsubscribe = scope.subscribe(notify)
+    snapshot.revision++
+    snapshot.value = { recallLimit: 6 }
+    publish()
+    await vi.waitFor(() => expect(scope.getSnapshot().value?.recallLimit).toBe(8))
+    notify.mockClear()
+    finish(resolved(7))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(notify).not.toHaveBeenCalled()
+    expect(scope.getSnapshot()).toMatchObject({
+      revision: 2, value: { recallLimit: 8 }, base: { recallLimit: 8 },
+      sources: { revision: 2, fields: { recallLimit: '环境变量' } },
+    })
+    unsubscribe()
+  })
+
+  it('invalidates the overlay on write and reloads it without hiding the saved override', async () => {
+    const { snapshot, mutate } = runtimeForm()
+    mutate.mockImplementation(async () => {
+      snapshot.revision++
+      snapshot.user = snapshot.value = { recallLimit: 9 }
+      return true
+    })
+    let finish!: (response: Response) => void
+    const fetchRuntime = vi.fn().mockResolvedValueOnce(resolved(7))
+      .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve }))
+    vi.stubGlobal('fetch', fetchRuntime)
+    const scope = settingsScopeOf()!.bind({ namespace: NS })
+    await vi.waitFor(() => expect(scope.getSnapshot().value?.recallLimit).toBe(7))
+    await scope.set('recallLimit', 9, 1)
+    expect(scope.getSnapshot()).toMatchObject({ revision: 2, value: { recallLimit: 9 }, base: { recallLimit: 5 } })
+    expect(fetchRuntime).toHaveBeenCalledTimes(2)
+    finish(resolved(8))
+    await vi.waitFor(() => expect(scope.getSnapshot().base?.recallLimit).toBe(8))
+    expect(scope.getSnapshot().value?.recallLimit).toBe(9)
+  })
+
+  it('keeps an edit equal to the runtime value across a conflicting form update', async () => {
+    const { snapshot, publish } = runtimeForm()
+    vi.stubGlobal('fetch', vi.fn(async () => resolved(7)))
+    let view!: SettingsFormProps
+    const close = connectSettingsCard(settingsScopeOf(), next => { if (typeof next !== 'string') view = next })!
+    await vi.waitFor(() => expect(view.fields[0].source).toBe('环境变量'))
+    view.change('recallLimit', '7')
+    expect(view.dirty).toBe(true)
+    snapshot.revision++
+    snapshot.value = { recallLimit: 6 }
+    publish()
+    expect(view.fields[0].value).toBe(6)
+    await vi.waitFor(() => expect(view.fields[0].source).toBe('环境变量'))
+    expect(view.onRefresh).toBeDefined()
+    view.onRefresh!()
+    expect(view.draft.recallLimit).toBe('7')
+    expect(view.dirty).toBe(true)
+    close()
+  })
+
   it('merges the plugin resolved config into host values and source labels', async () => {
     const snapshot = {
       status: 'ready' as const, writable: true, revision: 3,

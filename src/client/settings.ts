@@ -9,12 +9,13 @@ export const SETTINGS_SAVED = '已保存到宿主插件配置。'
 export function sameSettingValue(
   field: SettingsField,
   value: SettingsValue | string | undefined,
+  current = field.value,
 ): boolean {
-  if (field.kind !== 'number') return value === field.value
+  if (field.kind !== 'number') return value === current
   const number = typeof value === 'number'
     ? value
     : typeof value === 'string' && value.trim() !== ''
       ? Number(value)
       : NaN
-  return Number.isFinite(number) && number === field.value
+  return Number.isFinite(number) && number === current
 }

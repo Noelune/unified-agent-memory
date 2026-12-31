@@ -151,10 +151,10 @@ def _run_promote_job(vault: Path, plan: dict) -> dict:
 
 def _check_due(vault: Path, now: dt.datetime | None = None) -> dict:
     run_id = uuid4().hex
-    if not vault.is_dir() or not canonical_dir(vault).is_dir():
-        return {"effectiveMode": "check", "error": "vault-missing",
-                "check": dispatch.finished_check(run_id, "failed", "due")}
     try:
+        if not vault.is_dir() or not canonical_dir(vault).is_dir():
+            return {"effectiveMode": "check", "error": "vault-missing",
+                    "check": dispatch.finished_check(run_id, "failed", "due")}
         report = due(vault, now)
     except (OSError, ValueError, taskqueue.QueueCorrupt):
         return {"effectiveMode": "check", "error": "due-unavailable",
@@ -396,6 +396,8 @@ def _print_report(report: dict, as_json: bool) -> None:
     if as_json:
         print(json.dumps(report, ensure_ascii=False))
         return
+    if report.get("error"):
+        print(f"catchup: {report['error']}")
     for job in ("promote", "forget", "adjudicate", "retry", "doctor", "vectors"):
         if job not in report and job not in report.get("jobs", {}):
             continue

@@ -115,8 +115,21 @@ class RunTest(unittest.TestCase):
         with patch.object(catchup, 'due', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             catchup._check_due(self.vault)
 
+    def test_check_directory_probe_errors_have_failed_receipts(self):
+        for probes in ([PermissionError()], [True, PermissionError()]):
+            with self.subTest(probe=len(probes)), patch.object(Path, 'is_dir', side_effect=probes), \
+                    patch.object(catchup, 'due', side_effect=AssertionError):
+                report = catchup._check_due(self.vault)
+                self.assertEqual(report['error'], 'due-unavailable')
+                self.assertEqual(report['effectiveMode'], 'check')
+                self.assertEqual(report['check']['result'], 'failed')
+                self.assertEqual(report['check']['scope'], 'due')
+
     def test_check_mode_fails_instead_of_passing_for_a_missing_vault(self):
         missing = self.vault.parent / 'definitely-missing-vault'
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(catchup.main(['--vault', str(missing), '--check']), 1)
+        self.assertIn('vault-missing', output.getvalue())
         report = catchup._check_due(missing)
         self.assertEqual(report['error'], 'vault-missing')
         self.assertEqual(report['check']['result'], 'failed')

@@ -112,6 +112,30 @@ class AutoAdjudicationTest(unittest.TestCase):
         self.assertEqual(self.consume()['保留旧'], 1)
         self.assertEqual(len(self.audits()), 1)
 
+    def test_final_keep_recovers_after_audit_interruption(self):
+        self.enqueue()
+        key = entry_key(queue.read_conflicts(self.vault)[0])
+        self.assertEqual(self.consume()['暂缓'], 1)
+        self.assertEqual(self.consume(days=1)['暂缓'], 1)
+        with patch.object(decide, '_record_decision_audit', side_effect=OSError('interrupted')), self.assertRaises(OSError):
+            self.consume(days=7)
+        self.assertTrue(self.source.is_file())
+        self.assertEqual(queue.disputed_facts(self.vault), {NEW, OLD})
+        self.assertNotIn('裁决：', read_maybe(self.log))
+        pending = decision_tx.load_decision(self.vault, key)
+        self.assertEqual(pending['stage'], 'prepared')
+        self.assertIs(pending['verification']['fallback'], True)
+        self.assertTrue(decision_tx.recovery_version(pending))
+        self.assertTrue(adjudication.adjudication_due(self.vault, NOW + dt.timedelta(days=8)))
+        self.assertEqual(self.consume(days=8)['保留旧'], 1)
+        self.assertEqual(queue.read_conflicts(self.vault), [])
+        self.assertIsNone(decision_tx.load_decision(self.vault, key))
+        self.assertFalse(self.source.exists())
+        self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
+        self.assertEqual(read_maybe(self.log).count('裁决：保留旧'), 1)
+        self.assertEqual([row['action'] for row in self.audits()].count('decide:保留旧'), 1)
+        self.assertEqual(self.consume(days=9)['checked'], 0)
+
     def test_restart_after_write_checks_original_and_receipts_before_finishing(self):
         self.enqueue()
         self.correction()
@@ -336,16 +360,40 @@ class AutoAdjudicationTest(unittest.TestCase):
         self.assertEqual(self.consume(days=14)['checked'], 0)
         self.assertEqual(self.consume(days=15)['用新'], 1)
 
-    def test_final_fallback_coexists_when_scope_is_still_ambiguous(self):
+    def test_final_review_defers_expired_or_undated_submission(self):
+        for new in (NEW.replace('2026-12-21起', '2026-12-21起至2026-12-31止'),
+                    NEW.replace('（自2026-12-21起）', '')):
+            with self.subTest(new=new):
+                self.enqueue(new)
+                self.assertEqual(self.consume()['暂缓'], 1)
+                result = self.consume(days=7)
+                self.assertEqual(result['暂缓'], 1)
+                self.assertEqual(result['并存'], 0)
+                self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
+                self.assertEqual(queue.disputed_facts(self.vault), {new, OLD})
+                self.assertTrue(self.source.is_file())
+                queue.remove_conflict(self.vault, queue.read_conflicts(self.vault)[0])
+
+    def test_final_review_defers_withdrawals_on_either_side(self):
+        self.enqueue()
+        self.evidence('withdrawal.md', f'撤回：{OLD}')
+        self.assertEqual(self.consume()['暂缓'], 1)
+        self.assertEqual(self.consume(days=7)['暂缓'], 1)
+        self.evidence('withdrawal.md', f'撤回：{NEW}')
+        self.assertEqual(self.consume(days=8)['暂缓'], 1)
+        self.assertEqual(queue.disputed_facts(self.vault), {OLD, NEW})
+
+    def test_final_fallback_keeps_old_when_scope_is_still_ambiguous(self):
         new = NEW.replace('项目：甲', '全局')
         self.enqueue(new)
         self.evidence('revision.md', f'原件：{OLD}', f'更正：{OLD} → {new}')
         self.evidence('probe.md', f'实测：{new}')
         self.assertEqual(self.consume()['暂缓'], 1)
         self.assertEqual(self.consume(days=1)['暂缓'], 1)
-        self.assertEqual(self.consume(days=7)['并存'], 1)
+        self.assertEqual(self.consume(days=7)['保留旧'], 1)
+        self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
         self.assertEqual(queue.read_conflicts(self.vault), [])
-        self.assertIn('decide:并存', [row['action'] for row in self.audits()])
+        self.assertIn('decide:保留旧', [row['action'] for row in self.audits()])
 
     def test_expired_scanned_new_line_cannot_replace_current_old_value(self):
         other = canonical_path(self.vault, 'rules')
@@ -354,9 +402,28 @@ class AutoAdjudicationTest(unittest.TestCase):
         queue.append_conflict(self.vault, NEW, OLD, SCAN_SOURCE, other.name, self.note.name)
         self.correction()
         self.assertEqual(self.consume()['暂缓'], 1)
+        self.assertEqual(self.consume(days=7)['暂缓'], 1)
         self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
         self.assertEqual(queue.disputed_facts(self.vault), {OLD, NEW})
         self.assertIn('新行已经过期', self.audits()[0]['detail'])
+
+    def test_final_fallback_rechecks_old_line_replaced_earlier_in_batch(self):
+        self.enqueue()
+        alternative = NEW.replace('9443', '7443')
+        source = self.source.with_name('alternative.md')
+        source.write_text(f'- {alternative}\n', encoding='utf-8')
+        queue.append_conflict(self.vault, alternative, OLD, source.name, 'env')
+        self.assertEqual(self.consume()['暂缓'], 2)
+        first, second = queue.read_conflicts(self.vault)
+        replacement = first['新']
+        self.evidence('revision.md', f'原件：{OLD}', f'更正：{OLD} → {replacement}')
+        self.evidence('probe.md', f'实测：{replacement}')
+        with self.assertRaisesRegex(RuntimeError, 'evidence changed before commit'):
+            self.consume(days=7)
+        self.assertEqual(active_fact_lines(read_maybe(self.note)), [replacement])
+        self.assertEqual(self.consume(days=7)['暂缓'], 1)
+        self.assertEqual(queue.disputed_facts(self.vault), {OLD, second['新']})
+        self.assertNotIn('裁决：保留旧', read_maybe(self.log))
 
     def test_source_edit_during_prepare_does_not_commit_stale_revision(self):
         self.enqueue()

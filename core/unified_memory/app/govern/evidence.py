@@ -203,4 +203,9 @@ def still_current(vault: Path, tx: dict, day: dt.date) -> bool:
     if not entry:
         return False
     case = inspect_case(vault, entry, Snapshot(vault, [entry]), day)
-    return case.version == tx['verification']['version'] and case.assess(day).choice == tx['choice']
+    verification = tx['verification']
+    if case.version != verification['version']:
+        return False
+    return case.assess(day).choice == tx['choice'] or (
+        verification.get('fallback') is True and tx['choice'] == '保留旧'
+    )

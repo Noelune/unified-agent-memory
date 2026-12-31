@@ -21,6 +21,7 @@ from unified_memory.infra import journal, taskqueue
 from unified_memory.infra.providers import embed
 from unified_memory.infra.schedule import mark_schedule_run, schedule_state_path
 from unified_memory.infra.vault import canonical_dir, canonical_path, indexed_files, submission_dir
+from unified_memory.surface import cli
 
 
 NOW = dt.datetime(2026, 12, 28, 12)
@@ -146,6 +147,24 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(data['results'][0]['result'], 'busy')
         self.assertEqual(data['next_due_ts'], START + 360)
         self.assertEqual(self.item(item['key'])['status'], tasks.RETRYABLE)
+        handler.assert_not_called()
+
+    def test_retry_cli_reports_busy_dependency_as_locked(self):
+        handler = Mock()
+        self.adapter(handler, probe=lambda vault: True)
+        self.fail(now=1)
+        with taskqueue.executing(self.vault, KIND, wait=False) as acquired:
+            self.assertTrue(acquired)
+            with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as exited:
+                cli.main(['retry', '--all-due', '--yes', '--json'])
+        self.assertEqual(exited.exception.code, 5)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['command'], 'retry')
+        self.assertEqual(report['status'], 'locked')
+        self.assertEqual(report['exit_code'], 5)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['data']['busy'], 1)
+        self.assertEqual(report['data']['results'][0]['result'], 'busy')
         handler.assert_not_called()
 
     def test_retry_failure_publishes_its_backoff_deadline(self):

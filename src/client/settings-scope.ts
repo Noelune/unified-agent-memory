@@ -13,6 +13,7 @@ export type SettingsOp =
 export interface ScopeSnapshot {
   status: 'loading' | 'ready' | 'unavailable'
   value?: Values
+  formValue?: Values
   base?: Values
   user?: Values
   revision?: number
@@ -80,7 +81,7 @@ export function planSettings(snapshot: ScopeSnapshot, edits: SettingsEdits) {
         reset[key] = true
         ops.push({ op: 'unset', path: [key] })
       }
-    } else if (edit !== undefined && edit !== RESTORE && !sameSettingValue(field, edit)) {
+    } else if (edit !== undefined && edit !== RESTORE && !sameSettingValue(field, edit, snapshot.formValue?.[key])) {
       draft[key] = edit
       const checked = validateSetting(key, edit)
       if (typeof checked === 'object') invalid[key] = checked.error
@@ -88,7 +89,7 @@ export function planSettings(snapshot: ScopeSnapshot, edits: SettingsEdits) {
     }
     return [field]
   })
-  const needsConfirmation = draft.catchupMode === 'write' && snapshot.value?.catchupMode !== 'write'
+  const needsConfirmation = draft.catchupMode === 'write' && (snapshot.formValue ?? snapshot.value)?.catchupMode !== 'write'
   return { fields, draft, reset, invalid, ops, needsConfirmation }
 }
 
