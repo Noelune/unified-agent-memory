@@ -3,7 +3,7 @@
 
 A cold query embed used to cost 477 ms — 85% of a 560 ms median recall — on
 the synchronous retrieval path, and the 7-day exact-string cache almost never
-hit (23 entries after weeks of use). The wait is now capped at 0.12 s and the
+hit (23 entries after weeks of use). The wait is now capped at 1.0 s and the
 cache keys on the query's concept set, so paraphrases share one vector.
 """
 from __future__ import annotations
@@ -22,8 +22,12 @@ from unified_memory.infra.providers import embed
 
 class HotPathBudgetTests(unittest.TestCase):
     def test_query_timeout_is_capped_for_the_hot_path(self) -> None:
-        # Worst case = timeout + local streaming must stay near 150 ms.
-        self.assertLessEqual(embed.QUERY_TIMEOUT_S, 0.15)
+        # Real SiliconFlow query RTT measured 0.27–0.32 s. A 0.12 s cap made
+        # every uncached recall drop the vector stream as query_unavailable;
+        # keep enough headroom for the provider while staying far below the
+        # 8 s recall budget and 15 s batch timeout.
+        self.assertGreaterEqual(embed.QUERY_TIMEOUT_S, 0.5)
+        self.assertLessEqual(embed.QUERY_TIMEOUT_S, 2.0)
         self.assertLess(embed.QUERY_TIMEOUT_S, embed.TIMEOUT_S)
 
 

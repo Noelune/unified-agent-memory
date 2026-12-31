@@ -4,7 +4,7 @@ import { apply } from '../src/client/index.ts'
 import { SettingsCard } from '../src/client/SettingsCard.tsx'
 import { NS, sameSettingValue } from '../src/client/settings.ts'
 import { openPluginSettings, settingsScopeOf } from '../src/client/settings-host.ts'
-import { planSettings, type ScopeSnapshot } from '../src/client/settings-scope.ts'
+import { commitSettings, planSettings, type ScopeSnapshot, type SettingsScopeLike } from '../src/client/settings-scope.ts'
 import type { SettingsField } from '../src/route-settings.ts'
 
 afterEach(() => {
@@ -185,5 +185,25 @@ describe('DSH 0.4.1 configForms adapter', () => {
     await scope.mutate?.([{ op: 'unset', path: ['recallInstructions'] }], 4)
     mutate.mockResolvedValueOnce(false)
     await expect(scope.set('recallLimit', 8, 4)).rejects.toThrow('settings write refused')
+  })
+})
+
+describe('host-normalised restore (DSH 0.4.1)', () => {
+  it('accepts an unset that the host rewrites as a set of the inherited value', async () => {
+    const base = { recallLimit: 5 }
+    const before: ScopeSnapshot = {
+      status: 'ready', writable: true, revision: 1,
+      value: { recallLimit: 7 }, base, user: { recallLimit: 7 },
+    }
+    const after: ScopeSnapshot = {
+      ...before, revision: 2, value: { recallLimit: 5 }, user: { recallLimit: 5 },
+    }
+    const scope: SettingsScopeLike = {
+      getSnapshot: vi.fn().mockReturnValueOnce(before).mockReturnValue(after),
+      subscribe: () => () => {},
+      set: vi.fn(async () => {}),
+      unset: vi.fn(async () => {}),
+    }
+    await expect(commitSettings(scope, [{ op: 'unset', path: ['recallLimit'] }], 1)).resolves.toBe('saved')
   })
 })

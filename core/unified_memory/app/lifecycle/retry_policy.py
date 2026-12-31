@@ -59,6 +59,30 @@ def retry_deadline(data: dict, now: float, blocked: set[str] | None = None) -> f
     return min(deadlines, default=None)
 
 
+def wake_deadline(vault: Path, busy: int, now: float, blocked: set[str] | None, all_due: bool) -> float | None:
+    """Earliest future retry slot, or soon for a transient dependency lock."""
+    if not all_due:
+        return None
+    deadlines = []
+    deadline = retry_deadline(taskqueue.load(vault), now, blocked)
+    if deadline is not None:
+        deadlines.append(deadline)
+    if busy:
+        deadlines.append(now + 60)
+    return min(deadlines) if deadlines else None
+
+
+def retry_status(ok: int, bad: int, busy: int, results: list[dict]) -> str:
+    """Roll one retry pass into the lifecycle status catchup expects."""
+    if bad and ok:
+        return "partial"
+    if bad:
+        return "failed"
+    if busy:
+        return "partial" if ok else "deferred"
+    return ("ok" if ok or any(row['result'] == 'wake' for row in results) else "nothing_due")
+
+
 def due(vault: Path, now: float, *, schedule: dict | None = None) -> bool:
     """Read-only, including for old queues and expired circuits."""
     data = taskqueue.load(vault)

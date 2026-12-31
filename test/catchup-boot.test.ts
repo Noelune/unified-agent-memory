@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { _resetCatchupForTesting, catchupObservation, catchupState, catchupSummary, startMemoryCatchup, stopMemoryCatchup } from '../src/catchup-boot.ts'
+import { _resetCatchupForTesting, catchupObservation, catchupState, catchupSummary, refreshCatchupScope, startMemoryCatchup, stopMemoryCatchup } from '../src/catchup-boot.ts'
 import { isTestProcess } from '../src/test-env.ts'
 import { runCore } from '../src/utils.ts'
 import type { PluginConfig } from '../src/types.ts'
@@ -412,7 +412,82 @@ describe('startMemoryCatchup', () => {
 
   it('reports why it did not start', () => {
     expect(startMemoryCatchup(cfg({ vaultPath: '' }), vi.fn())).toBe('no-vault')
-    expect(startMemoryCatchup(cfg(), vi.fn())).toBe('already-started')
+    expect(startMemoryCatchup(cfg(), vi.fn())).toBe('started')
+  })
+
+  it('starts on a later call after no-vault and invalid-mode are fixed', async () => {
+    const runner = vi.fn().mockResolvedValue({ ok: true, output: '{}' })
+    expect(startMemoryCatchup(cfg({ vaultPath: '' }), runner)).toBe('no-vault')
+    expect(startMemoryCatchup(cfg({ catchupMode: 'invalid' }), runner)).toBe('invalid-mode')
+    expect(startMemoryCatchup(cfg(), runner)).toBe('started')
+    await nextTick()
+    expect(runner).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a scheduled hourly pass as running, not stale, while the child is in flight', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-31T07:00:00Z'))
+      let calls = 0
+      let finishSecond!: (value: { ok: boolean; output: string }) => void
+      const runner = () => {
+        calls += 1
+        if (calls === 1) return Promise.resolve({ ok: true, output: JSON.stringify({ promote: false }) })
+        return new Promise<{ ok: boolean; output: string }>(resolve => { finishSecond = resolve })
+      }
+      const config = cfg()
+      startMemoryCatchup(config, runner)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls).toBe(1)
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000)
+      expect(calls).toBe(2)
+      expect(catchupObservation(config)).toMatchObject({ state: 'running', doing: 'catchup', reason: null })
+      expect(catchupObservation(config)?.nextDueAt).not.toBeNull()
+      finishSecond({ ok: true, output: '{}' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)).toMatchObject({ state: 'idle', doing: null, reason: null })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears a previous check when a pass fails without a fresh receipt', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-31T07:00:00Z'))
+      let calls = 0
+      const runner = async () => {
+        calls += 1
+        if (calls === 1) return { ok: true, output: JSON.stringify({ effectiveMode: 'write', check: {
+          scope: 'patrol', runId: 'goodrun', result: 'complete', finishedAt: new Date().toISOString() } }) }
+        return { ok: false, output: JSON.stringify({ effectiveMode: 'write', jobs: { doctor: { status: 'failed' } } }) }
+      }
+      const config = cfg()
+      startMemoryCatchup(config, runner)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)?.check?.result).toBe('complete')
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000)
+      expect(catchupObservation(config)).toMatchObject({ state: 'failed', reason: 'catchup_failed', check: null })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('kicks an immediate pass when settings change the catchup scope', async () => {
+    vi.useFakeTimers()
+    try {
+      const config = cfg()
+      const runner = vi.fn().mockResolvedValue({ ok: true, output: '{}' })
+      startMemoryCatchup(config, runner)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(runner).toHaveBeenCalledTimes(1)
+      config.catchupMode = 'check'
+      refreshCatchupScope(config, true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(runner).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

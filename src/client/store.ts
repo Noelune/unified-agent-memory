@@ -14,7 +14,7 @@
 
 import { useCallback, useEffect, useRef, useState } from '../deps.ts'
 import { parseAutonomy } from './autonomy.ts'
-import { isSearchResults } from '../search-results.ts'
+import { normalizeSearchResults } from '../search-results.ts'
 import { transitionSearch } from './search-mode.ts'
 import type { SearchEvent } from './search-mode.ts'
 import { createPanelState } from './types.ts'
@@ -54,13 +54,16 @@ export async function loadAutonomy(signal?: AbortSignal): Promise<AutonomySnapsh
   const body = await response.json()
   if (signal && signal === abort?.signal && !signal.aborted) {
     const nextScope = typeof body?.scopeId === 'string' && body.scopeId ? body.scopeId : null
-    if (scopeId !== nextScope && (scopeId !== null || panel.autonomy.source === 'live')) {
+    // A malformed 200 without a scopeId is not a scope switch: keep the last
+    // real snapshot (pollAutonomy marks it stale) instead of wiping it before
+    // parseAutonomy gets a chance to reject the body.
+    if (nextScope !== null && scopeId !== nextScope && (scopeId !== null || panel.autonomy.source === 'live')) {
       nextSeq(searchSequence)
       searchSequence.inFlight = undefined
       const { autonomy, search } = createPanelState()
       setPanel({ ...panel, autonomy, search })
     }
-    scopeId = nextScope
+    if (nextScope !== null) scopeId = nextScope
   }
   return parseAutonomy(body)
 }
@@ -249,15 +252,18 @@ function setSearchError(message: string): void {
  * `{ok:false}` when the core is unavailable, so the body gate rejects too.
  */
 export async function runSearch(query: string): Promise<SearchHit[]> {
-  const url = `${SEARCH_URL}?q=${encodeURIComponent(query)}`
+  // Use the same fused retrieval (lexical + vectors + graph) the model tool
+  // and automatic recall use. Without this flag the panel only ever ran local
+  // FTS while its route was documented as hybrid search.
+  const url = `${SEARCH_URL}?q=${encodeURIComponent(query)}&hybrid=1`
   const r = await fetch(url, { cache: 'no-store' })
   if (!r.ok) throw new Error(`search: HTTP ${r.status}`)
   const body = (await r.json()) as { ok?: boolean; results?: unknown; scopeId?: string } | null
-  if (body?.ok !== true || !isSearchResults(body.results)
-    || (scopeId !== null && body.scopeId !== scopeId)) {
+  const results = normalizeSearchResults(body?.results)
+  if (body?.ok !== true || !results || (scopeId !== null && body.scopeId !== scopeId)) {
     throw new Error('search: core unavailable')
   }
-  return body.results
+  return results
 }
 
 /** A monotonic request counter; the newest token wins. */

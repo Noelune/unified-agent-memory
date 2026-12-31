@@ -158,8 +158,8 @@ describe('openFailureText', () => {
   it('points at a stale index for a note the vault no longer has', () => {
     // Distinct from a dead core: retrying will not help, the index is behind.
     const text = openFailureText('not-found')
-    expect(text).toContain('不在库里')
     expect(text).toContain('索引')
+    expect(text).toContain('同名')
   })
 
   it('tells the user to retry when the core is down', () => {

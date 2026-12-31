@@ -115,6 +115,18 @@ describe('shapeSearchResult', () => {
     expect(got.results).toHaveLength(1)
   })
 
+  it('accepts a hybrid page whose matched text is in line, exposing snippet', () => {
+    const raw = JSON.stringify({
+      ok: true, command: 'search',
+      data: { query: '记忆', mode: 'hybrid', count: 1, streams: ['lexical', 'vector'],
+              results: [{ id: 'abc', doc: 'a.md', title: 'A', line: '匹配行', score: 0.91 }] },
+    })
+    expect(shapeSearchResult(raw)).toEqual({
+      ok: true, query: '记忆', count: 1,
+      results: [{ doc: 'a.md', title: 'A', snippet: '匹配行' }],
+    })
+  })
+
   it('reports unavailable on unparseable output', () => {
     const got = shapeSearchResult('not json')
     expect(got.ok).toBe(false)

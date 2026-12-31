@@ -240,6 +240,10 @@ def cmd_show(args: Namespace) -> None:
         reason = None if path is not None else (
             "invalid-name" if not is_bare_note_name(note_named(doc)) else "not-found"
         )
+        if path is None and reason == "not-found":
+            path = resolve_canonical_note(vault, doc, subdirs=True)
+            if path is not None:
+                reason = None
     if path is None:
         # `--json` keeps ok:true and carries the miss in `data.reason`, exactly
         # like `note --json`: the panel needs to tell a refused name from a

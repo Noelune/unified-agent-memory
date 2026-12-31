@@ -58,6 +58,23 @@ class ShowArbitraryTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             mem_mod.cmd_show(Namespace(doc="nope.md"))
 
+    def test_show_opens_unique_indexed_subdir_note_by_basename(self):
+        sub = canonical_dir(self.vault) / "常用路径与环境" / "其它经验-历史卷.md"
+        sub.parent.mkdir()
+        sub.write_text("- subdir sentinel\n", encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            mem_mod.cmd_show(Namespace(doc="其它经验-历史卷.md"))
+        self.assertIn("subdir sentinel", buf.getvalue())
+
+    def test_show_refuses_ambiguous_subdir_basenames(self):
+        for folder, sentinel in (("卷甲", "sentinel-a"), ("卷乙", "sentinel-b")):
+            sub = canonical_dir(self.vault) / folder / "同名笔记.md"
+            sub.parent.mkdir()
+            sub.write_text(f"- {sentinel}\n", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            mem_mod.cmd_show(Namespace(doc="同名笔记.md"))
+
 class ShowNoteBoundaryTest(unittest.TestCase):
     def setUp(self):
         self.vault = make_scratch_vault()

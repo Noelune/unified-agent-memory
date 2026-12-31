@@ -1,5 +1,5 @@
 import { runCore } from './utils.ts'
-import { isSearchResults } from './search-results.ts'
+import { normalizeSearchResults } from './search-results.ts'
 import type { PluginConfig } from './types.ts'
 
 /** Read-only hybrid search over the canonical notes. */
@@ -85,11 +85,11 @@ export function shapeSearchResult(raw: string): SearchPayload {
   } catch {
     return unavailableSearch('')
   }
-  if (parsed?.ok !== true || (parsed.command !== undefined && parsed.command !== 'search')
-    || !isSearchResults(parsed.data?.results)) {
+  const results = normalizeSearchResults(parsed?.data?.results)
+  if (parsed?.ok !== true || (parsed.command !== undefined && parsed.command !== 'search') || !results) {
     return unavailableSearch('')
   }
-  const { query, results } = parsed.data
+  const query = parsed.data?.query
   return {
     ok: true,
     query: typeof query === 'string' ? query : '',

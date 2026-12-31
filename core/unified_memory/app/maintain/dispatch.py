@@ -317,6 +317,7 @@ def _dispatch(vault: Path, state: dict, confirmed: list[Finding], items: list[Fi
                 "jobsComplete": outcomes.get("jobsComplete"), "runReason": outcomes.get("runReason")}
 
 
+
 @execution_batch
 def run(vault: Path, now: dt.datetime, govern: Govern) -> dict:
     """One worker per vault. The ordinary lifecycle jobs consume routed work once."""
@@ -379,15 +380,7 @@ def _patrol(vault: Path, now: dt.datetime, govern: Govern, state: dict, run_id: 
     state["snapshot"]["runId"] = run_id
     _save(vault, state)
     index_frozen = any(item.action == "freeze" and item.target == "index" for item in current + remaining)
-    for operation, case in cases.items():
-        if index_frozen or case.get("checkedAt") != checked:
-            continue
-        if case["status"] == "verified":
-            _receipt(vault, operation, "verified", "recheck_passed", "verified:" + operation + case["incidentId"])
-        elif case["status"] == "pending" and case.get("result") == "ran":
-            _receipt(vault, operation, "failed", "recheck_failed", "recheck:" + operation + checked)
-        elif case["status"] == "blocked":
-            _receipt(vault, operation, "deferred", "blocked", "blocked:" + operation + case.get("incidentId", checked))
+    patrol_state.case_receipts(vault, cases, checked, index_frozen)
     results = [{name: value for name, value in case.items() if name not in ("identity", "baseline")}
                for case in cases.values() if case.get("checkedAt") == checked]
     failed = any(item["status"] == "failed" and item["action"] != "embed" for item in results)

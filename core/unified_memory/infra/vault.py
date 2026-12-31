@@ -100,7 +100,7 @@ def note_named(name: str) -> str:
     return base + ".md"
 
 
-def resolve_canonical_note(vault: Path, name: str) -> Path | None:
+def resolve_canonical_note(vault: Path, name: str, *, subdirs: bool = False) -> Path | None:
     """Resolve a note name to a real note under 50-Agent-Context.
 
     Top-level notes are the normal case. ``情境信息/未归类事实.md`` is also
@@ -108,7 +108,12 @@ def resolve_canonical_note(vault: Path, name: str) -> Path | None:
     reports has to be readable by name — otherwise that one hit is the single
     row the console can show but cannot open.
 
-    Returns None for a refused name or a missing or out-of-root target.
+    With ``subdirs=True`` a basename can also resolve to one unique indexed
+    sub-volume/knowledge note: search reports only the basename, and without
+    this fallback every such hit opened as not-found even though the file
+    exists. Duplicate basenames stay unresolved rather than opening the wrong
+    note, and symlink aliases are skipped so a nested link cannot become an
+    alternate spelling of a top-level note.
     """
     name = note_named(name)
     if not is_bare_note_name(name):
@@ -126,7 +131,17 @@ def resolve_canonical_note(vault: Path, name: str) -> Path | None:
                 if len(real_rel.parts) > 1 and real_rel.as_posix() != UNCLASSIFIED_FACT_REL:
                     continue
                 return target
-    return None
+    if not subdirs:
+        return None
+    paths = NotePaths(vault)
+    matches: dict[Path, Path] = {}
+    for path in indexed_files(vault):
+        if path.name != name or path.is_symlink():
+            continue
+        target = paths.resolve(path, indexed=True)
+        if target is not None:
+            matches.setdefault(target, target)
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def submission_dir(vault: Path) -> Path:

@@ -50,12 +50,15 @@ EMBED_DIMS = 1024
 BATCH_SIZE = 32  # SiliconFlow accepts up to 32 inputs per call
 TIMEOUT_S = 15  # batch embedding (memory embed / memory sync)
 # The recall hot path must not inherit the batch timeout: one query vector that
-# takes 15 s turns every turn into a 15 s stall. Retrieval uses a short budget
-# — 0.12 s, tuned so the WORST case (timeout + local streaming) stays near
-# 150 ms — and simply runs without the vector stream when the provider is
-# slower. Baseline before this change: a cold query embed took 477 ms, 85% of
-# a 560 ms median recall (batch A measurements).
-QUERY_TIMEOUT_S = 0.12
+# takes 15 s turns every turn into a 15 s stall. But a timeout that is shorter
+# than the provider's real RTT is not a graceful fallback — it silently drops
+# the vector stream on every cache miss. Measured SiliconFlow query RTT on this
+# machine is 265–318 ms; 0.12 s made every uncached recall fail as
+# 'query_unavailable' while the UI still showed healthy vector coverage.
+# 1.0 s keeps ~3x headroom, is still far below the 8 s recall budget and the
+# 15 s batch timeout, and only applies to the first query for a concept set:
+# successful vectors are cached for seven days.
+QUERY_TIMEOUT_S = 1.0
 # Circuit breaker: after this many consecutive failures the provider is treated
 # as down for a cooldown window, so a broken network costs one timeout per
 # window instead of one per query.

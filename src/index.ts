@@ -228,7 +228,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (next.coreConfigPath === undefined) delete cfg.coreConfigPath
     Object.assign(cfg, next)
     resetRecallObservation(cfg)
-    refreshCatchupScope(cfg)
+    refreshCatchupScope(cfg, true)
+    startMemoryCatchup(cfg)
     clearStatsCache()
   }
   installSettingsSection(ctx, NS, Config, config, {
@@ -241,6 +242,19 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
     onChange: refreshConfig,
   })
+  // DSH 0.4.1 commits volatile-only changes into the live config references
+  // and emits loader/volatile-update instead of remounting the plugin. Without
+  // this listener the settings card shows 'saved' while every closure keeps
+  // using the cfg snapshot resolved at apply() time.
+  if (typeof (ctx as { on?: unknown }).on === 'function') {
+    (ctx as { on: (event: string, handler: () => void) => unknown }).on('loader/volatile-update', () => {
+      try {
+        refreshConfig()
+      } catch (error) {
+        ctx.logger?.warn?.(`[${NS}] volatile config refresh failed: ${String(error)}`)
+      }
+    })
+  }
 
   // ---- Optional approval service (memory_setup asks through it) ----
   // `ctx.inject(deps, cb)` is Cordis' plugin() under the hood: the callback gets
@@ -301,8 +315,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // dsh is the lifecycle owner: when the OS schedules fired while this app was
   // not running, replay them now and on an hourly re-check. Nothing due means
   // nothing runs, so the cost of an idle check is one JSON read in the core.
-  const catchupStart = startMemoryCatchup(cfg)
-  if (catchupStart !== 'already-started' && typeof ctx.effect === 'function') {
+  startMemoryCatchup(cfg)
+  if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => stopMemoryCatchup(cfg))
   }
 

@@ -117,7 +117,7 @@ describe('persistent panel search', () => {
     expect(view().input.value).toBe(' note  ')
     expect(view().text).toContain('搜索中…')
     expect(view().sections).toEqual(overview)
-    expect(request).toHaveBeenCalledExactlyOnceWith(`${SEARCH_URL}?q=note`, { cache: 'no-store' })
+    expect(request).toHaveBeenCalledExactlyOnceWith(`${SEARCH_URL}?q=note&hybrid=1`, { cache: 'no-store' })
     await vi.waitFor(() => expect(view().text).toContain(hit.title))
     expect(view().sections).toEqual(overview)
     expect(view().text).toContain('note')

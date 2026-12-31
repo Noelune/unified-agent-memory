@@ -7,8 +7,9 @@ from uuid import uuid4
 
 from ...infra import taskqueue
 from ...infra.store import index_db_for
+from ...infra.store.audit import record_audit
 from ...infra.vault import indexed_files
-from .findings import REVIEWS, ROUTES, Finding, digest, duplicate_gap
+from .findings import GOVERNANCE, REVIEWS, ROUTES, Finding, digest, duplicate_gap
 
 
 CLOSED = {"verified", "not-reproduced", "superseded"}
@@ -183,6 +184,30 @@ def previous_freezes(vault: Path, cases: dict) -> set[str]:
     for path in indexed_files(vault):
         candidates.update((path.name, str(path), path.relative_to(vault).as_posix()))
     return {target for target in candidates if digest(target) in held}
+
+def case_receipts(vault: Path, cases: dict, checked: str, index_frozen: bool) -> None:
+    """Write one audit receipt per case this patrol actually checked."""
+    for operation, case in cases.items():
+        if index_frozen or case.get("checkedAt") != checked:
+            continue
+        if case["status"] == "verified":
+            record_audit(vault, "maintenance", "recover", "doctor", operation=operation,
+                         object_key=operation, outcome="verified", reason_code="recheck_passed",
+                         event_key="verified:" + operation + case["incidentId"])
+        elif case["status"] == "pending" and case.get("result") == "ran":
+            # A governance action that ran and is still pending is an unresolved
+            # decision (for example a deferred conflict), not a failed repair.
+            # Writing recheck_failed here produced a permanent, misleading
+            # '修复失败' activity entry on every catchup while the conflict queue
+            # was simply waiting for its next review deadline.
+            if case.get("action") not in GOVERNANCE:
+                record_audit(vault, "maintenance", "repair", "doctor", operation=operation,
+                             object_key=operation, outcome="failed", reason_code="recheck_failed",
+                             event_key="recheck:" + operation + checked)
+        elif case["status"] == "blocked":
+            record_audit(vault, "maintenance", "repair", "doctor", operation=operation,
+                         object_key=operation, outcome="deferred", reason_code="blocked",
+                         event_key="blocked:" + operation + case.get("incidentId", checked))
 
 
 def finished_check(run_id: str, result: str, scope: str = "patrol") -> dict:

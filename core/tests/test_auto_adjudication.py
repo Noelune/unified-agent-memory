@@ -90,14 +90,15 @@ class AutoAdjudicationTest(unittest.TestCase):
             self.consume()
         self.assertFalse(queue.quarantine_path(self.vault, key).exists())
         self.assertEqual(self.consume()['暂缓'], 1)
-        for days in (1, 7):
+        for days in (1,):
             before = queue.quarantine_path(self.vault, key).read_bytes()
             with patch.object(adjudication, 'record_audit', return_value=False), self.assertRaises(OSError):
                 self.consume(days=days)
             self.assertEqual(queue.quarantine_path(self.vault, key).read_bytes(), before)
             self.assertEqual(self.consume(days=days)['暂缓'], 1)
+        self.assertEqual(self.consume(days=7)['保留旧'], 1)
+        self.assertEqual(queue.read_conflicts(self.vault), [])
         self.assertEqual(self.consume(days=30)['checked'], 0)
-        self.assertEqual(queue.disputed_facts(self.vault), {NEW, OLD})
 
     def test_keep_audit_interruption_cannot_dequeue_or_archive(self):
         self.enqueue()
@@ -257,13 +258,11 @@ class AutoAdjudicationTest(unittest.TestCase):
         self.assertEqual(self.consume()['暂缓'], 1)
         self.assertEqual(self.consume(hours=24)['暂缓'], 1)
         self.assertEqual(self.consume(days=6)['checked'], 0)
-        self.assertEqual(self.consume(days=7)['暂缓'], 1)
+        self.assertEqual(self.consume(days=7)['保留旧'], 1)
+        self.assertEqual(queue.read_conflicts(self.vault), [])
         self.assertEqual(self.consume(days=30)['checked'], 0)
         self.assertEqual(len(self.audits()), 3)
-        self.evidence('probe.md', f'实测：{NEW}')
-        self.assertEqual(self.consume(days=30)['用新'], 1)
-        self.assertEqual(self.consume(days=30)['checked'], 0)
-        self.assertEqual(len(self.audits()), 4)
+        self.assertFalse(self.source.exists())
 
     def test_distinct_verified_projects_coexist(self):
         self.enqueue(OTHER)
@@ -337,6 +336,17 @@ class AutoAdjudicationTest(unittest.TestCase):
         self.assertEqual(self.consume(days=14)['checked'], 0)
         self.assertEqual(self.consume(days=15)['用新'], 1)
 
+    def test_final_fallback_coexists_when_scope_is_still_ambiguous(self):
+        new = NEW.replace('项目：甲', '全局')
+        self.enqueue(new)
+        self.evidence('revision.md', f'原件：{OLD}', f'更正：{OLD} → {new}')
+        self.evidence('probe.md', f'实测：{new}')
+        self.assertEqual(self.consume()['暂缓'], 1)
+        self.assertEqual(self.consume(days=1)['暂缓'], 1)
+        self.assertEqual(self.consume(days=7)['并存'], 1)
+        self.assertEqual(queue.read_conflicts(self.vault), [])
+        self.assertIn('decide:并存', [row['action'] for row in self.audits()])
+
     def test_expired_scanned_new_line_cannot_replace_current_old_value(self):
         other = canonical_path(self.vault, 'rules')
         stamp = '（写入 2026-12-21｜来源：previous.md｜有效至 2026-12-28）'
@@ -380,6 +390,14 @@ class AutoAdjudicationTest(unittest.TestCase):
         self.correction()
         self.assertTrue(catchup.due(self.vault, NOW)['adjudicate'])
         self.assertEqual(catchup.run(self.vault, NOW, config={})['jobs']['adjudicate']['用新'], 1)
+
+    def test_deferred_conflict_is_not_recorded_as_a_failed_repair(self):
+        self.enqueue()
+        report = catchup.run(self.vault, NOW, config={})
+        self.assertEqual(report['jobs']['adjudicate']['暂缓'], 1)
+        rows = audit_rows(self.vault)
+        self.assertEqual([r for r in rows if r['action'] == 'repair' and r['reason_code'] == 'recheck_failed'], [])
+        self.assertTrue(any(r['action'] == 'decide:暂缓' for r in rows))
 
     def test_resume_after_dequeue_does_not_repeat_the_decision(self):
         self.enqueue()

@@ -437,6 +437,29 @@ describe('host settings section and read-only fallback', () => {
     expect((await readRoute(routes, '/status')).recall).toMatchObject({ timeoutMs: 3000, limit: 5, instructions: true })
   })
 
+  it('re-resolves volatile config when the loader emits loader/volatile-update', async () => {
+    const install = vi.fn<typeof installSettingsSection>()
+    const { ctx, routes, events } = makeCtx({ profile: 'desktop', services: { settings: { installSettingsSection: install } } })
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-stub-core-'))
+    try {
+      mkdirSync(join(dir, 'unified_memory'), { recursive: true })
+      writeFileSync(join(dir, 'unified_memory', '__init__.py'), '', 'utf8')
+      writeFileSync(join(dir, 'unified_memory', 'memory.py'),
+        ['import sys', 'sys.stdout.write(\'{"ok":true,"command":"status","data":{"memories":{"count":1,"vectors":1},"index":{"fts5":true}}}\')', ''].join('\n'), 'utf8')
+      let mode = 'check'
+      const config = { vaultPath: 'C:/tmp/vault', pythonPath: process.env.UAM_TEST_PYTHON ?? 'python', corePath: dir,
+        catchupMode: { get: () => mode } }
+      host.apply(ctx as never, config)
+      const handler = events.find(item => item.event === 'loader/volatile-update')?.handler as (() => void) | undefined
+      expect(handler).toBeTypeOf('function')
+      mode = 'write'
+      handler!()
+      expect(await readRoute(routes, '/status')).toMatchObject({ catchupMode: 'write' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('registers the namespace independently of HTTP routes', () => {
     const install = vi.fn<typeof installSettingsSection>()
     const { ctx, tools, routes } = makeCtx({ services: { webServer: undefined, installSettingsSection: install } })
@@ -575,7 +598,7 @@ describe('host plugin contract', () => {
     const { ctx, events } = makeCtx()
     host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
 
-    expect(events.map((e) => e.event)).toEqual(['agent/pre-step'])
+    expect(events.map((e) => e.event)).toEqual(['loader/volatile-update', 'agent/pre-step'])
     expect(typeof events[0]?.handler).toBe('function')
   })
 

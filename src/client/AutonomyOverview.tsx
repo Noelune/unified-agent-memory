@@ -59,6 +59,19 @@ const IMPACT_LABELS: Record<string, string> = {
   stale_retrieval: '检索结果可能过期',
   full_text_unavailable: '全文检索不可用',
 }
+const SCOPE_LABELS: Record<string, string> = {
+  index: '索引与检索', embeddings: '向量检索', canonical: '正文质量', inbox: '待处理提交',
+  conflicts: '争议处理', drift: '事实核验', sync: '同步冲突', classification: '事实分类',
+  'index-scope': '索引范围', orphans: '索引保留',
+}
+const CATCHUP_JOB_LABELS: Record<string, string> = {
+  retry: '重试', promote: '晋升', forget: '遗忘', adjudicate: '裁决', doctor: '巡检',
+  vectors: '向量', drift: '漂移核验', backfill: '回填',
+}
+const CATCHUP_STATUS_LABELS: Record<string, string> = {
+  ran: '已运行', partial: '部分完成', skipped: '已跳过', frozen: '已冻结', failed: '失败',
+  ready: '就绪', ok: '正常', nothing_due: '无到期任务', deferred: '已推迟',
+}
 
 function impactLabel(value: string | null): string | null {
   return value === null ? null : IMPACT_LABELS[value] ?? value
@@ -73,6 +86,8 @@ function runtimeReason(value: string): string {
 function catchupDetailLabel(detail: string): string {
   return detail.trim()
     .replace(/^read-only check:\s*/i, '只读检查：')
+    .replace(/\b(promote|forget|retry|adjudicate|doctor|vectors|drift|backfill)\s+(ran|partial|skipped|frozen|failed|ready|ok|nothing_due|deferred)\b/g,
+      (_, job: string, status: string) => `${CATCHUP_JOB_LABELS[job] ?? job}${CATCHUP_STATUS_LABELS[status] ?? status}`)
     .replace(/\bpromote due\b/g, '晋升到期')
     .replace(/\bforget due\b/g, '遗忘到期')
     .replace(/\bnothing due\b/g, '无到期任务')
@@ -683,7 +698,9 @@ function ActivityPager({ read, onLoadOlder }: {
     try {
       const next = await onLoadOlder(cursor)
       if (next.activity === null) {
-        setOlder(null)
+        // Keep the pages already loaded: a single failed/updated cursor must
+        // not throw away the user's scrollback. The current cursor stays in
+        // place so the same request can be retried.
         setError('活动记录已更新，请重试加载。')
         return
       }
@@ -733,7 +750,7 @@ function anomalyList(data: AutonomySnapshot, anomalies: AutonomyAnomaly[]) {
         影响: impactLabel(entry.impact) ?? withReason(data, 'anomalies[].impact'), 开始时间: timestamp(entry.since, withReason(data, 'anomalies[].since')),
         自动处置: entry.action ?? withReason(data, 'anomalies[].action', '未记录处置'),
         复查结论: verdictChip(entry.verdict, withReason(data, 'anomalies[].verdict')),
-        检查范围: entry.scope ?? withReason(data, 'anomalies'),
+        检查范围: entry.scope ? SCOPE_LABELS[entry.scope] ?? entry.scope : withReason(data, 'anomalies'),
       }),
     )),
   )

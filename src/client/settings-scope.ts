@@ -96,7 +96,14 @@ function accepted(snapshot: ScopeSnapshot, ops: SettingsOp[]): boolean {
   return ops.every((change) => {
     const [key] = change.path
     const present = Object.hasOwn(snapshot.user ?? {}, key)
-    return change.op === 'unset' ? !present : present && snapshot.user?.[key] === change.value
+    if (change.op === 'set') return present && snapshot.user?.[key] === change.value
+    // DSH 0.4.1 SettingsForms normalises an unset of a defaulted field into
+    // an explicit set of the inherited value: the user layer still has the
+    // key after a successful restore. Treat that canonical form as accepted
+    // too, otherwise 'restore automatic value' always reports a false conflict
+    // on the first save and a false failure after refresh.
+    if (!present) return true
+    return Object.hasOwn(snapshot.base ?? {}, key) && Object.is(snapshot.user?.[key], snapshot.base?.[key])
   })
 }
 

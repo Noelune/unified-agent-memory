@@ -139,7 +139,12 @@ export function buildAutonomyPayload(
       state: source === 'unconfigured' ? 'unconfigured' : live?.state ?? null,
       doing: live?.doing ?? null,
       lastDoing: live?.lastDoing ?? null,
-      reason: source === 'unconfigured' || source === 'vault_missing' ? source : live?.reason ?? patrol?.reason ?? null,
+      // A patrol's reason describes the last doctor run, not the current idle
+      // runtime. Only fall back to it when the live runtime is absent; an idle
+      // runtime must keep reason=null so the panel can show the next-due
+      // explanation instead of '无进行中任务 / 原因：补跑巡检'.
+      reason: source === 'unconfigured' || source === 'vault_missing' ? source
+        : live?.reason ?? null,
       runtimeSource: live?.source ?? null,
       startedAt: live?.startedAt ?? null,
       finishedAt: live?.finishedAt ?? null,

@@ -43,7 +43,7 @@ from .contract import scrub
 from .retry_policy import (
     BACKOFF_BASE_S, BACKOFF_CAP_S, CIRCUIT_THRESHOLD, COOLDOWN_S, DONE, FAILED_PERMANENT,
     MAX_ATTEMPTS, QUARANTINED, RETRYABLE, WAITING_EVIDENCE, WAITING_HUMAN, backoff_seconds, iso as _iso,
-    backlog_starts, due,
+    backlog_starts, due, retry_status, wake_deadline,
 )
 
 ERROR_CLASS_STATUS = {"transient": RETRYABLE, "needs_human": WAITING_HUMAN, "permanent": FAILED_PERMANENT,
@@ -389,14 +389,10 @@ def retry(vault: Path, *, key: str | None, all_due: bool, handlers: dict,
         results.append({"key": item["key"], "kind": kind, **result})
     ok = sum(1 for result in results if result["result"] == "ok")
     bad = sum(1 for result in results if result["result"] in ("failed", "unavailable", "probe_failed", "probe_unavailable", "refused"))
+    busy = sum(1 for result in results if result["result"] == "busy")
     probes_run = sum(1 for result in results if result["result"] in ("probe_ok", "probe_failed"))
-    data = {"results": results, "ok": ok, "failed": bad, "reclassified": migrated, "probes": probes_run}
-    if all_due and all(result["result"] in ("backoff", "frozen") for result in results):
-        deadline = policy.retry_deadline(queue, now, blocked)
-        if deadline is not None:
-            data["next_due_ts"] = deadline
-    if bad and ok:
-        return "partial", data
-    if bad:
-        return "failed", data
-    return ("ok" if ok or any(row['result'] == 'wake' for row in results) else "nothing_due"), data
+    data = {"results": results, "ok": ok, "failed": bad, "busy": busy, "reclassified": migrated, "probes": probes_run}
+    deadline = wake_deadline(vault, busy, now, blocked, all_due)
+    if deadline is not None:
+        data["next_due_ts"] = deadline
+    return retry_status(ok, bad, busy, results), data

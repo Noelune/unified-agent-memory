@@ -115,6 +115,18 @@ class RunTest(unittest.TestCase):
         with patch.object(catchup, 'due', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             catchup._check_due(self.vault)
 
+    def test_check_mode_fails_instead_of_passing_for_a_missing_vault(self):
+        missing = self.vault.parent / 'definitely-missing-vault'
+        report = catchup._check_due(missing)
+        self.assertEqual(report['error'], 'vault-missing')
+        self.assertEqual(report['check']['result'], 'failed')
+        self.assertEqual(report['check']['scope'], 'due')
+        self.assertFalse(missing.exists())
+        uninitialised = self.vault.parent / 'empty-vault'
+        uninitialised.mkdir()
+        self.addCleanup(lambda: uninitialised.rmdir() if uninitialised.exists() else None)
+        self.assertEqual(catchup._check_due(uninitialised)['check']['result'], 'failed')
+
     def test_retry_deadline_is_distinct_from_the_plugin_wakeup_and_respects_backoff(self):
         now = WEDNESDAY.timestamp()
         queue = {'items': {name: {'kind': name, 'status': catchup.tasks.RETRYABLE, 'next_after_ts': now + wait}

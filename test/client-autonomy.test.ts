@@ -727,7 +727,7 @@ describe('read-only autonomy overview', () => {
     const runtime = page(read, RuntimePage)
     expectTimes(RuntimePage({ read }), snapshot.generatedAt)
     expect(runtime).toContain(`影响 检索 开始时间 ${timeLabel(snapshot.generatedAt)} 自动处置 已认领`)
-    expect(runtime).toMatch(/检索 · 待核.*自动处置 已认领.*检查范围 index.*开始时间 未知.*未记录处置.*未复现/)
+    expect(runtime).toMatch(/检索 · 待核.*自动处置 已认领.*检查范围 索引与检索.*开始时间 未知.*未记录处置.*未复现/)
     expect(runtime).not.toContain('已修复')
   })
 
@@ -1012,6 +1012,7 @@ describe('read-only autonomy overview', () => {
     expect(overviewText).toContain('只读检查：晋升到期')
     const runtime = page(check, RuntimePage)
     expect(runtime).toContain('无待重试任务')
+    expect(runtime).toContain('补跑明细 只读检查：晋升到期')
     expect(runtime).toContain('补跑明细 只读检查：晋升到期')
     expect(runtime).toContain('仅检查模式：补跑只核对到期任务')
     expect(runtime).toContain('仅检查模式不运行巡检')

@@ -87,7 +87,7 @@ function scopeOf(cfg: PluginConfig) {
     cfg.catchupMode, process.env.UNIFIED_MEMORY_INDEX_DB])
 }
 
-export function refreshCatchupScope(cfg: PluginConfig) {
+export function refreshCatchupScope(cfg: PluginConfig, immediate = false) {
   if (owner !== cfg || scope === scopeOf(cfg)) return
   scope = scopeOf(cfg)
   generation++
@@ -98,6 +98,13 @@ export function refreshCatchupScope(cfg: PluginConfig) {
   nextWake = null
   lastState = { ran: false, detail: null, at: null, failed: false }
   armWake()
+  if (immediate && wake) {
+    if (launch) clearImmediate(launch)
+    launch = setImmediate(() => {
+      launch = undefined
+      wake?.()
+    })
+  }
 }
 
 function armWake(taskDueAt: string | null = null) {
@@ -111,6 +118,10 @@ function armWake(taskDueAt: string | null = null) {
   nextWake = target
   timer = setTimeout(() => {
     timer = undefined
+    // The timer has fired, so nextWake is now in the past. Move it to a
+    // future slot before starting the pass; otherwise catchupObservation()
+    // sees now >= nextWake and reports a live hourly pass as stale/expired.
+    nextWake = Date.now() + RECHECK_MS
     wake?.()
   }, Math.max(0, target - now))
   timer.unref?.()
@@ -223,7 +234,7 @@ async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
     generation++
     const end = Date.now()
     runtime = { state: 'timeout', startedAt: runtime?.state === 'running' ? runtime.startedAt : null,
-      finishedAt: end, mode: null, taskDueAt: null, check: previous }
+      finishedAt: end, mode: null, taskDueAt: null, check: null }
     lastState = { ran: true, failed: true, at: iso(end), detail: 'catch-up timed out' }
   }
   watchdog = setTimeout(timeout, CATCHUP_TIMEOUT_MS)
@@ -241,7 +252,8 @@ async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
   if (result.kind === 'timeout' || end - start >= CATCHUP_TIMEOUT_MS) return timeout()
   const evidence = receipt(result.output, runtime?.state === 'running' ? runtime.startedAt ?? start : start, end)
   runtime = { state: result.ok ? 'idle' : 'failed', startedAt: runtime?.state === 'running' ? runtime.startedAt : null,
-    finishedAt: end, mode: evidence?.mode ?? null, taskDueAt: evidence?.taskDueAt ?? null, check: evidence?.check ?? previous }
+    finishedAt: end, mode: evidence?.mode ?? null, taskDueAt: evidence?.taskDueAt ?? null,
+    check: result.ok ? (evidence?.check ?? previous) : (evidence?.check ?? null) }
   lastState = { ran: true, failed: !result.ok, at: iso(end), detail: result.ok || result.output.trim()
     ? summarize(result.output, !result.ok) : (result.error ?? 'catch-up failed').split('\n')[0] }
 }
@@ -262,7 +274,11 @@ function summarize(stdout: string, includeRetry = false): string {
       promote?: boolean
       forget?: boolean
       drift?: { status?: string }
+      error?: string
+      check?: { result?: string }
     }
+    if (typeof report.error === 'string' && report.error) return 'catch-up failed: ' + report.error
+    if (report.check?.result === 'failed' && !report.jobs) return 'check failed'
     if (typeof report.promote === 'boolean' && !report.jobs) {
       return 'read-only check: ' + ([report.promote && 'promote due', report.forget && 'forget due']
         .filter(Boolean).join(' · ') || 'nothing due')
@@ -293,7 +309,6 @@ function summarize(stdout: string, includeRetry = false): string {
  */
 export function startMemoryCatchup(cfg: PluginConfig, runner: CatchupRunner = defaultRunner): CatchupStart {
   if (started) return 'already-started'
-  started = true
   owner = cfg
   scope = scopeOf(cfg)
   const blocked = () => {
@@ -303,8 +318,15 @@ export function startMemoryCatchup(cfg: PluginConfig, runner: CatchupRunner = de
     return 'invalid-mode'
   }
   const reason = blocked()
-  if (reason) return reason
-  if (runner === defaultRunner && isTestProcess()) return 'skipped-test-process'
+  if (reason) {
+    owner = scope = undefined
+    return reason
+  }
+  if (runner === defaultRunner && isTestProcess()) {
+    owner = scope = undefined
+    return 'skipped-test-process'
+  }
+  started = true
   const tick = (): void => {
     refreshCatchupScope(cfg)
     if (blocked()) return

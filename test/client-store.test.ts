@@ -70,8 +70,13 @@ describe('runSearch', () => {
   it('returns hits when the host answers ok', async () => {
     stubFetch({ body: { ok: true, count: 1, results: [hit('a.md')] } })
     await expect(runSearch('记忆')).resolves.toEqual([hit('a.md')])
-    expect(calls[0].url).toBe('/api/dsh-unified-agent-memory/search?q=%E8%AE%B0%E5%BF%86')
+    expect(calls[0].url).toBe('/api/dsh-unified-agent-memory/search?q=%E8%AE%B0%E5%BF%86&hybrid=1')
     expect(calls[0].init?.cache).toBe('no-store')
+  })
+
+  it('accepts a hybrid hit (line field) and normalises it to snippet', async () => {
+    stubFetch({ body: { ok: true, count: 1, results: [{ doc: 'a.md', title: 'A', line: '匹配行', score: 0.9 }] } })
+    await expect(runSearch('记忆')).resolves.toEqual([{ doc: 'a.md', title: 'A', snippet: '匹配行' }])
   })
 
   it('REJECTS a 200 with ok:false rather than reporting an empty result', async () => {

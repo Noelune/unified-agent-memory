@@ -128,19 +128,21 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
 export function SettingsCard(props: {
   settingsScope?: SettingsScopeBinderLike
   onClose?: () => void
+  close?: () => void
   fallback?: ReturnType<typeof h>
 }) {
   const [view, setView] = useState<CardView>(LOADING)
   useEffect(() => adoptStyles(), [])
   useEffect(() => connectSettingsCard(props.settingsScope, setView), [props.settingsScope])
+  const onClose = props.onClose ?? props.close
   if ((view === UNAVAILABLE || view === UNREADABLE) && props.fallback) return props.fallback
   if (typeof view === 'string') {
     return h('section', { className: 'dsh-memory-settings' },
-      settingsHeader(props.onClose),
+      settingsHeader(onClose),
       h('div', { className: 'dsh-memory-settings-main' },
         h('p', { className: 'dsh-memory-settings-state', role: 'status' }, view),
       ),
     )
   }
-  return h(SettingsForm, { ...view, onClose: props.onClose })
+  return h(SettingsForm, { ...view, onClose })
 }

@@ -401,7 +401,7 @@ describe('GET /autonomy', () => {
     publishPatrol(root, vault, 'clean')
     const clean = JSON.parse(publishPatrol(root, vault, 'clean'))
     expect((await request()).json).toMatchObject({ anomalies: [], anomalyCheckId: clean.data.runId,
-      system: { lastCheckId: clean.data.runId, lastCheckAt: clean.generatedAt, lastCheckResult: '检查通过', reason: '补跑巡检' } })
+      system: { lastCheckId: clean.data.runId, lastCheckAt: clean.generatedAt, lastCheckResult: '检查通过', reason: null } })
     const other = vi.spyOn(catchup, 'catchupObservation').mockReturnValue({ state: 'failed', mode: null, doing: null,
       source: 'plugin', lastDoing: null, reason: 'catchup_failed', startedAt: null, finishedAt: null, heartbeatAt: null,
       nextDueAt: null, taskDueAt: null, check: { runId: 'unrelated', scope: 'patrol', result: 'failed', finishedAt: clean.generatedAt } })

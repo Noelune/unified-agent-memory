@@ -134,6 +134,29 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertFalse(tasks.due(self.vault, START + 2099))
         self.assertTrue(tasks.due(self.vault, START + 2100))
 
+    def test_busy_dependency_is_reported_and_scheduled_not_hidden(self):
+        item = self.fail(kind='stage:a', dependency='dep')
+        handler = Mock()
+        with taskqueue.executing(self.vault, 'dep', wait=False) as acquired:
+            self.assertTrue(acquired)
+            status, data = tasks.retry(self.vault, key=None, all_due=True,
+                                       handlers={'stage:a': handler}, now=START + 300)
+        self.assertEqual(status, 'deferred')
+        self.assertEqual(data['busy'], 1)
+        self.assertEqual(data['results'][0]['result'], 'busy')
+        self.assertEqual(data['next_due_ts'], START + 360)
+        self.assertEqual(self.item(item['key'])['status'], tasks.RETRYABLE)
+        handler.assert_not_called()
+
+    def test_retry_failure_publishes_its_backoff_deadline(self):
+        item = self.fail(kind='stage:a', dependency='dep')
+        handler = Mock(side_effect=OSError('offline'))
+        status, data = tasks.retry(self.vault, key=None, all_due=True,
+                                   handlers={'stage:a': handler}, now=START + 300)
+        self.assertEqual(status, 'failed')
+        self.assertEqual(data['next_due_ts'], self.item(item['key'])['next_after_ts'])
+        self.assertGreater(data['next_due_ts'], START + 300)
+
     def test_restart_and_concurrent_wakeups_probe_once_without_delivering(self):
         entered, release = threading.Event(), threading.Event()
 

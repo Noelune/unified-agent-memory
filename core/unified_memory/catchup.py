@@ -50,7 +50,7 @@ from .infra.config import ConfigError, read_active_config, resolve_vault, use_co
 from .infra.schedule import mark_schedule_run, read_schedule_state
 from .infra.store import update_index
 from .infra.store.audit import execution_batch
-from .infra.vault import ensure_vault
+from .infra.vault import canonical_dir, ensure_vault
 
 DRIFT_DAILY_LIMIT = 10  # provenance facts re-checked per day (LLM cost ceiling)
 CATCHUP_MODE_ENV = "UNIFIED_MEMORY_CATCHUP_MODE"
@@ -151,6 +151,9 @@ def _run_promote_job(vault: Path, plan: dict) -> dict:
 
 def _check_due(vault: Path, now: dt.datetime | None = None) -> dict:
     run_id = uuid4().hex
+    if not vault.is_dir() or not canonical_dir(vault).is_dir():
+        return {"effectiveMode": "check", "error": "vault-missing",
+                "check": dispatch.finished_check(run_id, "failed", "due")}
     try:
         report = due(vault, now)
     except (OSError, ValueError, taskqueue.QueueCorrupt):
@@ -195,7 +198,7 @@ def _retry_jobs(vault: Path, clock: dt.datetime, frozen: set[str], report: dict)
         report["taskDueAt"] = _task_due_at(data)
         if any(item.get("result") == "frozen" for item in data.get("results", [])):
             report["retryFrozen"] = True
-        counts = {name: data.get(name, 0) for name in ("ok", "failed", "probes", "reclassified")}
+        counts = {name: data.get(name, 0) for name in ("ok", "failed", "probes", "reclassified", "busy")}
         report["jobs"]["retry"] = {"status": status, **counts}
     except Exception as exc:
         report["jobs"]["retry"] = {"status": "failed", "detail": type(exc).__name__}
