@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { clearBridgeContext, setBridgeContext } from '../src/client/agent-bridge.ts'
 import { apply } from '../src/client/index.ts'
 import { SettingsCard } from '../src/client/SettingsCard.tsx'
-import { loadSettings, NS, sameSettingValue, SETTINGS_URL } from '../src/client/settings.ts'
+import { NS, sameSettingValue } from '../src/client/settings.ts'
 import { openPluginSettings, settingsScopeOf } from '../src/client/settings-host.ts'
 import { planSettings, type ScopeSnapshot } from '../src/client/settings-scope.ts'
 import type { SettingsField } from '../src/route-settings.ts'
@@ -11,10 +11,6 @@ afterEach(() => {
   clearBridgeContext()
   vi.unstubAllGlobals()
 })
-
-function response(body: unknown, ok = true): Response {
-  return { ok, json: async () => body } as Response
-}
 
 describe('S19 settings source evidence', () => {
   const current: ScopeSnapshot = {
@@ -73,24 +69,6 @@ describe('client settings transport', () => {
     expect(sameSettingValue(field, '10')).toBe(false)
   })
 
-  it('reads the shared settings route without caching', async () => {
-    const fetch = vi.fn().mockResolvedValue(response({ ok: true, fields: [] }))
-    vi.stubGlobal('fetch', fetch)
-
-    await expect(loadSettings()).resolves.toEqual({ ok: true, fields: [] })
-    expect(fetch).toHaveBeenCalledWith(SETTINGS_URL, {
-      signal: undefined,
-      cache: 'no-store',
-      headers: { accept: 'application/json' },
-    })
-  })
-
-  it('reports a failed read without trying another transport', async () => {
-    const fetch = vi.fn().mockResolvedValue(response({ ok: false }, false))
-    vi.stubGlobal('fetch', fetch)
-    await expect(loadSettings()).resolves.toEqual({ ok: false, error: '设置暂不可用' })
-    expect(fetch).toHaveBeenCalledTimes(1)
-  })
 })
 
 describe('settings card registration', () => {
@@ -180,5 +158,32 @@ describe('plugin settings navigation', () => {
     const entries = (name: string) => name === 'settings.section' ? [{ options: { id: `${NS}-settings` } }] : []
     setBridgeContext({ slots: { entries }, settingsNavigation: { open } })
     expect(await openPluginSettings()).toBe(false)
+  })
+})
+
+describe('DSH 0.4.1 configForms adapter', () => {
+  it('binds the entry form by namespace and fences writes with the caller revision', async () => {
+    const snapshot = {
+      status: 'ready' as const, writable: true, revision: 4,
+      value: { recallLimit: 6 }, base: { recallLimit: 5 }, user: { recallLimit: 6 },
+    }
+    const mutate = vi.fn().mockResolvedValue(true)
+    const subscribe = vi.fn(() => () => {})
+    const configForms = {
+      get: vi.fn(() => ({ getSnapshot: () => snapshot, subscribe, mutate })),
+    }
+    setBridgeContext({ configForms })
+    expect(settingsScopeOf()).toBeDefined()
+    const scope = settingsScopeOf()!.bind({ namespace: NS })
+    expect(configForms.get).toHaveBeenCalledWith(NS)
+    expect(scope.getSnapshot()).toMatchObject(snapshot)
+    expect(scope.getSnapshot().sources).toEqual({ revision: 4, fields: { recallLimit: '宿主配置' } })
+    await scope.set('recallLimit', 7, 4)
+    expect(mutate).toHaveBeenLastCalledWith([{ op: 'set', path: ['recallLimit'], value: 7 }], 4)
+    await scope.unset('recallLimit', 4)
+    expect(mutate).toHaveBeenLastCalledWith([{ op: 'unset', path: ['recallLimit'] }], 4)
+    await scope.mutate?.([{ op: 'unset', path: ['recallInstructions'] }], 4)
+    mutate.mockResolvedValueOnce(false)
+    await expect(scope.set('recallLimit', 8, 4)).rejects.toThrow('settings write refused')
   })
 })

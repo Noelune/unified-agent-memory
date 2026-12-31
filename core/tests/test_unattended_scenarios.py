@@ -83,7 +83,7 @@ def install_simulation():
     from unified_memory.app.lifecycle import adapters
 
     def log(name):
-        with (root / 'provider.log').open('a', encoding='utf-8') as stream:
+        with (root / 'provider.log').open('a', encoding='utf-8', newline='\n') as stream:
             stream.write(name + '\n')
 
     def vectors(texts, timeout_s=None):

@@ -61,7 +61,7 @@ function readRecallWindow(vaultPath: string, raw: unknown, observation: StatusSn
   return { ...recallMetrics(raw, meta.coverage, !!window, { reasons: unknown, keepValidSource: true }), window }
 }
 
-function parseSnapshot(vaultPath: string, raw: string, recordRecall: boolean): StatusSnapshot {
+function parseSnapshot(vaultPath: string, raw: string, recordRecall: boolean, checkMode: boolean): StatusSnapshot {
   const envelope: unknown = JSON.parse(raw)
   if (!record(envelope) || envelope.ok !== true || envelope.command !== 'status' || !record(envelope.data)) {
     return unavailableSnapshot('invalid_snapshot')
@@ -108,7 +108,8 @@ function parseSnapshot(vaultPath: string, raw: string, recordRecall: boolean): S
       if (reason) unknown[path] ??= reason
     }
   }
-  if (!recordRecall && !reportedRecall) unknown.recall ??= 'recall_recording_disabled'
+  if (!recordRecall && !reportedRecall) unknown.recall ??= checkMode
+    ? 'recall_recording_check_mode' : 'recall_recording_disabled'
   return {
     source: index ? 'status' : 'index_unavailable',
     stats,
@@ -132,7 +133,7 @@ export async function readStatusSnapshot(cfg: PluginConfig, observedSince = ''):
       env: { PYTHONDONTWRITEBYTECODE: '1', UNIFIED_MEMORY_RECALL_SINCE: enabled ? observedSince : '' },
     })
     if (!result.ok) return unavailableSnapshot('read_failed')
-    return parseSnapshot(cfg.vaultPath, result.output, enabled)
+    return parseSnapshot(cfg.vaultPath, result.output, enabled, cfg.catchupMode === 'check')
   } catch (error) {
     return unavailableSnapshot(error instanceof SyntaxError ? 'invalid_snapshot' : 'read_failed')
   }

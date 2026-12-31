@@ -972,4 +972,67 @@ describe('read-only autonomy overview', () => {
     expect(content).toMatch(/<b>2<\/b>.*<b>3<\/b>.*<b>1<\/b>.*<b>0<\/b>/)
     expect(activity[0].at).toBeNull()
   })
+
+  it('never rounds a non-total share to 100% or a small non-zero share to 0%', () => {
+    const large = measuredHealth({
+      effective: 2278, effectiveFacts: 2161, isolated: 0, disputed: 2, dormant: 0, comparable: true,
+    })
+    const result = library(large)
+    expect(result.content).toContain('共 2163 条，有效占总存量 99.9%')
+    expect(result.content).toContain('其余分类共 2 条')
+    expect(result.content).toContain('99.9%')
+    expect(result.content).toContain('<0.1%')
+    expect(result.content).not.toContain('有效占总存量 100%')
+    expect(result.content).not.toMatch(/争议\s*2\s+0%/)
+  })
+
+  it('explains idle and check-mode read-only limits without calling them unknown', () => {
+    const check = live(parseAutonomy({
+      ...snapshot,
+      system: {
+        ...snapshot.system, state: 'idle', doing: null, reason: null, configuredMode: 'check',
+        runtimeSource: 'plugin', lastCheckResult: '仅核对到期任务：检查通过', taskDueAt: null,
+        catchupDetail: 'read-only check: promote due',
+      },
+      anomalies: null,
+      activity: [],
+      recall: createAutonomyMock().recall,
+      unknown: {
+        anomalies: 'check_mode_no_patrol', recall: 'recall_recording_check_mode',
+        'recall.window': 'recall_recording_check_mode', 'recall.injected': 'recall_recording_check_mode',
+        'health.backlogState': 'queue_state_unavailable', 'health.oldestBacklogHours': 'queue_times_unavailable',
+      },
+    }))
+    const overviewText = overview(check)
+    expect(overviewText).toContain('无进行中任务（空闲）')
+    expect(overviewText).toContain('当前无进行中任务；下次到期')
+    expect(overviewText).not.toContain('当前动作未知')
+    expect(overviewText).not.toContain('原因未知')
+    expect(overviewText).toContain('未知（仅检查模式不记录召回）')
+    expect(overviewText).toContain('只读检查：晋升到期')
+    const runtime = page(check, RuntimePage)
+    expect(runtime).toContain('无待重试任务')
+    expect(runtime).toContain('补跑明细 只读检查：晋升到期')
+    expect(runtime).toContain('仅检查模式：补跑只核对到期任务')
+    expect(runtime).toContain('仅检查模式不运行巡检')
+    const libraryText = library(check.data).content
+    expect(libraryText).toContain('仅检查模式不采集召回回执')
+    expect(libraryText).toContain('仅检查模式不采集召回来源回执')
+    expect(libraryText).not.toContain('召回记录未开启')
+    expect(libraryText).not.toContain('反馈覆盖率未知')
+  })
+
+  it('renders server resultText and withheld reason states without recreating them', () => {
+    const data = live(parseAutonomy({
+      ...snapshot,
+      activity: [{
+        ...snapshot.activity[0], kind: 'promote', result: 'promoted', resultText: '晋升 3 条',
+        reason: null, reasonState: 'withheld',
+      }],
+      unknown: { 'activity[].reason': 'reason_unavailable' },
+    }))
+    const content = page(data, ActivityPage)
+    expect(content).toContain('晋升 3 条 · 记录甲')
+    expect(content).toContain('原因未展示（已隐藏敏感内容）')
+  })
 })

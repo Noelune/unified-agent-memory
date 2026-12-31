@@ -19,6 +19,8 @@ export interface AutonomyActivity {
   at: string | null
   kind: string | null
   result: string | null
+  resultText?: string | null
+  reasonState?: 'recorded' | 'unrecorded' | 'withheld' | null
   reason: string | null
   object: string | null
 }
@@ -44,6 +46,7 @@ export interface AutonomySnapshot {
   system: {
     lastCheckId?: string | null
     configuredMode?: string | null
+    catchupDetail?: string | null
     lastDoing?: string | null
     taskDueAt?: string | null
     runtimeSource?: string | null
@@ -133,65 +136,6 @@ export function createAutonomyMock(): AutonomySnapshot {
 }
 
 /**
- * Shape of the status route payload (`src/index.ts`).
- *
- * `latestVersion` / `updateAvailable` are null while the npm check is still in
- * flight or when it could not reach the registry, so both are modelled as
- * nullable rather than defaulted to false — "unknown" is not "no update".
- *
- * `index` / `stats` are null when the host could not read the core. They stay
- * nullable all the way to the view: absent counts render as "—", never as 0.
- */
-export interface StatusPayload {
-  ok?: boolean
-  configured?: boolean
-  vaultPath?: string
-  pythonPath?: string
-  corePath?: string
-  version?: string
-  latestVersion?: string | null
-  updateAvailable?: boolean | null
-  /**
-   * The submission prefix and where it came from.
-   *
-   * Two runtimes sharing one vault must be visibly different, and a `fallback`
-   * source means they are not — the pending queue flags exactly that, so the
-   * field has to survive to the client rather than stopping at the route.
-   */
-  agentName?: string
-  agentSource?: string
-  /**
-   * Automatic recall's live settings.
-   *
-   * Its failure mode is "nothing happens", which is indistinguishable from
-   * "nothing matched" unless the mode is on screen.
-   */
-  recall?: {
-    mode?: string
-    limit?: number
-    maxChars?: number
-    minQueryChars?: number
-    timeoutMs?: number
-    instructions?: boolean
-  }
-  /**
-   * The last lifecycle catch-up pass.
-   *
-   * Its absence (null/undefined) and `ran: false` mean different things: the
-   * former is a host too old to report, the latter a pass that has started but
-   * has not answered yet. Only the latter gets a "检查中" row.
-   */
-  catchup?: {
-    ran?: boolean
-    detail?: string | null
-    at?: string | null
-    failed?: boolean
-  } | null
-  index?: { ok: boolean } | null
-  stats?: { memories: number; vectors: number; pending: number } | null
-}
-
-/**
  * One search hit, as the panel renders it.
  *
  * `title` is usually the note stem and `snippet` the matched line, but both come
@@ -202,52 +146,6 @@ export interface SearchHit {
   title: string
   snippet: string
 }
-
-/** One day (or bucket) of a `daily` / `access` series. */
-export interface DayCount { date: string; count: number }
-
-/** A `types` bucket: the memory kind and how many of it. */
-export interface TypeCount { type: string; count: number }
-
-/** An `importance` bucket on the 0–1 scale. */
-export interface ImportanceCount { value: number; count: number }
-
-/**
- * One `top` entry: a corpus label, rendered as text.
- *
- * `untrusted` is always true — the labels are written by other agents, and the
- * renderer keys off this flag to avoid treating a label as trusted markup. It is
- * pinned to the literal `true` rather than `boolean` so a caller cannot pass a
- * falsy value through without a type error.
- */
-export interface TopEntry { id: string; label: string; count: number; untrusted: true }
-
-/**
- * The `/stats` aggregate payload, normalized.
- *
- * Every series is ALWAYS an array and every total is always a number: the route
- * documents this shape, but a missing or malformed field must not hand the
- * geometry helpers an `undefined` to call `.length` on. `data:null` (below) is
- * how "the core could not be read" travels — never an all-zero dataset.
- */
-export interface StatsData {
-  daily: DayCount[]
-  access: DayCount[]
-  types: TypeCount[]
-  importance: ImportanceCount[]
-  top: TopEntry[]
-  span: { start: string | null; end: string | null }
-  totals: { memories: number; vectors: number; accesses: number; inbox: number }
-}
-
-/**
- * The console's view of a stats read.
- *
- * `error` means the route reported a degraded core (`ok:false`) or the transport
- * failed; `data` is null in that case. It does NOT mean "0 memories" — an empty
- * vault yields `status:'ok'` with empty arrays, so the UI can say the right thing.
- */
-export interface StatsPayload { status: 'ok' | 'loading' | 'error'; data: StatsData | null }
 
 /** One issue from the core's own health report. */
 export interface DoctorIssue {

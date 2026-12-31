@@ -419,11 +419,15 @@ describe('host settings section and read-only fallback', () => {
     const config = { recallTimeoutMs: 3000, unrelated: { visible: true } }
     host.apply(ctx as never, config)
     const hooks = installSection.mock.calls[0][4]
-    expect(() => hooks.validate(Config({}))).not.toThrow()
-    expect(() => hooks.validate(Config(structuredClone(config)))).not.toThrow()
+    const plain = (value: unknown) => Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, field]) => [
+      key, field && typeof field === 'object' && typeof (field as { get?: unknown }).get === 'function'
+        ? (field as { get: () => unknown }).get() : field,
+    ]))
+    expect(() => hooks.validate(plain(Config({})))).not.toThrow()
+    expect(() => hooks.validate(plain(Config(structuredClone(config))))).not.toThrow()
     expect(() => hooks.validate({ unrelated: { visible: false } })).toThrow()
     expect(() => hooks.validate({ recallLimit: 30 })).toThrow()
-    hooks.setSource(() => Config({ ...config, ...user }))
+    hooks.setSource(() => plain(Config({ ...config, ...user })))
     hooks.onChange()
     expect(await readRoute(routes, '/status')).toMatchObject({
       agentName: 'dsh-web', recall: { mode: 'always', timeoutMs: 3000, limit: 7, instructions: false },

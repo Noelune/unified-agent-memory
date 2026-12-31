@@ -40,6 +40,7 @@ export function buildAutonomyPayload(
   request: { scope: string; url?: string },
   runtime: ReturnType<typeof catchupObservation> = null,
   doctor: DoctorPayload | null = null,
+  catchupDetail: string | null = null,
 ) {
   const { source, index } = snapshot
   const available = source === 'status' || source === 'index_unavailable'
@@ -98,7 +99,11 @@ export function buildAutonomyPayload(
     if (activity.some(event => event.reason === null)) unknown['activity[].reason'] = 'reason_unavailable'
     if (activity.some(event => !event.at)) unknown['activity[].at'] = 'invalid_audit_time'
   }
-  if (!fromPatrol) unknown.anomalies = signals ? 'index_signals_only' : doctor?.reason ?? 'no_matching_patrol'
+  if (!fromPatrol) {
+    unknown.anomalies = signals ? 'index_signals_only'
+      : configuredMode === 'check' ? 'check_mode_no_patrol'
+        : doctor?.reason ?? 'no_matching_patrol'
+  }
   if (anomalies?.some(item => !item.since)) unknown['anomalies[].since'] = 'no_incident_history'
   if (anomalies?.some(item => !item.action)) unknown['anomalies[].action'] = 'no_linked_receipt'
   if (anomalies?.some(item => !item.verdict)) unknown['anomalies[].verdict'] = 'no_linked_receipt'
@@ -112,7 +117,8 @@ export function buildAutonomyPayload(
   if (!comparable) missing('health.comparable', 'incomparable_inventory')
   if (health.backlogState === 'unknown') missing('health.backlogState', 'queue_state_unavailable')
   if (health.oldestBacklogHours === null && health.backlogState !== 'empty') missing('health.oldestBacklogHours', 'queue_times_unavailable')
-  if (!reportedRecall) missing('recall', 'no_attributed_recall_window')
+  if (!reportedRecall) missing('recall', configuredMode === 'check'
+    ? 'recall_recording_check_mode' : 'no_attributed_recall_window')
   if (!recall.window) missing('recall.window', unknown.recall ?? 'recall_metadata_unverified')
   const recallReasons = {
     initiated: 'not_reported', injected: 'host_receipt_unavailable', adopted: 'adoption_unconfirmed',
@@ -147,6 +153,7 @@ export function buildAutonomyPayload(
       ...(evidence ? { coverageEvidence: evidence } : {}),
       inspectionModelCalls: null,
       configuredMode,
+      catchupDetail: catchupDetail && catchupDetail.length <= 200 ? catchupDetail : null,
     },
     activity,
     activityPage: page?.activityPage ?? null,

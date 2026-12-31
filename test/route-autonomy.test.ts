@@ -32,7 +32,7 @@ let root: string
 let vault: string
 let indexPath: string
 
-function boot(vaultPath = vault) {
+function boot(vaultPath = vault, config: Record<string, unknown> = {}) {
   const handlers = new Map<string, Handler>()
   const install = vi.fn()
   const services: Record<string, unknown> = {
@@ -45,7 +45,7 @@ function boot(vaultPath = vault) {
     on: vi.fn(),
     logger: { warn: vi.fn() },
   }
-  host.apply(ctx as never, { vaultPath, pythonPath: process.env.UAM_TEST_PYTHON ?? 'python' })
+  host.apply(ctx as never, { vaultPath, pythonPath: process.env.UAM_TEST_PYTHON ?? 'python', ...config })
   const request = async (path = AUTONOMY_PATH, options: Partial<RouteReq> = {}) => {
     const result = { code: 0, headers: {} as Record<string, string>, body: '' }
     await handlers.get(path)!({
@@ -989,5 +989,17 @@ commit(Path(sys.argv[1]))
     expect(previous.json).toMatchObject({ batchId: null, stats: null })
     expect((await request()).json.health.effective).toBe(1)
     expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('names check mode as the limit for patrol and recall observations', async () => {
+    seed()
+    vi.spyOn(utils, 'runCore').mockResolvedValue(status({ vault }))
+    const { json } = await boot(vault, { catchupMode: 'check' }).request()
+    expect(json.system.configuredMode).toBe('check')
+    expect(json.anomalies).toBeNull()
+    expect(json.unknown.anomalies).toBe('check_mode_no_patrol')
+    expect(json.unknown.recall).toBe('recall_recording_check_mode')
+    expect(json.unknown['recall.window']).toBe('recall_recording_check_mode')
+    expect(json.unknown['recall.injected']).toBe('recall_recording_check_mode')
   })
 })

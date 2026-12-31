@@ -103,7 +103,7 @@ class PatrolDuplicatesTest(unittest.TestCase):
 
     def test_new_dispute_under_lock_invalidates_an_already_built_plan(self):
         text = "- changing\n- changing\n"
-        self.note.write_text(text, encoding="utf-8")
+        self.note.write_bytes(text.encode("utf-8"))
         version = hashlib.sha256(text.encode()).hexdigest()
         apply = vault_mod.apply
 
@@ -118,11 +118,18 @@ class PatrolDuplicatesTest(unittest.TestCase):
 
     def test_unreadable_backup_aborts_before_rewriting_canonical_note(self):
         text = "- original\n- original\n"
-        self.note.write_text(text, encoding="utf-8")
+        self.note.write_bytes(text.encode("utf-8"))
         version = hashlib.sha256(text.encode()).hexdigest()
-        with patch.object(vault_mod, "atomic_write", return_value=None), self.assertRaises(OSError):
+        with patch.object(vault_mod, "atomic_create", return_value=False), self.assertRaises(OSError):
             repair.repair_duplicates(self.vault, self.note, version)
         self.assertEqual(self.note.read_text(encoding="utf-8"), text)
+
+    def test_crlf_repair_preserves_windows_newline_bytes(self):
+        original = b"- repeated\r\n- repeated\r\n"
+        self.note.write_bytes(original)
+        removed = repair.repair_duplicates(self.vault, self.note, hashlib.sha256(original).hexdigest())
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.note.read_bytes(), b"- repeated\r\n")
 
     def test_patrol_preserves_identity_and_protected_rows_and_is_reversible(self):
         protected = ('- 【待证】check me\n' * 2 + '- held fact\n' * 2 + '- 示例：template\n' * 2

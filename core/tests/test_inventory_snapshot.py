@@ -161,6 +161,16 @@ class InventorySnapshotTest(unittest.TestCase):
         self.assertFalse(result['comparable'])
         self.assertEqual(result['disputed'], 0)
 
+    def test_legacy_archive_isolated_in_a_subdirectory_no_longer_blocks_inventory(self):
+        self.empty_queues()
+        legacy = forget_dir(self.vault) / 'legacy-unmapped-20261231'
+        legacy.mkdir(parents=True)
+        (legacy / self.doc.name).write_bytes('- legacy\r\n- legacy\r\n'.encode('utf-8'))
+        result = self.snapshot()
+        self.assertTrue(result['comparable'])
+        self.assertEqual(result['dormant'], 0)
+        self.assertIsNotNone(result['effectiveFacts'])
+
     def test_retry_age_first_capture_completion_and_future_or_missing_time(self):
         self.empty_queues()
         now = self.now.timestamp()

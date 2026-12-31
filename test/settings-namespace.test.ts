@@ -4,11 +4,19 @@ import { applySettingsPatch, SETTINGS_KEYS } from '../src/route-settings.ts'
 import { Config, NS, validate } from '../src/settings-namespace.ts'
 import { resolveConfig } from '../src/utils.ts'
 
+/** Schema-resolved plain values; volatile fields carry getters on 0.4.1+. */
+function resolved(schemaResult: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(schemaResult).map(([key, value]) => [
+    key, value && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function'
+      ? (value as { get: () => unknown }).get() : value,
+  ]))
+}
+
 describe('memory settings namespace', () => {
   it('declares exactly the existing eleven fields with their unconfigured defaults', () => {
     expect(NS).toBe('dsh-unified-agent-memory')
     expect(Object.keys(Config.dict!)).toEqual(SETTINGS_KEYS)
-    expect(Config({})).toEqual({
+    expect(resolved(Config({}))).toEqual({
       vaultPath: '', pythonPath: 'python', corePath: fileURLToPath(new URL('../core', import.meta.url)),
       agentName: 'dsh', catchupMode: 'write', recall: 'auto', recallLimit: 5,
       recallMaxChars: 1600, recallMinQueryChars: 6, recallTimeoutMs: 8000, recallInstructions: true,
@@ -37,7 +45,7 @@ describe('memory settings namespace', () => {
     const values = { ...input, recallLimit: 9, recallMaxChars: 2400, recallMinQueryChars: 0, recallTimeoutMs: 12000 }
     expect(validate(input)).toEqual({ ok: true, values })
     expect(applySettingsPatch({}, { values: input })).toEqual({ ok: true, config: values })
-    expect(Config(values)).toEqual(values)
+    expect(resolved(Config(values))).toEqual(values)
     expect(input.recallLimit).toBe('9')
   })
 
@@ -48,7 +56,7 @@ describe('memory settings namespace', () => {
     ['recallTimeoutMs', 1000, 60_000],
   ] as const)('enforces inclusive integer bounds for %s', (key, min, max) => {
     for (const value of [min, max]) {
-      expect(Config({ [key]: value })[key]).toBe(value)
+      expect(resolved(Config({ [key]: value }))[key]).toBe(value)
       expect(validate({ [key]: String(value) })).toEqual({ ok: true, values: { [key]: value } })
     }
     for (const value of [min - 1, max + 1, min + 0.5, NaN, Infinity, ' ', false]) {
@@ -60,7 +68,7 @@ describe('memory settings namespace', () => {
   it('accepts supported path forms, text lengths, and both modes of lifecycle operation', () => {
     for (const vaultPath of ['/vault', '\\vault', 'C:/vault', 'C:\\vault']) {
       const values = { vaultPath, pythonPath: 'p'.repeat(4096), catchupMode: 'write', recall: 'off' } as const
-      expect(Config(values)).toMatchObject(values)
+      expect(resolved(Config(values))).toMatchObject(values)
       expect(validate(values)).toEqual({ ok: true, values })
     }
   })

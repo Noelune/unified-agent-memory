@@ -14,7 +14,7 @@ import { Console, SearchSurface } from './Console.tsx'
 import { MemoryGlyph, MemoryIcon, type MemoryIconName } from './Icons.tsx'
 import { openPluginSettings } from './settings-host.ts'
 import { adoptStyles } from './styles.ts'
-import { setOpen, updateSearch, useMemoryOpen, useMemoryState } from './store.ts'
+import { loadActivityPage, setOpen, updateSearch, useMemoryOpen, useMemoryState } from './store.ts'
 
 const triggerRef: { current: HTMLButtonElement | null } = { current: null }
 
@@ -194,7 +194,7 @@ export function MemoryPanel() {
             role: 'tabpanel',
             'aria-labelledby': 'dsh-memory-tab-activity',
             tabIndex: 0,
-          }, h(ActivityPage, { read: autonomy }))
+          }, h(ActivityPage, { read: autonomy, onLoadOlder: loadActivityPage }))
         : h('div', {
           id: `dsh-memory-page-${activePage}`,
           className: 'dsh-memory-page-panel',

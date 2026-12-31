@@ -95,6 +95,7 @@ export function parseAutonomy(value: unknown): AutonomySnapshot {
     system: {
       ...('lastCheckId' in system ? { lastCheckId: text(system.lastCheckId) } : {}),
       ...('configuredMode' in system ? { configuredMode: text(system.configuredMode) } : {}),
+      ...('catchupDetail' in system ? { catchupDetail: text(system.catchupDetail) } : {}),
       ...('taskDueAt' in system ? { taskDueAt: text(system.taskDueAt) } : {}),
       ...('lastDoing' in system ? { lastDoing: text(system.lastDoing) } : {}),
       ...('runtimeSource' in system ? {
@@ -109,6 +110,9 @@ export function parseAutonomy(value: unknown): AutonomySnapshot {
     activity: rows('activity' in snapshot ? snapshot.activity : null, row => ({
       id: typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0 ? String(row.id) : text(row.id),
       batchId: text(row.batchId), at: text(row.at), kind: text(row.kind), result: text(row.result),
+      ...(text(row.resultText) ? { resultText: text(row.resultText) } : {}),
+      ...(row.reasonState === 'recorded' || row.reasonState === 'unrecorded' || row.reasonState === 'withheld'
+        ? { reasonState: row.reasonState } : {}),
       ...('eventId' in row || 'countScope' in row || 'operationId' in row ? {
         groupId: text(row.groupId), eventId: text(row.eventId), attemptId: text(row.attemptId),
         scopeId: text(row.scopeId), operationId: text(row.operationId), objectId: text(row.objectId),

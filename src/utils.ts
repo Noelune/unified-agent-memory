@@ -210,6 +210,18 @@ export function resolveCatchupMode(value: unknown): CatchupMode {
   return value === 'check' ? 'check' : 'invalid'
 }
 
+/** Read a schemastery volatile field; plain values pass through unchanged. */
+function plainConfigValue(value: unknown): unknown {
+  if (value && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function') {
+    try {
+      return plainConfigValue((value as { get: () => unknown }).get())
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
 export function createConfigResolver(opts: ResolveOptions = {}) {
   const env = opts.env ?? process.env
   const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
@@ -219,7 +231,8 @@ export function createConfigResolver(opts: ResolveOptions = {}) {
     : join(home, '.unified-memory.yaml')
   let fileVault: string | undefined
 
-  return (config: Record<string, unknown> = {}): ResolvedConfig => {
+  return (input: Record<string, unknown> = {}): ResolvedConfig => {
+    const config = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, plainConfigValue(value)]))
     if (fileVault === undefined) fileVault = readCoreConfigVault(configPath, Boolean(custom))
     const override = config.vaultPath || env.UNIFIED_MEMORY_VAULT
     const vaultPath = String(override || fileVault)

@@ -15,17 +15,17 @@ function integer({ min, max, fallback }: NumberLimits) {
 }
 
 export const Config = Schema.object({
-  vaultPath: Schema.string().max(TEXT_LIMIT).pattern(ABSOLUTE_OR_EMPTY_PATH).default(''),
-  pythonPath: Schema.string().min(1).max(TEXT_LIMIT).default('python'),
-  corePath: Schema.string().min(1).max(TEXT_LIMIT).pattern(ABSOLUTE_OR_EMPTY_PATH).default(DEFAULT_CORE_PATH),
-  agentName: Schema.string().pattern(AGENT_NAME).default('dsh'),
-  catchupMode: Schema.union(SELECT_OPTIONS.catchupMode).default('write'),
-  recall: Schema.union(SELECT_OPTIONS.recall).default('auto'),
-  recallLimit: integer(NUMBER_LIMITS.recallLimit),
-  recallMaxChars: integer(NUMBER_LIMITS.recallMaxChars),
-  recallMinQueryChars: integer(NUMBER_LIMITS.recallMinQueryChars),
-  recallTimeoutMs: integer(NUMBER_LIMITS.recallTimeoutMs),
-  recallInstructions: Schema.boolean().default(true),
+  vaultPath: Schema.string().max(TEXT_LIMIT).pattern(ABSOLUTE_OR_EMPTY_PATH).default('').volatile(),
+  pythonPath: Schema.string().min(1).max(TEXT_LIMIT).default('python').volatile(),
+  corePath: Schema.string().min(1).max(TEXT_LIMIT).pattern(ABSOLUTE_OR_EMPTY_PATH).default(DEFAULT_CORE_PATH).volatile(),
+  agentName: Schema.string().pattern(AGENT_NAME).default('dsh').volatile(),
+  catchupMode: Schema.union(SELECT_OPTIONS.catchupMode).default('write').volatile(),
+  recall: Schema.union(SELECT_OPTIONS.recall).default('auto').volatile(),
+  recallLimit: integer(NUMBER_LIMITS.recallLimit).volatile(),
+  recallMaxChars: integer(NUMBER_LIMITS.recallMaxChars).volatile(),
+  recallMinQueryChars: integer(NUMBER_LIMITS.recallMinQueryChars).volatile(),
+  recallTimeoutMs: integer(NUMBER_LIMITS.recallTimeoutMs).volatile(),
+  recallInstructions: Schema.boolean().default(true).volatile(),
 } satisfies Record<SettingsKey, unknown>)
 
 type RawConfig = Record<string, unknown>
@@ -81,6 +81,12 @@ export const installSettingsSection: SectionInstaller = (ctx, namespace, schema,
         },
         onChange: hooks.onChange,
       })
+    }
+    const configure = (settings as { configure?: (options: { auto: boolean }, fiber: unknown) => void } | undefined)?.configure
+    const fiber = (ctx as { fiber?: unknown }).fiber
+    if (typeof configure === 'function' && fiber) {
+      configure.call(settings, { auto: false }, fiber)
+      return
     }
     const install: SectionInstaller | undefined = ctx.get?.('installSettingsSection')
     if (typeof install === 'function') return install(ctx, namespace, schema, config, hooks)

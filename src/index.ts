@@ -86,6 +86,7 @@ import { startUpgradeReconcile, upgradeInfo } from './upgrade-boot.ts'
 import { catchupObservation, catchupState, refreshCatchupScope, startMemoryCatchup, stopMemoryCatchup } from './catchup-boot.ts'
 import type { PluginConfig } from './types.ts'
 export const name = NS
+export { Config }
 
 /**
  * Required Cordis services — ONLY `tools`.
@@ -418,7 +419,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         ? await readDoctor() : null
       const snapshot = scope === snapshotScope(cfg) ? reading : unavailableSnapshot('scope_changed')
       const runtime = scope === snapshotScope(cfg) ? catchupObservation(cfg) : null
-      sendJson(res, 200, { ...buildAutonomyPayload(snapshot, cfg.catchupMode, { scope, url: req.url }, runtime, doctor), scopeId: panelScope(cfg) })
+      const detail = scope === snapshotScope(cfg) ? catchupState(cfg).detail : null
+      sendJson(res, 200, { ...buildAutonomyPayload(snapshot, cfg.catchupMode, { scope, url: req.url }, runtime, doctor, detail), scopeId: panelScope(cfg) })
     },
   })
 

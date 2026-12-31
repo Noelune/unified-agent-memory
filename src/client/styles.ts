@@ -184,10 +184,10 @@ export const PANEL_CSS = `
   inset-block: 0; inset-inline-start: 0%; width: 24%; z-index: -1;
   border: 1px solid ${tone.edge}; border-radius: 24px; background: ${tone.selected}; box-shadow: ${highlight}, ${contact};
 }
-[data-theme='light'] .dsh-memory-nav {
+body:not([data-ds-dark-theme]) .dsh-memory-nav {
   background: color-mix(in srgb, ${tone.primary} 10%, ${tone.base});
 }
-[data-theme='light'] .dsh-memory-nav::after {
+body:not([data-ds-dark-theme]) .dsh-memory-nav::after {
   border-color: color-mix(in srgb, ${tone.muted} 76%, ${tone.selected});
   box-shadow: ${highlight}, 0 2px 4px -1px color-mix(in srgb, ${tone.primary} 20%, ${tone.edge} 35%);
 }
@@ -209,12 +209,17 @@ export const PANEL_CSS = `
   flex: none; min-width: 0; min-height: min(164px, 75vh);
 }
 .dsh-memory-page-panel { min-width: 0; overflow-wrap: anywhere; }
-.dsh-memory-page-panel time { display: inline-block; max-width: 100%; }
+.dsh-memory-page-panel time { display: inline-block; max-width: 100%; white-space: nowrap; }
 .dsh-memory-note {
   /* secondary, not tertiary: on a light-theme card the tertiary token resolves
      to a value that is 3.71:1 here — below AA. secondary clears it (5.80:1).
      See the light-theme contrast block in test/client-console. */
   margin: 0; color: var(--dsw-alias-label-secondary); ${panelType.note}
+}
+.dsh-memory-mode-note {
+  margin: 0 0 10px; padding: 8px 12px; border: 1px solid color-mix(in srgb, ${warningEdge} 46%, ${tone.edge});
+  border-radius: 9px; background: color-mix(in srgb, ${tone.warning} 7%, ${tone.raised});
+  color: ${secondaryInk}; ${panelType.note}
 }
 
 /* ── Console ──────────────────────────────────────────────────────── */
@@ -293,6 +298,8 @@ export const PANEL_CSS = `
 }
 .dsh-memory-page-link:hover { background: ${tone.selected}; color: ${tone.primary}; }
 .dsh-memory-page-link:active { background: ${tone.active}; box-shadow: ${insetTrack}; }
+.dsh-memory-load-older { margin-bottom: 10px; }
+.dsh-memory-load-error { margin: 0 0 10px; color: var(--dsw-alias-state-error-primary); ${panelType.note} }
 .dsh-memory-activity-page {
   display: flex; flex-direction: column; gap: ${space.field}; padding-bottom: ${space.figure};
 }

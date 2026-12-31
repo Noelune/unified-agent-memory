@@ -411,7 +411,7 @@ class DispatchTest(unittest.TestCase):
         self.assertFalse(any("inactive sample entry" in line for line in inputs))
 
     def test_cleanup_requires_independent_gap_and_no_new_findings(self):
-        self.note.write_text('- exact\n- exact\n', encoding='utf-8')
+        self.note.write_bytes(b'- exact\n- exact\n')
         update_index(self.vault)
         doctor = health.doctor
 
@@ -431,7 +431,7 @@ class DispatchTest(unittest.TestCase):
             edit.assert_called_once()
 
     def test_recheck_error_freezes_prior_cleanup_without_rewriting(self):
-        self.note.write_text('- freeze\n- freeze\n', encoding='utf-8')
+        self.note.write_bytes(b'- freeze\n- freeze\n')
         update_index(self.vault)
         doctor = health.doctor
 
@@ -452,11 +452,11 @@ class DispatchTest(unittest.TestCase):
             edit.assert_called_once()
 
     def test_same_problem_on_changed_version_is_not_a_second_permission(self):
-        self.note.write_text('- repeat\n- repeat\n', encoding='utf-8')
+        self.note.write_bytes(b'- repeat\n- repeat\n')
         update_index(self.vault)
 
         def later_edit(*args):
-            self.note.write_text('- repeat\n- repeat\n- later\n', encoding='utf-8')
+            self.note.write_bytes(b'- repeat\n- repeat\n- later\n')
             return {}
 
         with patch.object(repair, 'repair_duplicates', wraps=repair.repair_duplicates) as edit:

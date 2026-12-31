@@ -65,6 +65,17 @@ export async function loadAutonomy(signal?: AbortSignal): Promise<AutonomySnapsh
   return parseAutonomy(body)
 }
 
+/** Read one cursor page of the activity log without disturbing polling state. */
+export async function loadActivityPage(cursor: string): Promise<AutonomySnapshot> {
+  const response = await fetch(`${AUTONOMY_URL}?cursor=${encodeURIComponent(cursor)}`, {
+    method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' },
+  })
+  if (!response.ok) throw new Error('活动记录读取失败')
+  const body = await response.json()
+  if (body?.ok !== true) throw new Error('活动记录读取失败')
+  return parseAutonomy(body)
+}
+
 function setAutonomy(autonomy: AutonomyRead): void {
   setPanel({ ...panel, autonomy })
 }

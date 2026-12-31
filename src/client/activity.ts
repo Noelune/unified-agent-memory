@@ -103,13 +103,23 @@ function resultLabel(result: string): string {
   }
 }
 
+function rowResultLabel(row: AutonomyActivity): string {
+  const local = row.result ? resultLabel(row.result) : '结果未知（快照未上报）'
+  if (!row.resultText) return local
+  // The server keeps the bare verb for a single promotion; the client has
+  // always rendered that as a completed action. Richer server labels (counts,
+  // retries, verified recovery) carry information the client cannot derive.
+  if (row.result === 'promoted' && row.resultText === '晋升') return local
+  return row.resultText
+}
+
 export function activityResult(rows: AutonomyActivity[]) {
   const results = new Map<string, Set<string>>()
   for (const row of rows) {
-    const result = row.result ?? '结果未知（快照未上报）'
-    const objects = results.get(result) ?? new Set<string>()
+    const label = rowResultLabel(row)
+    const objects = results.get(label) ?? new Set<string>()
     objects.add(row.object ?? '对象未知（快照未上报）')
-    results.set(result, objects)
+    results.set(label, objects)
   }
-  return Array.from(results, ([result, objects]) => `${resultLabel(result)} · ${Array.from(objects).join('、')}`).join('；')
+  return Array.from(results, ([label, objects]) => `${label} · ${Array.from(objects).join('、')}`).join('；')
 }

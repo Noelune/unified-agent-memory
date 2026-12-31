@@ -5,6 +5,7 @@ import mmap
 import multiprocessing
 import os
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -714,7 +715,19 @@ class IndexScanRaceTest(unittest.TestCase):
 
         def read(path):
             if os.path.realpath(path) == os.path.realpath(target) and not hook.called:
-                hook()
+                for attempt in range(25):
+                    try:
+                        hook()
+                        break
+                    except PermissionError:
+                        # Windows can briefly refuse replace/delete while an
+                        # index read or antivirus scanner still holds the file;
+                        # retry the injected race itself instead of mistaking
+                        # the fixture's sharing violation for a core error.
+                        if attempt == 24:
+                            raise
+                        hook.reset_mock()
+                        time.sleep(0.02)
             return read_bytes(path)
 
         with mock.patch.object(Path, "read_bytes", read):
