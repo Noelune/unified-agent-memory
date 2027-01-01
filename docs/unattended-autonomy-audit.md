@@ -97,3 +97,13 @@
 - 最终生产验收：`doctor.ok=true`、`issues=[]`、`memories=2721/vectors=2570/conflicts=0/inbox=0/duplicates=0/orphans=0`；autonomy `anomalies=[]`、`lastCheckResult=检查通过`；`inspectionModelCalls=0`；覆盖 `1/1 complete`；健康 `effectiveFacts=2248/comparable=true`；`unknown` 只剩 5 个宿主召回回执键，面板不再显示“未知”。（随后提交 4 条本轮经验并晋升，计数从 2717/2566/2244 增至上述值。）
 - 测试：JS 全量 1152 项通过；Python 全量 1257 项中仅剩 1 个 Windows `max(None)` 比较错误，修复后复跑 `test_unattended_soak` 2 项通过，其余 1256 项在当轮全量运行中通过；稳定身份相关定向 Python 152 项通过。
 - 代码提交：`f827586`、`76a0ff0`、`72ab148`；最终 desktop 安装包 `dsh-unified-agent-memory-0.16.1-panel-redo2-72ab148.tgz`，sha256 `762845D2D0F042EC0BE5AA766CD2C73E1F580A85D2E3119B905EBDB3D4211F5F`。配置与索引备份在 `.evidence/audit3/backup-final/`。
+
+## 8. 2027-01-01 全流程无人工自主运行审计
+
+- 未归类事实：`review-classification` 不再是只检查分类的假修复；现在把 `未归类事实.md` 的每条事实按规则移入对应 canonical 笔记，无法归类的默认归入 `工具可用性检查.md`，并保留原时间戳、来源与块 ID。新增 `test_reclassify` 覆盖。
+- 冲突裁决：保留 24h/7d 复审；7 天后证据仍不足时，可安全保留旧值则自动保留旧值，过期/撤回/无法定位的陈旧冲突自动跳过，未来生效的事实继续等待生效日自动处理。不再留下永久人工队列；`test_auto_adjudication` 31 项通过。
+- 独立定时补跑：新增 Windows 计划任务 `Unified Memory Autonomous Catchup`，每 30 分钟以 Python 3.11 + 生产 core 执行 `unified_memory.catchup`，日志写入 `.unified-memory/logs/autonomous-catchup.log`；实测 `LastTaskResult=0`。
+- 桌面看门狗：新增 `DeepSeek Harness Desktop Watchdog`，每 5 分钟检查 DSH 进程，缺失时自动启动；实测 `LastTaskResult=0`。原登录自启动任务保留。
+- Hermes 夜间全链路：p5 绑定配置启用 `digest.enabled`；修复 cutover 环境缺少 Windows `ProgramData` 等系统变量导致 OpenClaw SSH 失败，并为外部 duty 增加 2 次重试。手动执行夜间 wrapper 得到 `ok:true`、`failed_canonical:[]`、`failed_duties:[]`，TDAI/OpenClaw pull/ack/publish 全部 ok；归档积压以 40 条/日自动递减。
+- 当前生产：`doctor issues=[]`、conflicts=0、inbox=0、unclassified=0；autonomy `anomalies=[]`、`lastCheckResult=检查通过`。
+- **不可由 Agent 单独消除的外部条件**：① SiliconFlow/DeepSeek 等第三方 API 凭据到期或服务不可用，Agent 无法在没有 provider 账号/控制台权限的情况下续签；系统会自动降级为词法检索/重试，不会崩溃，但向量或 LLM 功能会降级。② 计划任务与 DSH 桌面为 Interactive 登录态；当前令牌非提升管理员，S4U/最高权限任务注册被 Windows 拒绝，因此机器重启后需要用户登录 Windows 会话才能恢复 GUI 与定时任务；未配置自动登录。③ 插件安装/升级仍需显式操作，不影响日常记忆生命周期。
