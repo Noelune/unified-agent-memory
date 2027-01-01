@@ -23,6 +23,7 @@ from ...domain.markdown import (
     redact,
 )
 from ...domain.policy import classify_type, salience_for
+from ..identity import stable_device
 from ..vault import NotePaths, indexed_files
 from .index_reader import index_read_issue
 from .schema import get_conn, index_db_for
@@ -247,7 +248,7 @@ class _IndexScan:
                 continue
             info = target.stat()
             files[path] = (
-                getattr(info, "st_dev", 0) or 0, getattr(info, "st_ino", 0) or 0, info.st_size,
+                stable_device(info), getattr(info, "st_ino", 0) or 0, info.st_size,
                 getattr(info, "st_mtime_ns", 0) or 0, _FileBasicInfo.change_time_ns(target, info),
             )
         return files

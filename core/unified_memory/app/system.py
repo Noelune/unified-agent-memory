@@ -25,6 +25,7 @@ from .maintain.backfill import ensure_backfilled
 from .retrieve import graph as graph_mod
 from ..domain.policy import AGENT_CONTEXT, CANONICAL_DOCS, CONFLICT_FILE, NON_SUBMISSION_FILES, VAULT_ENV
 from ..infra import hookstate, journal, taskqueue
+from ..infra.identity import stable_device
 from ..infra.store.readonly import index_read_issue, index_revision, inventory_index
 from ..infra.vault import forget_dir, situation_dir
 from ..infra import config as config_mod
@@ -282,7 +283,7 @@ def _inventory_version(vault: Path) -> tuple[str, str | None]:
     for path in sorted(paths):
         try:
             info = path.lstat()
-            version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            version = (stable_device(info), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         except FileNotFoundError:
             version = None
         signature.update(repr((str(path), version)).encode())

@@ -10,6 +10,7 @@ from ..domain.policy import recallable
 from ..domain.markdown import claim_id_of, doc_lines
 from ..domain.markdown import looks_like_credential, redact
 from .conflicts import blocked_facts
+from .identity import stable_device
 from .store.readonly import recall_exclusions
 from .vault import NotePaths
 
@@ -35,7 +36,7 @@ class RecallScope:
 
     def _identity(self) -> str:
         info = self.vault.stat()
-        return f'{self.vault.resolve()}:{info.st_dev}:{info.st_ino}'
+        return f'{self.vault.resolve()}:{stable_device(info)}:{info.st_ino}'
 
     def verify(self) -> None:
         if (self.identity != self._identity() or self.day != time.strftime('%Y-%m-%d')
@@ -48,7 +49,7 @@ class RecallScope:
     @staticmethod
     def _version(path: Path) -> tuple[int, ...]:
         info = path.stat()
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        return stable_device(info), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     def read_note(self, path: Path) -> bytes | None:
         target = self.paths.resolve(path, indexed=True)

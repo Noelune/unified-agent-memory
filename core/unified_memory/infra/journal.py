@@ -32,6 +32,8 @@ import os
 import time
 from pathlib import Path
 
+from .identity import stable_device
+
 from . import write_guard
 
 # Tests rebind this to a temp dir (the same pattern memory.INDEX_DB uses);
@@ -146,7 +148,7 @@ def write_intent(vault: Path, changeset, *, before: dict[Path, str | None] | Non
 
 def maintenance_scope(vault: Path) -> str:
     info = vault.stat()
-    return hashlib.sha256(f'{vault.resolve()}:{info.st_dev}:{info.st_ino}'.encode()).hexdigest()
+    return hashlib.sha256(f'{vault.resolve()}:{stable_device(info)}:{info.st_ino}'.encode()).hexdigest()
 
 
 def maintenance_history(vault: Path, operation: str) -> list[dict]:

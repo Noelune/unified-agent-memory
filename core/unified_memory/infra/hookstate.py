@@ -20,6 +20,8 @@ import os
 import stat
 from pathlib import Path
 
+from .identity import stable_device
+
 STATE_ENV = "UNIFIED_MEMORY_HOOK_STATE"
 
 QUEUE_NAME = "queue.jsonl"
@@ -74,7 +76,7 @@ def transcript_version(path: Path, *, root: Path | None = None) -> str:
     info = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode):
         raise ValueError('not a transcript file')
-    revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    revision = (stable_device(info), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     return hashlib.sha256(str(revision).encode()).hexdigest()
 
 
