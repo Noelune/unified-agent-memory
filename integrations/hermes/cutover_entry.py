@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 CORE_DUTY_ARGV = {
@@ -90,7 +91,13 @@ def _core_job(python: str, core: Path, vault: Path, config: Path | None,
 def _external(script: Path | None, args: list[str], python: str, timeout: float) -> dict:
     if script is None or not script.is_file():
         return {"ok": False, "error": "script-unavailable"}
-    return _run([python, "-B", str(script), *args], _env(None), timeout)
+    result = _run([python, "-B", str(script), *args], _env(None), timeout)
+    for _ in range(2):
+        if result.get("ok"):
+            break
+        time.sleep(2)
+        result = _run([python, "-B", str(script), *args], _env(None), timeout)
+    return result
 
 
 def _summary(result: dict) -> dict:
