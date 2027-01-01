@@ -399,6 +399,9 @@ function recallBlock(data: AutonomySnapshot) {
   const { degraded, window } = recall
   const { share, label } = feedbackMetric(data)
   const rows = recallRows(recall, share)
+  const receiptMissing = recall.injected === null && recall.adopted === null
+    && recall.feedbackRequests === null && recall.feedbackCoverage === null
+  const visibleRows = receiptMissing ? rows.filter(row => row.value !== null) : rows
   const status = degraded === null ? withReason(data, 'recall.degraded', '降级情况未知')
     : typeof degraded === 'number' ? null : degraded ? '已降级'
     : window?.coverage === 'complete' ? '未见降级信号' : '已记录请求中未见降级信号'
@@ -409,11 +412,13 @@ function recallBlock(data: AutonomySnapshot) {
         `反馈覆盖率${share === null ? '' : '为'}${label}${status ? `，${status}` : ''}。`),
     ),
     h('p', { className: 'dsh-memory-chart-note' }, recallScope(data)),
-    independentCounts(data, rows, '召回质量独立计数', '次'),
-    rows.some(row => row.value !== null) ? h('p', { className: 'dsh-memory-chart-note' },
-      '发起、注入、采纳三项独立统计，不解释为转化漏斗。采纳只计宿主明确确认的请求。',
-      share !== null ? `其中 ${recall.feedbackRequests} 次注入有明确反馈，包含明确未采纳。` : null,
-    ) : null,
+    visibleRows.length ? independentCounts(data, visibleRows, '召回质量独立计数', '次') : null,
+    receiptMissing ? h('p', { className: 'dsh-memory-chart-note' },
+      '宿主未回执注入、采纳与明确反馈，暂不能核验反馈覆盖率；当前仅确认发起次数。')
+      : rows.some(row => row.value !== null) ? h('p', { className: 'dsh-memory-chart-note' },
+        '发起、注入、采纳三项独立统计，不解释为转化漏斗。采纳只计宿主明确确认的请求。',
+        share !== null ? `其中 ${recall.feedbackRequests} 次注入有明确反馈，包含明确未采纳。` : null,
+      ) : null,
     window ? h('p', { className: 'dsh-memory-chart-note dsh-memory-recall-window' },
       h('span', null, timestamp(window.from), ' 至 ', timestamp(window.to), '（不含结束时刻）'),
       h('span', null, '回执截至 ', timestamp(window.asOf)),
@@ -540,8 +545,8 @@ function activityKindLabel(kind: string | null): string {
   }
 }
 
-function batchCount(count: number | null, decisions: boolean) {
-  const label = count === null && decisions ? '裁决项数未知（组内计数未核验）' : count !== null && count > 1 ? `同批 ${count} 项` : null
+function batchCount(count: number | null) {
+  const label = count !== null && count > 1 ? `同批 ${count} 项` : null
   return label ? h('span', { className: 'dsh-memory-event-batch' }, label) : null
 }
 
@@ -577,7 +582,7 @@ function activityEventList(data: AutonomySnapshot, groups: ReturnType<typeof act
         clock(latest.at) ?? withReason(data, 'activity[].at', '时间未知')),
       h('span', { className: 'dsh-memory-event-meta' },
         activityChip(latest),
-        batchCount(decisions ? adjudicationCount : count, decisions),
+        batchCount(decisions ? adjudicationCount : count),
       ),
       h('div', { className: 'dsh-memory-event-body' },
         fullPage ? activityOutcome(rows) : h('strong', null, activityResult(rows)),
@@ -649,6 +654,8 @@ function activitySection(read: AutonomyRead, kind: '活动' | '裁决') {
         `本页${kind} `, h('strong', null, feed.pageGroupCount), ' 组',
       ),
     ),
+    kind === '裁决' && feed.groups.some(({ adjudicationCount }) => adjudicationCount === null)
+      ? h('p', { className: 'dsh-memory-note' }, '当前页组内计数未核验，暂不显示批次项数。') : null,
     feed.groups.length ? activityEventList(read.data, feed.groups, true, kind === '裁决') : emptyActivitySection(read, feed, kind),
   )
 }
@@ -819,7 +826,8 @@ export function recovery(read: AutonomyRead) {
           : withReason(read.data, 'anomalies', '异常记录暂不可读，无法判断是否发生异常或自愈'))
         : h('span', null, `${scope}未记录异常，暂无自愈过程可展示。`),
       sameCheck ? h('span', null, `上次检查（${clock(system.lastCheckAt) ?? withReason(read.data, 'system.lastCheckAt', '时间未知')}）：${system.lastCheckResult ?? withReason(read.data, 'system.lastCheckResult', '结论未知')}`) : null,
-      sameCheck ? h('span', null, '运行原因：' + (system.reason ?? withReason(read.data, 'system.reason'))) : null,
+      sameCheck ? h('span', null, '运行原因：' + (system.reason !== null ? runtimeReason(system.reason)
+        : idleReading(read) ? idleExplanation(read.data) : withReason(read.data, 'system.reason'))) : null,
     ),
   )
 }
@@ -832,11 +840,15 @@ function runtimeGroup(title: string, values: Facts) {
 
 function coverageSummary(evidence: AutonomySnapshot['system']['coverageEvidence']) {
   if (!evidence) return UNREPORTED
-  const status = evidence.complete === null ? '完整性未知' : evidence.complete ? '完整' : '部分'
-  const range = `${clock(evidence.from, true) ?? '未知'} 至 ${clock(evidence.to, true) ?? '未知'}`
-  const progress = `已闭环 ${evidence.closed ?? '未知'}/${evidence.expected ?? '未知'} 个来源版本`
-  const unresolved = evidence.unresolvedCount == null ? '未知' : `${evidence.unresolvedCount} 项`
-  return `${range} · ${status} · ${progress} · 未解决原因 ${unresolved} · 观测时间 ${clock(evidence.observedAt, true) ?? '未知'}`
+  const status = evidence.complete === null ? '完整性未记录' : evidence.complete ? '完整' : '部分'
+  const range = evidence.from && evidence.to
+    ? `${clock(evidence.from, true) ?? '时间无效'} 至 ${clock(evidence.to, true) ?? '时间无效'}`
+    : '来源范围未记录'
+  const progress = evidence.closed != null && evidence.expected != null
+    ? `已闭环 ${evidence.closed}/${evidence.expected} 个来源版本`
+    : '来源版本闭环数未记录'
+  const unresolved = evidence.unresolvedCount == null ? '未解决原因未记录' : `未解决原因 ${evidence.unresolvedCount} 项`
+  return `${range} · ${status} · ${progress} · ${unresolved} · 观测时间 ${clock(evidence.observedAt, true) ?? '时间未记录'}`
 }
 
 function attemptSummary(activity: AutonomyActivity[] | null) {

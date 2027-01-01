@@ -81,7 +81,8 @@ describe('autonomy snapshot contract', () => {
     const partial = page(live(observed()), LibraryPage)
     expect(partial).toContain('仅统计已记录请求，覆盖不完整')
     expect(partial).toContain('发起 2')
-    expect(partial).toContain('注入 未知')
+    expect(partial).toContain('宿主未回执注入、采纳与明确反馈')
+    expect(partial).not.toContain('注入 未知')
     expect(partial).toContain('降级情况未知')
     expect(partial).not.toContain('未见降级信号')
     expect(page(live(observed({}, window.scopeId, 1, true)), LibraryPage)).toContain('已降级')
@@ -223,8 +224,9 @@ describe('autonomy snapshot contract', () => {
     const result = library(data)
     expect(result.tracks).toBe(1)
     expect(result.widths).toEqual(['80%'])
-    for (const label of ['发起 4 次', '刻度 0–5 次', '注入 未知（等宿主回执）', '采纳 未知（等宿主确认是否采纳）',
-      '明确反馈 未知（等宿主反馈回执）', '快照未提供分来源统计（缺少来源回执）']) expect(result.content).toContain(label)
+    for (const label of ['发起 4 次', '刻度 0–5 次', '宿主未回执注入、采纳与明确反馈',
+      '快照未提供分来源统计（缺少来源回执）']) expect(result.content).toContain(label)
+    expect(result.content).not.toMatch(/注入 未知|采纳 未知|明确反馈 未知/)
     expect(result.content).not.toMatch(/注入 0|采纳 0|明确反馈 0|反馈覆盖率为|\d+%/)
     const preview = AutonomyOverview({ read: live(data) })
     expect(renderText([preview])).toContain('反馈覆盖率 未知（等宿主回执） 发起 4 次')
@@ -654,7 +656,8 @@ describe('autonomous activity groups', () => {
     }
     expect(subset(2)).toContain('同批 2 项')
     expect(subset(2)).not.toContain('同批 9 项')
-    expect(subset(null)).toContain('裁决项数未知（组内计数未核验）')
+    expect(subset(null)).toContain('当前页组内计数未核验，暂不显示批次项数。')
+    expect(subset(null)).not.toContain('裁决项数未知')
     expect(subset(null)).not.toContain('同批')
     expect(subset(10)).not.toContain('同批')
   })
@@ -1020,7 +1023,7 @@ describe('read-only autonomy overview', () => {
     expect(preview()).toContain('反馈覆盖率未知（缺少注入数），降级情况未知（快照未上报）。')
     data.health.effective = 0
     expect(preview()).toContain('索引活跃行 0 行')
-    expect(preview()).toContain('发起、注入、采纳、明确反馈：未知')
+    expect(preview()).toContain('宿主未回执注入、采纳与明确反馈')
     data.recall.injected = 0
     expect(preview()).toContain('注入 0 次')
     expect(preview()).toContain('发起 未知')
@@ -1081,7 +1084,7 @@ describe('read-only autonomy overview', () => {
 
     const empty = live({ ...createAutonomyMock(), activity: [], anomalies: [] })
     expect(fullPanel(empty)).toContain('有效、休眠、隔离、争议：未知')
-    expect(fullPanel(empty)).toContain('发起、注入、采纳、明确反馈：未知')
+    expect(fullPanel(empty)).toContain('宿主未回执注入、采纳与明确反馈')
     expect(library(empty.data)).toMatchObject({ tracks: 0, widths: [], rings: 0 })
   })
 
