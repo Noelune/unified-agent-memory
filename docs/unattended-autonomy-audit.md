@@ -102,10 +102,11 @@
 
 - 未归类事实：`review-classification` 不再是只检查分类的假修复；现在把 `未归类事实.md` 的每条事实按规则移入对应 canonical 笔记，无法归类的默认归入 `工具可用性检查.md`，并保留原时间戳、来源与块 ID。新增 `test_reclassify` 覆盖。
 - 冲突裁决：保留 24h/7d 复审；7 天后证据仍不足时，可安全保留旧值则自动保留旧值，过期/撤回/无法定位的陈旧冲突自动跳过，未来生效的事实继续等待生效日自动处理。不再留下永久人工队列；`test_auto_adjudication` 31 项通过。
-- 独立定时补跑：新增 Windows 计划任务 `Unified Memory Autonomous Catchup`，每 30 分钟以 Python 3.11 + 生产 core 执行 `unified_memory.catchup`，日志写入 `.unified-memory/logs/autonomous-catchup.log`；实测 `LastTaskResult=0`。
+- 独立定时补跑（S4U）：Windows 计划任务 `Unified Memory Autonomous Catchup` 已用提权令牌注册为 **S4U / Highest**，每 30 分钟以 Python 3.11 + 生产 core 执行 `unified_memory.catchup`，不依赖用户登录；实测 `LastTaskResult=0`，日志 `.unified-memory/logs/autonomous-catchup.log`。`TDAI Memory Gateway Watchdog` 也改为 S4U / Highest，运行中，`/health` 200。
 - 桌面看门狗：新增 `DeepSeek Harness Desktop Watchdog`，每 5 分钟检查 DSH 进程，缺失时自动启动；实测 `LastTaskResult=0`。原登录自启动任务保留。
-- Hermes 夜间全链路：p5 绑定配置启用 `digest.enabled`；修复 cutover 环境缺少 Windows `ProgramData` 等系统变量导致 OpenClaw SSH 失败，并为外部 duty 增加 2 次重试。手动执行夜间 wrapper 得到 `ok:true`、`failed_canonical:[]`、`failed_duties:[]`，TDAI/OpenClaw pull/ack/publish 全部 ok；归档积压以 40 条/日自动递减。
+- Hermes 夜间全链路：p5 绑定配置启用 `digest.enabled`；修复 cutover 环境缺少 Windows `ProgramData` 等系统变量导致 OpenClaw SSH 失败，并为外部 duty 增加 2 次重试。夜间 wrapper 得到 `ok:true`、`failed_canonical:[]`、`failed_duties:[]`，TDAI/OpenClaw pull/ack/publish 全部 ok；归档积压以 40 条/日自动递减。
+- 夜间任务无登录运行：新增 `Unified Memory Nightly Pipeline`（S4U / Highest，每日 03:00，实际执行 wrapper 并写 `.unified-memory/logs/nightly-pipeline.log`）；实测 `LastTaskResult=0`、`exit=0`、`ok:true`。为避免重复，Hermes cron 的 `c852c8baab41` 已暂停，由 Windows S4U 任务接管。
 - Hermes cron 任务 `c852c8baab41` 原先 `Deliver: origin` 走飞书回传，脚本执行成功也会因飞书 60 秒超时被判失败；已改为 `Deliver: local`。通过 `hermes cron run c852c8baab41` 实测：`Last run: ok`、`Execution: completed`，下次自动运行 2027-01-02 03:00。
-- 生产 catchup 实测自动迁移了 28 条未归类事实、补齐 38 条向量；最终 `doctor issues=[]`、conflicts=0、inbox=0、unclassified=0，`memories=2800/vectors=2649`，健康 `effectiveFacts=2320/comparable=true`。自动裁决/分类与 p5 cutover 定向测试通过；Hermes cron 实际 `hermes cron run` 返回 succeeded、Last run ok。
+- 生产 catchup 实测自动迁移未归类事实并补齐缺失向量；最终 `doctor issues=[]`、conflicts=0、inbox=0、unclassified=0，`memories=2835/vectors=2683`，健康 `effectiveFacts=2354/comparable=true`。自动裁决/分类与 p5 cutover 定向测试通过；Hermes cron 实际 `hermes cron run` 返回 succeeded、Last run ok。
 - 当前生产：`doctor issues=[]`、conflicts=0、inbox=0、unclassified=0；autonomy `anomalies=[]`、`lastCheckResult=检查通过`。
-- **不可由 Agent 单独消除的外部条件**：① SiliconFlow/DeepSeek 等第三方 API 凭据到期或服务不可用，Agent 无法在没有 provider 账号/控制台权限的情况下续签；系统会自动降级为词法检索/重试，不会崩溃，但向量或 LLM 功能会降级。② 计划任务与 DSH 桌面为 Interactive 登录态；当前令牌非提升管理员，S4U/最高权限任务注册被 Windows 拒绝，因此机器重启后需要用户登录 Windows 会话才能恢复 GUI 与定时任务；未配置自动登录。③ 插件安装/升级仍需显式操作，不影响日常记忆生命周期。
+- **不可由 Agent 单独消除的外部条件**：① SiliconFlow/DeepSeek 等第三方 API 凭据到期或服务不可用，Agent 无法在没有 provider 账号/控制台权限的情况下续签；系统会自动降级为词法检索/重试，不会崩溃，但向量或 LLM 功能会降级。② DSH 桌面 GUI 与桌面看门狗必须运行在交互会话，仍为 Interactive；机器重启后需要用户登录 Windows 会话才能显示面板和运行 GUI 看门狗；记忆 catchup、TDAI 网关看门狗和夜间全链路已改为 S4U，不依赖登录。若要做到 GUI 也无登录自启，需要配置 Windows 自动登录（需用户密码）或保留现有登录流程。③ 插件安装/升级仍需显式操作，不影响日常记忆生命周期。
