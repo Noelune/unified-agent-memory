@@ -61,3 +61,31 @@ test('dsh.plugin.json description is non-empty and aligned with package descript
             manifest.description.includes(pkg.description.split(' — ')[0].trim()),
     'manifest description should share the lead phrase with package.json')
 })
+
+test('package-lock.json, CHANGELOG and READMEs agree with the release version', () => {
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf-8'))
+  const lock = JSON.parse(readFileSync(resolve(ROOT, 'package-lock.json'), 'utf-8'))
+  assert.equal(lock.version, pkg.version, 'package-lock.json version must match package.json')
+  assert.equal(lock.packages?.['']?.version, pkg.version, 'package-lock root package version must match')
+  const changelog = readFileSync(resolve(ROOT, 'CHANGELOG.md'), 'utf-8')
+  const escaped = pkg.version.replace(/\./g, '\\.')
+  assert.match(changelog, new RegExp(`^## \\[${escaped}\\]`, 'm'),
+    `CHANGELOG.md needs a ## [${pkg.version}] release heading`)
+  for (const file of ['README.md', 'README.zh.md']) {
+    const text = readFileSync(resolve(ROOT, file), 'utf-8')
+    assert.ok(text.includes(`\`${pkg.version}\``), `${file} must mention ${pkg.version}`)
+  }
+})
+
+test('core and p5 cutover pins match the release versions', () => {
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf-8'))
+  const pyproject = readFileSync(resolve(ROOT, 'core/pyproject.toml'), 'utf-8')
+  const init = readFileSync(resolve(ROOT, 'core/unified_memory/__init__.py'), 'utf-8')
+  const cutover = readFileSync(resolve(ROOT, 'setup/p5_cutover.py'), 'utf-8')
+  const coreVersion = (pyproject.match(/^version\s*=\s*['"]([^'"]+)['"]/m) || [])[1]
+  assert.ok(coreVersion, 'core/pyproject.toml must declare a version')
+  assert.ok(init.includes(`__version__ = '${coreVersion}'`) || init.includes(`__version__ = "${coreVersion}"`),
+    'core __version__ must match core/pyproject.toml')
+  assert.ok(cutover.includes(`CORE_VERSION = "${coreVersion}"`), 'p5 cutover CORE_VERSION must match the core')
+  assert.ok(cutover.includes(`PLUGIN_VERSION = "${pkg.version}"`), 'p5 cutover PLUGIN_VERSION must match package.json')
+})

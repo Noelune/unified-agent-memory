@@ -2,23 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased] — 面板 R2 优化
+## [0.16.2] — 2027-01-02 — 面板 R2、无人值守与跨运行时修复
 
-### Performance
+### Added
 
-- 修复面板关闭后仍持续轮询的问题；状态查询改为复用既有索引结果，避免缓存过期时逐篇读盘。
+- 记忆观测面板四页（总览、活动、库、异常与运行）：深浅色主题、活动分页与只读刷新、有效占比、召回/来源证据，以及空闲、未提供与未知原因的分层说明。
+- 设置卡适配 DSH `0.4.1` 的 `configForms`：11 项配置、版本栅栏、来源徽章、草稿保留、冲突与失败提示；保留旧 `settingsScope` 回退。新增或完善 `GET /autonomy`、`GET /doctor`、`PUT /settings` 路由。
+- 自动治理：`review-classification` 将未归类事实自动迁入对应 canonical 笔记（无法归类默认归入 `工具可用性检查.md`，保留时间戳、来源与块 ID）；冲突保留 24h/7d 复审，7 天后证据仍不足时可安全保留旧值或跳过陈旧项，未来生效项等待生效日。
+- `status --snapshot` 只读状态快照：复用既有索引结果，新增 `indexedFiles`、`missingFiles`、`staleFiles` 与 `verifiedAt`；普通 `status` 仍强制校验正文，可发现增量刷新在 24 小时窗口内漏掉的 `mmap` 等长改写。
 
 ### Fixed
 
-- 设置 `PUT /settings` 改用宿主 `configEditor.edit(entry, change)`，基于宿主最新配置合并改动。缺少编辑器或目标条目时返回 HTTP 409，不回退到直接更新 fiber；编辑器未执行变更时不再报告成功。
-- 恢复 `status` 与 `status --snapshot` 的 `index.files` 为磁盘合格文件数，新增 `indexedFiles`、`missingFiles`、`staleFiles` 和 `verifiedAt`。快照只读，不读笔记正文也不重建索引；普通 `status` 强制校验正文，可发现增量刷新在 24 小时窗口内可能漏掉的 `mmap` 等长改写。
+- 面板关闭后停止轮询；状态查询不再逐篇读盘；`PUT /settings` 改用宿主 `configEditor.edit(entry, change)` 基于最新配置合并写入，缺少编辑器或目标条目时返回 HTTP 409，不再回退直接改 fiber。
+- 收敛“未知”展示：宿主不返回的 5 项召回指标改为“未提供（等宿主回执）”；空闲原因、覆盖证据、召回回执缺口与活动页重复说明逐项修复。
+- 缺失的 retry/digest 队列文件按空队列处理（仍拒绝损坏队列与符号链接）；doctor 投影转发 `modelCalls`，面板显示真实巡检模型调用数。
+- Windows `st_dev` 跨 CPython 运行时归一化，索引、manifest 与锁身份在 3.11/3.14 间稳定；`transcript_version` 支持 vault 根目录 junction。
+- Hermes cutover 为外部 duty 保留 Windows 系统环境变量（包括 `ProgramData` 等），并对瞬时失败重试；修复 OpenClaw SSH duty 在精简环境下失败。
+- 修复巡检重试、裁决事务、归档整理与面板设置/补跑竞态；重复行清理后自动归类未归类事实的顺序纳入回归测试。
+
+### Changed
+
+- Python core 版本 `0.4.1`；`setup/p5_cutover.py` 的 core/plugin 版本同步为 `0.4.1` / `0.16.2`。
+- 兼容声明补充已实测的 DSH `0.4.1-alpha.1` 与 `0.4.1-alpha.2`；自动测试仍锁定 `0.4.0-alpha.1`，`engines.dsh` 保持 `0.3.x/0.4.x`。
+- npm 包排除内部运维审计文档（`docs/panel-optimization-*.md`、`docs/panel-redesign.md`、`docs/unattended-autonomy-audit.md`）。
 
 ### Verification
 
-- **真实宿主待验收**：设置 PUT 已有模拟编辑器契约测试，尚未在真实 DSH 宿主验证 profile patch 落盘、GET 回读及重载或重启后的实际生效。验收步骤见 `docs/panel-redesign.md` §4.3。
-- Vitest：47 个测试文件、977 项通过。
-- Python core：849 项通过、2 项跳过；setup tests：111 项通过。
-- Node tests：31 项通过；`typecheck`、build、JS/Python drift checks 均通过。
+- 发布前全量 `npm run check:ci` 通过：Vitest 54 个测试文件、1152 项；Python core 1258 项 OK（6 项按平台条件跳过）；setup tests 111 项；Node contract tests 43 项；`typecheck`、`build`、JS/Python drift 检查与 `audit:package`（308 entries，24 required verified）均通过。
 
 ## [0.16.1] — 2026-12-24 — 适配 DSH 0.4.0-alpha.1
 

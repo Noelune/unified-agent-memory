@@ -102,8 +102,8 @@ class P5CutoverBundleTest(unittest.TestCase):
 
     def test_bundle_install_verify_preflight_and_rollback(self):
         data = self._bundle_install()
-        self.assertEqual(data["core_version"], "0.4.0")
-        self.assertEqual(data["plugin_version"], "0.16.0")
+        self.assertEqual(data["core_version"], "0.4.1")
+        self.assertEqual(data["plugin_version"], "0.16.2")
         self.assertEqual(data["conditions"]["dsh_catchup_mode"], "check")
         for required in ("launcher/lifecycle_runner.py", "launcher/lifecycle_check.py",
                          "hermes/cutover_entry.py"):

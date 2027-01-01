@@ -56,7 +56,15 @@ class PatrolDuplicatesTest(unittest.TestCase):
         self.assertEqual([row["status"] for row in cases], ["verified"] * 4)
         self.assertFalse(self.report())
         for path in paths:
-            self.assertEqual(path.read_text(encoding="utf-8").count("same exact sentence"), 1)
+            if path == situation_dir(self.vault) / "未归类事实.md":
+                # 去重后剩下的一条会被 catchup 的 review-classification 自动迁出未归类文件。
+                self.assertNotIn("same exact sentence", path.read_text(encoding="utf-8"))
+            else:
+                self.assertEqual(path.read_text(encoding="utf-8").count("same exact sentence"), 1)
+        self.assertEqual(
+            canonical_path(self.vault, "tools").read_text(encoding="utf-8").count("same exact sentence"),
+            1,
+        )
         for path in excluded:
             self.assertEqual(path.read_bytes(), original)
         backups = list(situation_dir(self.vault).glob("_repair_backup_*/**/*.md"))

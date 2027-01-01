@@ -10,7 +10,7 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-unified-agent-memory?style=flat-square&color=c084fc)](https://www.npmjs.com/package/dsh-unified-agent-memory)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Python Stdlib](https://img.shields.io/badge/python-3.9+%20stdlib--only-green.svg?style=flat-square)](#)
+[![Python Stdlib](https://img.shields.io/badge/python-3.10+%20stdlib--only-green.svg?style=flat-square)](#)
 [![Obsidian Native](https://img.shields.io/badge/storage-Obsidian%20Vault-purple.svg?style=flat-square)](#)
 [![Search Engine](https://img.shields.io/badge/index-SQLite%20FTS5-blue.svg?style=flat-square)](#)
 
@@ -152,7 +152,7 @@ Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的
 | `core/` | 零第三方依赖 Python 包：`memory.py` (初始化/检索/提交), `promoter.py` (审核/应用/裁决), `forgetter.py` (衰减归档), `catchup.py` (错过补跑), `domain/conflict.py` (冲突判定), `app/maintain/` (体检·修复·扫查·漂移复核) |
 | `vault-template/` | 即用型 Obsidian Vault 模版：7 份标准化 Canonical 笔记、提交区、情境信息与记忆遗忘区 |
 | `src/` | DSH 宿主半边：工具注册、路由、`agent/pre-step` 自动召回、浏览器侧边栏面板、升级规划器与唯一写入点 |
-| `lib/` | dsh 插件构建产物：五个 `memory_*` 工具与自动召回 |
+| `lib/` | dsh 插件构建产物：六个 `memory_*` 工具与自动召回 |
 | `integrations/` | `AGENTS.md` (Codex)、`CLAUDE.md` (Claude) 与 Hermes Hook 集成示例 |
 | `setup/` | `setup.py` (init/cron/selfcheck)、`deploy.py` (托管段注入) 与 `selfcheck.py` |
 | `docs/` | ARCHITECTURE / DEPLOY / DESKTOP / SECURITY 等 |
@@ -171,7 +171,7 @@ Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的
 
 - **Maintainer**: [Noelune](https://github.com/Noelune)
 - **Community-maintained** — 欢迎提交 Issue 与 Pull Request。缺陷修复通常在 1–2 周内处理，安全问题优先解决。
-- **Compatibility**: `0.16.1` 已验证 DSH `0.4.0-alpha.1`（桌面端），并保留 `0.3.0-rc.1` 兼容声明；仍在 `0.2.x` 上的用户请继续使用 `0.13.0`。升级 DSH 后若工具消失，先核对 `engines.dsh`——宿主会整体跳过版本范围不匹配的插件包（[docs/DEPLOY.md › Upgrading](docs/DEPLOY.md#upgrading)）。上游 API 变更说明记录于 [CHANGELOG.md](CHANGELOG.md)。
+- **Compatibility**: `0.16.2` 已在 DSH Desktop `0.4.1-alpha.2` 实测（自动测试锁定 `0.4.0-alpha.1`），并保留 `0.3.0-rc.1` 兼容声明；仍在 `0.2.x` 上的用户请继续使用 `0.13.0`。升级 DSH 后若工具消失，先核对 `engines.dsh`——宿主会整体跳过版本范围不匹配的插件包（[docs/DEPLOY.md › Upgrading](docs/DEPLOY.md#upgrading)）。上游 API 变更说明记录于 [CHANGELOG.md](CHANGELOG.md)。
 - **License**: **MIT License** — 允许商业化使用。
 
 ---

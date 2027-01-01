@@ -10,7 +10,7 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-unified-agent-memory?style=flat-square&color=c084fc)](https://www.npmjs.com/package/dsh-unified-agent-memory)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
-[![Python Stdlib](https://img.shields.io/badge/python-3.9+%20stdlib--only-green.svg?style=flat-square)](#)
+[![Python Stdlib](https://img.shields.io/badge/python-3.10+%20stdlib--only-green.svg?style=flat-square)](#)
 [![Obsidian Native](https://img.shields.io/badge/storage-Obsidian%20Vault-purple.svg?style=flat-square)](#)
 [![Search Engine](https://img.shields.io/badge/index-SQLite%20FTS5-blue.svg?style=flat-square)](#)
 
@@ -183,7 +183,7 @@ Hermes 集成（`integrations/hermes/`）只是"其中一个 Agent 接进来"的
 
 - **Maintainer**: [Noelune](https://github.com/Noelune)
 - **Community-maintained** — 欢迎提交 Issue 与 Pull Request。缺陷修复通常在 1–2 周内处理，安全问题优先解决。
-- **Compatibility**: `0.16.1` 已验证 DSH `0.4.0-alpha.1`（桌面端），并保留 `0.3.0-rc.1` 兼容声明；仍在 `0.2.x` 上的用户请继续使用 `0.13.0`。升级 DSH 后若工具消失，先核对 `engines.dsh`——宿主会整体跳过版本范围不匹配的插件包（[docs/DEPLOY.md › Upgrading](docs/DEPLOY.md#upgrading)）。上游 API 变更说明记录于 [CHANGELOG.md](CHANGELOG.md)。
+- **Compatibility**: `0.16.2` 已在 DSH Desktop `0.4.1-alpha.2` 实测（自动测试锁定 `0.4.0-alpha.1`），并保留 `0.3.0-rc.1` 兼容声明；仍在 `0.2.x` 上的用户请继续使用 `0.13.0`。升级 DSH 后若工具消失，先核对 `engines.dsh`——宿主会整体跳过版本范围不匹配的插件包（[docs/DEPLOY.md › Upgrading](docs/DEPLOY.md#upgrading)）。上游 API 变更说明记录于 [CHANGELOG.md](CHANGELOG.md)。
 - **License**: **MIT License** — 允许商业化使用。
 
 ---

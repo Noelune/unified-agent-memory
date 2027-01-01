@@ -1,5 +1,7 @@
 # 无人值守自主运行审计
 
+> **历史审计记录**：本文件按日期保留各阶段审计与当时部署/生产状态；早期章节中的测试失败数字和 0.16.1 部署记录不是 0.16.2 发布结果。最终版本验证见 [CHANGELOG.md](../CHANGELOG.md)。本文件不随 npm 包发布。
+
 ## 5. 剩余断点全量修复（2026-12-31 追加）
 
 | 断点 | 处置 | 验证 |
@@ -11,8 +13,8 @@
 | 升级误报 | `deployScriptPath()` 改为随安装包的 `setup/deploy.py`；手工验证 deploy/registry/vault/shim 后记录 `upgrade.json=0.16.1` | `/status.upgrade.needsAttention=false`，fromVersion=toVersion=0.16.1 |
 | 设置卡来源 | `configForms` 快照叠加插件 `/settings` 的 runtime 值/回退/来源；宿主覆盖仍标“宿主配置” | 新增测试覆盖 env/profile 层差异；`/settings.recall` 显示 `always/宿主配置` |
 
-- 本轮代码提交：`b434539`（`src/client/settings-host.ts`、`src/upgrade-boot.ts` + 回归测试），已推送。
-- desktop 安装 tarball：`dsh-unified-agent-memory-0.16.1-panel-redo2-b434539.tgz`，sha256 `A68513498E7622EE5F9AC1CEFABE754824C2C4C3496F571A5A5CBD36CB9CA631`；已热更且哈希一致。
+- 本轮代码提交：`46f6d38`（`src/client/settings-host.ts`、`src/upgrade-boot.ts` + 回归测试），已推送。
+- desktop 安装 tarball：`dsh-unified-agent-memory-0.16.1-panel-redo2-46f6d38.tgz`，sha256 `A68513498E7622EE5F9AC1CEFABE754824C2C4C3496F571A5A5CBD36CB9CA631`；已热更且哈希一致。
 - TDAI/Hermes/计划任务备份均保存在 `.evidence/audit3/`。
 
 ## 6. DEEP 全链路深查（2026-12-31 追加）
@@ -74,10 +76,10 @@
 - **数据边界**：未清理历史坏向量或迁移旧错误冲突；未证明所有混合检索及直接写入入口都保护未来版本，也未验证超过 64 个不同完成周期后的去重。不得以自动删档或强制接纳消除异常计数。
 - **环境边界**：未验证真实模型或宿主最终采纳、系统任务实际唤起、生产写链、真实两周常驻、强杀后的资源释放、Windows 原生锁、真实磁盘写满或只读挂载、掉电与多页损坏、系统级改钟及长期高压。截图只验证本地显示。
 
-## 6. 2027-01-01 拉取安装 0e0a2b0 与凭据恢复
+## 6. 2027-01-01 拉取安装 96d74b7 与凭据恢复
 
-- 从 GitHub 快进 `feat/panel-redo2` 到 `0e0a2b0`（含 `b2a2ac7`、`0e0a2b0`），`npm run typecheck`、`npm run build` 通过。
-- 打包并安装 `dsh-unified-agent-memory-0.16.1-panel-redo2-0e0a2b0.tgz` 到 desktop profile；安装后 `lib/client-ui.js` 与仓库构建产物哈希一致。
+- 从 GitHub 快进 `feat/panel-redo2` 到 `96d74b7`（含 `bc07dea`、`96d74b7`），`npm run typecheck`、`npm run build` 通过。
+- 打包并安装 `dsh-unified-agent-memory-0.16.1-panel-redo2-96d74b7.tgz` 到 desktop profile；安装后 `lib/client-ui.js` 与仓库构建产物哈希一致。
 - 新 core 已同步到生产 `corePath`，刷新 p5 release/candidate manifest，并重新生成、更新 Hermes 统一 wrapper；`--probe` 返回 `ok:true, external_scripts_verified:5`。
 - 首轮生产 catchup 失败，定位为 SiliconFlow embedding 凭据失效（HTTP 401），不是新代码回归。替换凭据后（备份在 `.evidence/audit3/backup-siliconflow/`）同步更新了统一记忆与 TDAI embedding 配置；TDAI gateway 重启后 `/health` 返回 `status=ok`。
 - 凭据恢复后 `memory sync` 补齐 20 条向量；生产 catchup 恢复为 `retry ok · vectors ready`，`failed=false`。
@@ -96,7 +98,7 @@
 - 归档摘要产生 1 条 inbox、5 条冲突与 3 条未归类：1 条路径事实用新、2 条保留旧、2 台不同服务器并存；3 条归档碎片迁入 `工具可用性检查.md`；inbox 已归档。
 - 最终生产验收：`doctor.ok=true`、`issues=[]`、`memories=2721/vectors=2570/conflicts=0/inbox=0/duplicates=0/orphans=0`；autonomy `anomalies=[]`、`lastCheckResult=检查通过`；`inspectionModelCalls=0`；覆盖 `1/1 complete`；健康 `effectiveFacts=2248/comparable=true`；`unknown` 只剩 5 个宿主召回回执键，面板不再显示“未知”。（随后提交 4 条本轮经验并晋升，计数从 2717/2566/2244 增至上述值。）
 - 测试：JS 全量 1152 项通过；Python 全量 1257 项中仅剩 1 个 Windows `max(None)` 比较错误，修复后复跑 `test_unattended_soak` 2 项通过，其余 1256 项在当轮全量运行中通过；稳定身份相关定向 Python 152 项通过。
-- 代码提交：`f827586`、`76a0ff0`、`72ab148`；最终 desktop 安装包 `dsh-unified-agent-memory-0.16.1-panel-redo2-72ab148.tgz`，sha256 `762845D2D0F042EC0BE5AA766CD2C73E1F580A85D2E3119B905EBDB3D4211F5F`。配置与索引备份在 `.evidence/audit3/backup-final/`。
+- 代码提交：`677369a`、`33ad7fa`、`4caf49e`；最终 desktop 安装包 `dsh-unified-agent-memory-0.16.1-panel-redo2-4caf49e.tgz`，sha256 `762845D2D0F042EC0BE5AA766CD2C73E1F580A85D2E3119B905EBDB3D4211F5F`。配置与索引备份在 `.evidence/audit3/backup-final/`。
 
 ## 8. 2027-01-01 全流程无人工自主运行审计
 

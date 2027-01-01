@@ -28,8 +28,8 @@ import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-CORE_VERSION = "0.4.0"
-PLUGIN_VERSION = "0.16.0"
+CORE_VERSION = "0.4.1"
+PLUGIN_VERSION = "0.16.2"
 FILES = {
     "launcher/lifecycle_runner.py": "setup/lifecycle_runner.py",
     "launcher/lifecycle_check.py": "setup/lifecycle_check.py",

@@ -321,7 +321,8 @@ and moved install directories all follow automatically. Design notes:
 - Core CLI is versioned; check CHANGELOG.md for changes.
 - The DSH plugin targets the DSH `0.3.x` and `0.4.x` lines — `engines.dsh`
   `>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0`, verified against
-  `0.4.0-alpha.1` on Desktop and retaining the `0.3.0-rc.1` declaration.
+  `0.4.1-alpha.2` on Desktop (automated suite pinned to `0.4.0-alpha.1`) and
+  retaining the `0.3.0-rc.1` declaration.
   `0.13.0` is the last release that supports `0.2.x`. The host
   validates the declared requirement *before* importing the plugin and skips a
   bundle that does not match; when `engines.dsh` is present it alone decides and

@@ -6,7 +6,7 @@ This guide records portable operating practices for five Agent runtimes. It does
 
 | Runtime | Public integration boundary | Version note |
 |---|---|---|
-| DSH | Host plugin tools plus optional loopback status UI | Verified target: `0.4.0-alpha.1` (Desktop). `0.16.1` declares `engines.dsh` `>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0` and retains `0.3.0-rc.1` compatibility; `0.13.0` is the last release that supports `0.2.x`. When `engines.dsh` is present it alone decides compatibility (DSH peer ranges are then ignored); a non-matching bundle is skipped wholesale |
+| DSH | Host plugin tools plus optional loopback status UI | Verified target: `0.4.1-alpha.2` (Desktop); automated suite pinned to `0.4.0-alpha.1`. `0.16.2` declares `engines.dsh` `>=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0` and retains `0.3.0-rc.1` compatibility; `0.13.0` is the last release that supports `0.2.x`. When `engines.dsh` is present it alone decides compatibility (DSH peer ranges are then ignored); a non-matching bundle is skipped wholesale |
 | Codex | Global instruction file plus `memory search/show` or direct canonical reads | Keep the core and instruction section versioned together |
 | Claude Code | Global instruction file plus the same read-only canonical boundary | Preserve unrelated user sections and use a marker-delimited managed section |
 | Hermes | Runtime behavior file plus its native recall mechanism or core CLI | The scheduler/promoter remains the single canonical writer |

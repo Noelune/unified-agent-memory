@@ -113,17 +113,10 @@
 ## 修复后说明
 
 - 下列生产处置和执行模式来自原审计，不是本轮重新部署或核验的结果。
-- 生产库 5 个旧版未映射遗忘归档（29 条带锚点事实）已备份至 `$HOME\.unified-memory\backups\legacy-forget-isolation-20261231-120753` 并隔离到 `50-Agent-Context\记忆遗忘区\legacy-unmapped-20261231\`，未删除、未伪造回执，回滚见该目录 MANIFEST/README。
-- 生产仍为 `catchupMode=check`（授权边界）：巡检/召回记录/裁决/隔离复审/向量补齐/通用重试等写入链未在生产执行；隔离宿主已实测 write 模式可运行，切换生产需主人批准。
+- 生产库 5 个旧版未映射遗忘归档（29 条带锚点事实）已备份至 `$HOME/.unified-memory/backups/legacy-forget-isolation-20261231-120753` 并隔离到 `50-Agent-Context/记忆遗忘区/legacy-unmapped-20261231/`，未删除、未伪造回执，回滚见该目录 MANIFEST/README。
+- 原审计时生产仍为 `catchupMode=check`（授权边界）：巡检/召回记录/裁决/隔离复审/向量补齐/通用重试等写入链未在生产执行；隔离宿主已实测 write 模式可运行，切换生产需主人批准。后续生产状态与运行记录见 [panel-optimization-report.md](panel-optimization-report.md) 与 [unattended-autonomy-audit.md](unattended-autonomy-audit.md)。
 - 仍待核验：宿主导航和关闭回调的最终落点、设置实际落盘和重载、生产检索各路参与度、线上断档与跨库竞争。未增加治理按钮、改写执行模式或扩大检索范围。
 
 ## DEEP 本地截图（2026-12-31）
 
-**模拟宿主，不是生产截图。** 使用 `directions-mock/panel-harness` 的 Chromium、`host.jsx`、浅色主题及浏览器内请求拦截，加载 D4 构建的 `lib/client-ui.js`。视口宽 380 CSS px、DPR 1，固定模拟时间为 2026-12-28 16:30:05（UTC+8）。只在本次运行中调整场景和等待条件，未给组件加样式或替换界面文字。
-
-| 正常响应 · 总览 | 冷启动失败 · 活动 | 有响应但字段未知 · 库 |
-|---|---|---|
-| ![正常总览，检查通过，有效记忆 97%，反馈覆盖率 82%](images/panel-optimization/deep-rich-overview-light-380.png) | ![活动首读返回 503，提示服务响应异常及自动重试](images/panel-optimization/deep-cold-activity-light-380.png) | ![库页库存口径未核验，注入次数未知，原因是等待宿主回执](images/panel-optimization/deep-sparse-library-light-380.png) |
-| `autonomy`：检查通过，展示最近变化。 | 新页面首次 GET /autonomy 返回 HTTP 503；没有旧快照，不显示空活动列表。 | `sparseAutonomy`：请求成功，发起 3 次；缺失回执的注入、采纳等指标标未知而非 0。 |
-
-正常与稀疏样例通过原截图检查。故障注入触发预期的 503 控制台错误和原脚本的 `activity data` 检查（要求正常活动列表）。按冷启条件另验单次 503、原因和自动重试文案、未出现正常列表，复截图与原图逐字节一致。未据此推断服务随后恢复。
+**模拟宿主，不是生产截图。** DEEP 复核使用 `directions-mock/panel-harness` 的浏览器内请求拦截验证了正常、冷启动失败与字段未知三类场景；三张过程截图未纳入版本库，结论已汇总到上表与 [panel-optimization-report.md](panel-optimization-report.md)。

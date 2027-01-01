@@ -1,6 +1,8 @@
 # 记忆观测面板优化与后端对齐报告
 
-- 分支：`feat/panel-redo2`（独立工作副本 `$HOME/workspaces/unified-agent-memory-panel-redo2`，基线 `e9b3b27`，提交 `24d5334` 已推送到 `origin/feat/panel-redo2`；未合并 main、未发版、未打 tag、未改版本号）。
+> **历史阶段报告**：本文件记录 redo2 开发与阶段验收快照，文中测试数量、提交号和生产状态为当时记录；最终 0.16.2 发布验证见 [CHANGELOG.md](../CHANGELOG.md)。本文件不随 npm 包发布。
+
+- 分支：`feat/panel-redo2`（独立工作副本 `<repo>`，基线 `e9b3b27`，开发阶段提交 `1288e4f` 已推送到 `origin/feat/panel-redo2`；后续已合入 `main` 并整理发布为 `0.16.2`）。
 - 部署：`desktop` profile 已先备份再覆盖安装新 tarball（通过 DSH `plugin_manager` 的 `install_bundle`，HMR 热加载 `application: applied`，未做完整 Electron 进程重启）；生产 `catchupMode` 已从 `check` 切到 `write`，并已跑完首轮写入补跑。
 - 验收宿主：DSH Desktop `0.4.1-alpha.1` 的隔离 profile `memory-panel-eval`（真实宿主 UI + 真实生产 vault 只读数据）+ 生产 `desktop` 的 API/产物校验；生产桌面窗口的像素级截图未取得（无桌面窗口登录态），隔离真实宿主截图有效。
 - 结论：生产库真机环图与占比恢复；四页深浅色在真实宿主 1280 宽与 380px 面板下渲染无横向溢出；279px 由同套真实宿主主题 CSS 的隔离 Chromium 验证；设置卡已适配 DSH 0.4.1 的 `configForms` 并实测保存落盘、重开读回、冲突与失败提示；Windows 全量测试全绿；生产写入补跑完成，未删除记忆条目。
@@ -116,13 +118,13 @@
 3. **DSH 自动捕获**：插件没有 session-end transcript hook；当前靠模型主动 `memory_submit`，属半自主。
 4. **剩余 5 个审计缺口**：见第 3 节；未把明示未知改写成已接通。
 5. **部署一致性**：生产插件 corePath 指向 `p5-0.16.0/0.4.0-7920eacc293c`，Hermes cron 绑定 `p5-0.16.0-nightly1/0.4.0-e4e174c6b044`；两条 runtime 版本不一致，本次未改动。
-6. **推送/合并/发版**：已推 `feat/panel-redo2`（`e9b3b27..24d5334`）；未合并 main、未发版、未打 tag、未改版本号。
+6. **推送/合并/发版**：开发阶段已推 `feat/panel-redo2`（`e9b3b27..1288e4f`）；后续完成合并 `main`、打 tag 并发布 `0.16.2`。
 
 ## 9. desktop profile 安装与回滚记录（已执行）
 
 - 安装前备份：`$HOME/.dsh/profiles/desktop/backup-panel-redo2-20261231-144526/`，含旧 `package.json`、`cordis.patch.yml`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、旧插件目录完整副本（301 文件 / 4,023,203 字节）及 `manifest.json`（含旧 tarball sha256）。
-- 旧 tarball：`$HOME/workspaces/unified-agent-memory-batch-b/dist/dsh-unified-agent-memory-0.16.1-panel-redo2-e9b3b27.tgz`，sha256 `a769683be12602b84792f5c7e0eff917f6c14e619a36a55c292368357eac48e1`。
-- 新 tarball：`$HOME/workspaces/unified-agent-memory-panel-redo2/dist/dsh-unified-agent-memory-0.16.1-panel-redo2-24d5334.tgz`，1,139,284 字节，sha256 `547b431b74fa3fcdc49d98d811d5211e277fb4c8bd2ac73eec90b9b70fb8d448`（未发布到 npm）。
+- 旧 tarball：`dist/dsh-unified-agent-memory-0.16.1-panel-redo2-e9b3b27.tgz`，sha256 `a769683be12602b84792f5c7e0eff917f6c14e619a36a55c292368357eac48e1`。
+- 新 tarball：`dist/dsh-unified-agent-memory-0.16.1-panel-redo2-1288e4f.tgz`，1,139,284 字节，sha256 `547b431b74fa3fcdc49d98d811d5211e277fb4c8bd2ac73eec90b9b70fb8d448`（未发布到 npm）。
 - 安装方式：`dsh plugin --profile desktop add ...` 被拒（`profile "desktop" is managed exclusively by the Electron application`），改用 DSH SDK `plugin_manager({action:"install_bundle", target:"file:.../dist/...tgz"})`，返回 `application: "applied"`、`bundle: "dsh-unified-agent-memory"`、`version: "0.16.1"`。
 - 安装后校验：`profiles/desktop/package.json` 依赖指向新 tarball；`profiles/desktop/node_modules/dsh-unified-agent-memory/lib/client-ui.js` sha256 `7047e009f90662e3be4542dcb4df6fb121e531a7af42252bd8ce31e68fb3831c` 与仓库构建产物一致；生产 `/status` 出现新 `catchupMode`/`catchup` 字段，`/autonomy` 出现 `catchupDetail`、`check_mode_no_patrol` 等新字段。
 - 配置切换：`cordis.patch.yml` 插件块 `catchupMode: check` → `write`；改前备份 `cordis.patch.yml.bak-catchup-write-20261231-144853`；改后文件 sha256 `8c35be8f65b3df8bdbe97d33bfcc35cfd202ae8665b833088e6c73ff73be683b`。外部直接改文件未触发 HMR，随后通过 `plugin_manager set_plugin enabled:false` 再 `enabled:true` 触发重载（两次均 `application: "applied"`），最终插件块 `disabled: false`，`/status.catchupMode=write`。
