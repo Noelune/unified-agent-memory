@@ -7,15 +7,13 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from ...domain.facts import active_fact_lines
 from ...infra import journal, taskqueue, write_guard
 from ...infra.lock import file_lock
 from ...infra.providers import embed
 from ...infra.store import update_index, vacuum_index
 from ...infra.store.audit import execution_batch, record_audit
 from ...infra.store.ledger import refresh_ledger
-from ...infra.vault import atomic_write, indexed_files, read_maybe, situation_dir, unindexed_notes
-from ..govern.review import classify
+from ...infra.vault import atomic_write, indexed_files, unindexed_notes
 from ..lifecycle import tasks
 from . import health, repair
 from . import patrol_state
@@ -92,8 +90,7 @@ def _execute(vault: Path, item: Finding, progress: dict | None = None) -> str:
                 progress.update(changed=0, skipped=item.count)
             return "unchanged"
     elif item.action == "review-classification":
-        text = read_maybe(situation_dir(vault) / health.UNCLASSIFIED_FILE)
-        return "classified" if any(classify(line) != "other" for line in active_fact_lines(text)) else "unchanged"
+        return "classified" if repair.reclassify_unclassified(vault) else "unchanged"
     elif item.action == "review-scope":
         unindexed_notes(vault)
         return "reviewed"

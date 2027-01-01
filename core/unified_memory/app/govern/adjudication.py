@@ -132,18 +132,25 @@ def _review(vault: Path, now: dt.datetime, entry: dict, case: Case, trigger: str
     key = entry_key(entry)
     day = now.date()
     verdict = case.assess(day)
-    fallback = verdict.choice == '暂缓' and state['stage'] >= len(_REVIEWS) and _can_fallback(case, day)
-    choice = '保留旧' if fallback else verdict.choice
-    suffix = '（7天复审后自动）' if fallback else ''
+    future_new = case.new.statement is not None and case.new.statement.start > day
+    fallback = verdict.choice == '暂缓' and state['stage'] >= len(_REVIEWS)
+    if fallback and future_new:
+        choice = '暂缓'
+    elif fallback:
+        choice = '保留旧' if _can_fallback(case, day) else '跳过'
+    else:
+        choice = verdict.choice
+    suffix = '（7天复审后自动）' if fallback and choice != '暂缓' else ''
     detail = (f'{trigger}，{verdict.reason}；置信度新={verdict.new_score}，旧={verdict.old_score}；'
               f'结果={choice}{suffix}；{key[:32]}@{case.version[:16]}')
     if choice == '暂缓':
         _defer(vault, key, state, verdict, detail)
         return choice
-    verification = {'version': case.version, 'receipts': case.receipts, 'day': day.isoformat(),
-                    'old_from': case.old.statement.start.isoformat(),
-                    'new_from': case.new.statement.start.isoformat()}
-    if fallback:
+    verification = None if choice == '跳过' else {
+        'version': case.version, 'receipts': case.receipts, 'day': day.isoformat(),
+        'old_from': case.old.statement.start.isoformat(),
+        'new_from': case.new.statement.start.isoformat()}
+    if fallback and verification is not None:
         verification['fallback'] = True
     _commit(vault, entry, choice, detail, verification)
     return choice
@@ -175,7 +182,7 @@ def _resume(vault: Path, tx: dict, day: dt.date) -> bool:
 @execution_batch
 def consume_conflicts(vault: Path, now: dt.datetime | None = None) -> dict:
     now = now or dt.datetime.now()
-    counts = dict.fromkeys(('用新', '并存', '保留旧', '暂缓'), 0)
+    counts = dict.fromkeys(('用新', '并存', '保留旧', '跳过', '暂缓'), 0)
     receipts = []
     fact_reviews = []
 

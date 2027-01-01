@@ -404,21 +404,19 @@ class AutoAdjudicationTest(unittest.TestCase):
                 self.enqueue(new)
                 self.assertEqual(self.consume()['暂缓'], 1)
                 result = self.consume(days=7)
-                self.assertEqual(result['暂缓'], 1)
+                self.assertEqual(result['跳过'], 1)
+                self.assertEqual(result['暂缓'], 0)
                 self.assertEqual(result['并存'], 0)
                 self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
-                self.assertEqual(queue.disputed_facts(self.vault), {new, OLD})
-                self.assertTrue(self.source.is_file())
-                queue.remove_conflict(self.vault, queue.read_conflicts(self.vault)[0])
+                self.assertEqual(queue.disputed_facts(self.vault), set())
+                self.assertFalse(self.source.is_file())
 
     def test_final_review_defers_withdrawals_on_either_side(self):
         self.enqueue()
         self.evidence('withdrawal.md', f'撤回：{OLD}')
         self.assertEqual(self.consume()['暂缓'], 1)
-        self.assertEqual(self.consume(days=7)['暂缓'], 1)
-        self.evidence('withdrawal.md', f'撤回：{NEW}')
-        self.assertEqual(self.consume(days=8)['暂缓'], 1)
-        self.assertEqual(queue.disputed_facts(self.vault), {OLD, NEW})
+        self.assertEqual(self.consume(days=7)['跳过'], 1)
+        self.assertEqual(queue.read_conflicts(self.vault), [])
 
     def test_final_fallback_keeps_old_when_scope_is_still_ambiguous(self):
         new = NEW.replace('项目：甲', '全局')
@@ -439,9 +437,9 @@ class AutoAdjudicationTest(unittest.TestCase):
         queue.append_conflict(self.vault, NEW, OLD, SCAN_SOURCE, other.name, self.note.name)
         self.correction()
         self.assertEqual(self.consume()['暂缓'], 1)
-        self.assertEqual(self.consume(days=7)['暂缓'], 1)
+        self.assertEqual(self.consume(days=7)['跳过'], 1)
         self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
-        self.assertEqual(queue.disputed_facts(self.vault), {OLD, NEW})
+        self.assertEqual(queue.read_conflicts(self.vault), [])
         self.assertIn('新行已经过期', self.audits()[0]['detail'])
 
     def test_final_fallback_rechecks_old_line_replaced_earlier_in_batch(self):
@@ -458,8 +456,8 @@ class AutoAdjudicationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'evidence changed before commit'):
             self.consume(days=7)
         self.assertEqual(active_fact_lines(read_maybe(self.note)), [replacement])
-        self.assertEqual(self.consume(days=7)['暂缓'], 1)
-        self.assertEqual(queue.disputed_facts(self.vault), {OLD, second['新']})
+        self.assertEqual(self.consume(days=7)['跳过'], 1)
+        self.assertEqual(queue.disputed_facts(self.vault), set())
         self.assertNotIn('裁决：保留旧', read_maybe(self.log))
 
     def test_source_edit_during_prepare_does_not_commit_stale_revision(self):

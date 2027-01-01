@@ -5,15 +5,16 @@ import hashlib
 from pathlib import Path
 from uuid import uuid4
 
-from ...domain.markdown import claim_id_of
+from ...domain.markdown import bare_fact_line, claim_id_of
 from ...domain.model import Change, ChangeSet
 from ...domain.policy import CANONICAL_DOCS
 from ...infra import vault as vault_mod
 from ...infra.store import record_audit, update_index
 from ...infra.store.audit import execution_batch
 from ...infra.store.ledger import occurrence_doc, refresh_ledger
-from ...infra.vault import NotePaths, canonical_dir, ensure_vault, indexed_files, situation_dir
+from ...infra.vault import NotePaths, canonical_dir, canonical_path, ensure_vault, indexed_files, read_maybe, situation_dir
 from ...infra.conflicts import blocked_facts
+from ..govern.review import classify
 from . import recovery
 from .duplicates import removal_plan
 
@@ -161,6 +162,64 @@ def repair_existing(vault: Path, dry_run: bool = False, *, templates: bool = Fal
         'status': status, 'planned': removed, 'changed': removed,
         'retained': sum(change.meta['survivors'] for change in repairs),
     }
+
+
+def _unclassified_plan(vault: Path) -> tuple[tuple[Change, ...], int]:
+    path = situation_dir(vault) / '未归类事实.md'
+    text = read_maybe(path)
+    if not text:
+        return (), 0
+    kept: list[str] = []
+    moved: list[tuple[str, str]] = []
+    for line in text.splitlines(keepends=True):
+        if line.strip().startswith(('- ', '• ', '* ')):
+            fact = bare_fact_line(line) or line.strip()
+            doc_id = classify(fact)
+            if doc_id == 'other':
+                doc_id = 'tools'
+            moved.append((line, doc_id))
+        else:
+            kept.append(line)
+    if not moved:
+        return (), 0
+    changes: list[Change] = []
+    by_target: dict[Path, list[str]] = {}
+    for line, doc_id in moved:
+        by_target.setdefault(canonical_path(vault, doc_id), []).append(line)
+    for target, lines in by_target.items():
+        before = read_maybe(target)
+        existing = set(before.splitlines(keepends=True))
+        missing = [line for line in lines if line not in existing]
+        if not missing:
+            continue
+        after = before
+        if after and not after.endswith('\n'):
+            after += '\n'
+        after += ''.join(missing)
+        changes.append(Change(op='rewrite_doc', doc=target, before_text=before, after_text=after,
+                              meta={'kind': 'review-classification'}))
+    after_unclassified = ''.join(kept)
+    if after_unclassified != text:
+        changes.append(Change(op='rewrite_doc', doc=path, before_text=text, after_text=after_unclassified,
+                              meta={'kind': 'review-classification'}))
+    return tuple(changes), len(moved)
+
+
+def plan_reclassify(vault: Path) -> ChangeSet:
+    changes, _ = _unclassified_plan(vault)
+    return ChangeSet(actor='maintenance', reason='review-classification', changes=changes,
+                     replan=lambda: plan_reclassify(vault))
+
+
+@execution_batch
+def reclassify_unclassified(vault: Path) -> int:
+    """Move unclassified bullets into their canonical note; unknown goes to tools."""
+    changes, moved = _unclassified_plan(vault)
+    if not changes or not moved:
+        return 0
+    vault_mod.apply(vault, ChangeSet(actor='maintenance', reason='review-classification', changes=changes,
+                                     replan=lambda: plan_reclassify(vault)))
+    return moved
 
 
 def _verify_repair(vault: Path, operation: str, repairs: list[Change]) -> str:
