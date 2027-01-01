@@ -106,6 +106,6 @@
 - 桌面看门狗：新增 `DeepSeek Harness Desktop Watchdog`，每 5 分钟检查 DSH 进程，缺失时自动启动；实测 `LastTaskResult=0`。原登录自启动任务保留。
 - Hermes 夜间全链路：p5 绑定配置启用 `digest.enabled`；修复 cutover 环境缺少 Windows `ProgramData` 等系统变量导致 OpenClaw SSH 失败，并为外部 duty 增加 2 次重试。手动执行夜间 wrapper 得到 `ok:true`、`failed_canonical:[]`、`failed_duties:[]`，TDAI/OpenClaw pull/ack/publish 全部 ok；归档积压以 40 条/日自动递减。
 - Hermes cron 任务 `c852c8baab41` 原先 `Deliver: origin` 走飞书回传，脚本执行成功也会因飞书 60 秒超时被判失败；已改为 `Deliver: local`。通过 `hermes cron run c852c8baab41` 实测：`Last run: ok`、`Execution: completed`，下次自动运行 2027-01-02 03:00。
-- 生产 catchup 实测自动迁移了 28 条未归类事实、补齐 38 条向量；当前 `doctor issues=[]`、conflicts=0、inbox=0、unclassified=0，`memories=2798/vectors=2647`，健康 `effectiveFacts=2318/comparable=true`。
+- 生产 catchup 实测自动迁移了 28 条未归类事实、补齐 38 条向量；最终 `doctor issues=[]`、conflicts=0、inbox=0、unclassified=0，`memories=2800/vectors=2649`，健康 `effectiveFacts=2320/comparable=true`。自动裁决/分类与 p5 cutover 定向测试通过；Hermes cron 实际 `hermes cron run` 返回 succeeded、Last run ok。
 - 当前生产：`doctor issues=[]`、conflicts=0、inbox=0、unclassified=0；autonomy `anomalies=[]`、`lastCheckResult=检查通过`。
 - **不可由 Agent 单独消除的外部条件**：① SiliconFlow/DeepSeek 等第三方 API 凭据到期或服务不可用，Agent 无法在没有 provider 账号/控制台权限的情况下续签；系统会自动降级为词法检索/重试，不会崩溃，但向量或 LLM 功能会降级。② 计划任务与 DSH 桌面为 Interactive 登录态；当前令牌非提升管理员，S4U/最高权限任务注册被 Windows 拒绝，因此机器重启后需要用户登录 Windows 会话才能恢复 GUI 与定时任务；未配置自动登录。③ 插件安装/升级仍需显式操作，不影响日常记忆生命周期。
