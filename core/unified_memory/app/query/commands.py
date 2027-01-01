@@ -105,8 +105,13 @@ def _search_local(args: Namespace, vault: Path, want_json: bool) -> None:
     result = store_fts_search(vault, args.query, args.limit)
     if want_json:
         results = [dict(r, untrusted=True) for r in result["results"]]
-        emit_json("search", {"query": args.query, "mode": "local", "count": len(results), "results": results})
+        payload = {"query": args.query, "mode": "local", "count": len(results), "results": results}
+        if result.get('degraded'):
+            payload.update(degraded=True, reason=result['reason'])
+        emit_json("search", payload)
         return
+    if result.get('degraded'):
+        print(f"search degraded: {result['reason']}", file=sys.stderr)
     print_memory_data(args.query, result["results"])
 
 

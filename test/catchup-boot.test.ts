@@ -103,6 +103,33 @@ describe('startMemoryCatchup', () => {
     }
   })
 
+  it('wakes again after an unresponsive pass and ignores its late completion', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-11-01T01:30:00-04:00'))
+      const config = cfg()
+      let release!: (value: { ok: boolean; output: string }) => void
+      const stalled = new Promise<{ ok: boolean; output: string }>(resolve => { release = resolve })
+      const runner = vi.fn().mockReturnValueOnce(stalled).mockResolvedValue({ ok: true, output: '{"promote":true}' })
+      startMemoryCatchup(config, runner)
+      await vi.advanceTimersByTimeAsync(600_001)
+      expect(catchupObservation(config)?.state).toBe('timeout')
+      await vi.advanceTimersByTimeAsync(2_999_998)
+      expect(runner).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(runner).toHaveBeenCalledTimes(2)
+      expect(catchupObservation(config)?.state).toBe('idle')
+      release({ ok: false, output: '' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(catchupObservation(config)?.state).toBe('idle')
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      expect(runner).toHaveBeenCalledTimes(3)
+    } finally {
+      stopMemoryCatchup()
+      vi.useRealTimers()
+    }
+  })
+
   it('N02 clears timeout and crash activity and rejects completions after timeout or a scope change', async () => {
     vi.useFakeTimers()
     try {

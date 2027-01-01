@@ -8,7 +8,7 @@ import { h, useEffect, useRef, useState } from '../deps.ts'
 import { AutonomyOverview } from './AutonomyOverview.tsx'
 import { MemoryIcon } from './Icons.tsx'
 import { searchMode } from './search-mode.ts'
-import { loadDoc, updateSearch, useSearch } from './store.ts'
+import { loadDoc, rejectDocumentScope, updateSearch, useSearch } from './store.ts'
 import type { AutonomyRead, SearchHit, SearchPanelState } from './types.ts'
 import { highlightParts, openFailureText, searchFailureText } from './view.ts'
 
@@ -118,6 +118,7 @@ function SearchBar({ search }: { search: SearchFeed }): Child {
       }, '清空') : null,
     ),
     draftQuery ? h('span', { className: 'dsh-memory-search-scope' }, '当前查找记忆') : null,
+    h('span', { className: 'dsh-memory-search-scope' }, '请求混合检索，未指定回溯日期，条数按服务默认。'),
   )
 }
 
@@ -138,10 +139,11 @@ function SearchResults({ search, results }: { search: SearchFeed; results: Searc
         : results.phase === 'loading'
           ? h(Skeleton, null)
           : results.phase === 'error'
-            ? h(Failure, { text: searchFailureText() })
+            ? h(Failure, { text: results.error?.code === 'search-timeout' || results.error?.code === 'scope-changed'
+              ? results.error.message : searchFailureText() })
             : hits.length === 0
               ? h(Empty, { title: '没有匹配的记忆', hint: '换个关键词试试' })
-              : h(SearchHits, { hits, query: submittedQuery }),
+              : h(SearchHits, { key: hits[0].scopeId, hits, query: submittedQuery }),
     ))
 }
 
@@ -161,6 +163,7 @@ function SearchResults({ search, results }: { search: SearchFeed; results: Searc
 function SearchHits({ hits, query }: { hits: SearchHit[]; query: string }): Child {
   const aliveRef = useRef(true)
   const docRequest = useRef(0)
+  const controller = useRef<AbortController | null>(null)
   const [openName, setOpenName] = useState<string | null>(null)
   const [docs, setDocs] = useState<Record<string, { body: string | null; path: string | null }>>({})
   const [docError, setDocError] = useState<string | null>(null)
@@ -171,20 +174,32 @@ function SearchHits({ hits, query }: { hits: SearchHit[]; query: string }): Chil
     return function () {
       aliveRef.current = false
       docRequest.current += 1
+      controller.current?.abort()
     }
   }, [])
 
-  function toggle(name: string): void {
+  function toggle(hit: SearchHit): void {
+    const name = hit.doc
     const request = ++docRequest.current
+    controller.current?.abort()
+    controller.current = null
     setDocBusy(false)
     if (openName === name) { setOpenName(null); return }
     setOpenName(name)
     setDocError(null)
     if (Object.hasOwn(docs, name)) return
     setDocBusy(true)
-    loadDoc(name).then(function (r) {
+    controller.current = new AbortController()
+    loadDoc(name, hit.scopeId, controller.current.signal).then(function (r) {
       if (!aliveRef.current || request !== docRequest.current) return
+      controller.current = null
       setDocBusy(false)
+      if (r.reason === 'scope_changed') {
+        setDocs({})
+        setOpenName(null)
+        rejectDocumentScope(hits)
+        return
+      }
       if (!r.ok) { setDocError(openFailureText(r.reason)); return }
       setDocs(function (prev) {
         return { ...prev, [name]: { body: r.body, path: r.path } }
@@ -203,7 +218,7 @@ function SearchHits({ hits, query }: { hits: SearchHit[]; query: string }): Chil
         body: doc?.body ?? null,
         path: doc?.path ?? null,
         error: open ? docError : null,
-        onToggle: function () { toggle(hit.doc) },
+        onToggle: function () { toggle(hit) },
       })
     }))
 }

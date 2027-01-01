@@ -93,18 +93,20 @@ class CrossDocConflictTests(unittest.TestCase):
         self.assertEqual(entries[0]["新"], "同步端口为 9443")
         self.assertEqual(entries[0]["跨文档"], "工程执行规则.md")
 
+        failure = sqlite3.DatabaseError("index query failed")
+
         class FailingConnection:
             def execute(self, *_args, **_kwargs):
-                raise sqlite3.DatabaseError("index query failed")
+                raise failure
 
             def close(self):
                 return None
 
-        with patch("unified_memory.app.govern.review.update_index", return_value=None), \
-                patch("unified_memory.infra.store.search_index.get_conn", return_value=FailingConnection()):
-            with self.assertRaises(CrossDocCheckError):
+        with patch("unified_memory.infra.store.search_queries.get_conn", return_value=FailingConnection()):
+            with self.assertRaises(CrossDocCheckError) as raised:
                 promoter.auto_promote_outcome(self.vault)
 
+        self.assertIs(raised.exception.__cause__, failure)
         self.assertTrue((canonical_dir(self.vault) / "Agent提交区" / source).exists())
         self.assertNotIn("同步端口为 9443", read_maybe(canonical_path(self.vault, "env")))
         self.assertNotIn("last_promote", read_schedule_state(self.vault))

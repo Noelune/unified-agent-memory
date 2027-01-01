@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { READ_TIMEOUT_MS } from '../src/client/read.ts'
 import { clearBridgeContext, setBridgeContext } from '../src/client/agent-bridge.ts'
 import { apply } from '../src/client/index.ts'
 import { connectSettingsCard, SettingsCard } from '../src/client/SettingsCard.tsx'
@@ -93,6 +94,19 @@ describe('settings card registration', () => {
 })
 
 describe('plugin settings navigation', () => {
+  it.each([
+    { receipt: true, expected: 'arrived' },
+    { receipt: undefined, expected: 'requested' },
+  ])('requires an explicit item receipt and never double-opens: $expected', async ({ receipt, expected }) => {
+    const open = vi.fn()
+    const openItem = vi.fn(async () => receipt)
+    const entries = (name: string) => name === 'settings.section' ? [{ options: { id: 'plugins' } }] : slots.entries(name)
+    setBridgeContext({ slots: { entries }, settingsScope, pluginNavigation: { openItem }, settingsNavigation: { open } })
+    expect(await openPluginSettings()).toBe(expected)
+    expect(openItem).toHaveBeenCalledExactlyOnceWith(NS)
+    expect(open).not.toHaveBeenCalled()
+  })
+
   const settingsScope = { bind: vi.fn() }
   const slots = { entries: (name: string) => name === 'settings.plugin.item' ? [{ options: { key: NS } }] : [] }
 
@@ -102,10 +116,10 @@ describe('plugin settings navigation', () => {
     const services = { slots, settingsScope, pluginNavigation: { openItem }, settingsNavigation: { open } }
     setBridgeContext({ get: (name: keyof typeof services) => services[name] })
     expect(settingsScopeOf()).toBe(settingsScope)
-    expect(await openPluginSettings()).toBe(true)
+    expect(await openPluginSettings()).toBe('requested')
     clearBridgeContext()
     expect(settingsScopeOf()).toBeUndefined()
-    expect(await openPluginSettings()).toBe(false)
+    expect(await openPluginSettings()).toBe('failed')
     expect(openItem).toHaveBeenCalledExactlyOnceWith(NS)
     expect(open).not.toHaveBeenCalled()
   })
@@ -113,9 +127,9 @@ describe('plugin settings navigation', () => {
   it('keeps the panel scope when navigation or the matching card is absent', async () => {
     const openItem = vi.fn()
     setBridgeContext({ slots, settingsScope })
-    expect(await openPluginSettings()).toBe(false)
+    expect(await openPluginSettings()).toBe('failed')
     setBridgeContext({ settingsScope, pluginNavigation: { openItem }, slots: { entries: () => [{ options: { key: 'other' } }] } })
-    expect(await openPluginSettings()).toBe(false)
+    expect(await openPluginSettings()).toBe('failed')
     expect(settingsScopeOf()).toBe(settingsScope)
     expect(openItem).not.toHaveBeenCalled()
   })
@@ -123,11 +137,11 @@ describe('plugin settings navigation', () => {
   it('stays in the panel if the host cannot supply a usable scope', async () => {
     const openItem = vi.fn()
     setBridgeContext({ slots, pluginNavigation: { openItem } })
-    expect(await openPluginSettings()).toBe(false)
+    expect(await openPluginSettings()).toBe('failed')
     expect(openItem).not.toHaveBeenCalled()
     setBridgeContext({ get() { throw new Error('unsupported') } })
     expect(settingsScopeOf()).toBeUndefined()
-    expect(await openPluginSettings()).toBe(false)
+    expect(await openPluginSettings()).toBe('failed')
   })
 
   it.each([
@@ -138,7 +152,7 @@ describe('plugin settings navigation', () => {
     const open = vi.fn()
     const entries = (name: string) => name === 'settings.section' ? [{ options: { id: 'plugins' } }] : slots.entries(name)
     setBridgeContext({ slots: { entries }, settingsScope, pluginNavigation: { openItem }, settingsNavigation: { open } })
-    expect(await openPluginSettings()).toBe(true)
+    expect(await openPluginSettings()).toBe('requested')
     expect(open).toHaveBeenCalledExactlyOnceWith({ section: 'plugins' })
     expect(settingsScopeOf()).toBe(settingsScope)
   })
@@ -147,7 +161,7 @@ describe('plugin settings navigation', () => {
     const open = vi.fn()
     const entries = (name: string) => name === 'settings.section' ? [{ options: { id: 'plugins' } }] : []
     setBridgeContext({ slots: { entries }, settingsNavigation: { open } })
-    expect(await openPluginSettings()).toBe(false)
+    expect(await openPluginSettings()).toBe('failed')
     expect(open).not.toHaveBeenCalled()
   })
 
@@ -158,7 +172,7 @@ describe('plugin settings navigation', () => {
   ])('reports a failed global settings fallback', async (open) => {
     const entries = (name: string) => name === 'settings.section' ? [{ options: { id: `${NS}-settings` } }] : []
     setBridgeContext({ slots: { entries }, settingsNavigation: { open } })
-    expect(await openPluginSettings()).toBe(false)
+    expect(await openPluginSettings()).toBe('failed')
   })
 })
 
@@ -190,9 +204,9 @@ describe('DSH 0.4.1 configForms adapter', () => {
 })
 
 describe('configForms runtime overlay (DSH 0.4.1)', () => {
-  function resolved(limit: number) {
+  function resolved(limit: number, fallback = limit) {
     return Response.json({ ok: true, fields: [
-      { key: 'recallLimit', value: limit, fallback: limit, source: '环境变量' },
+      { key: 'recallLimit', value: limit, fallback, source: '环境变量' },
     ] })
   }
 
@@ -210,6 +224,75 @@ describe('configForms runtime overlay (DSH 0.4.1)', () => {
     setBridgeContext({ configForms: { get: () => form } })
     return { snapshot, mutate: form.mutate, publish: () => publish() }
   }
+
+  it.each(['http', 'malformed', 'missing fallback', 'invalid fallback', 'network'])('keeps host values unverified after %s and retries only the read', async failure => {
+    const { mutate } = runtimeForm()
+    const fetchRuntime = vi.fn(async () => resolved(7)).mockImplementationOnce(async () => {
+      if (failure === 'network') throw new Error('offline')
+      if (failure === 'http') return new Response(null, { status: 503 })
+      if (failure === 'malformed') return Response.json({ ok: true, fields: [] })
+      if (failure === 'invalid fallback') return resolved(7, 99)
+      return Response.json({ ok: true, fields: [{ key: 'recallLimit', value: 7, source: '环境变量' }] })
+    })
+    vi.stubGlobal('fetch', fetchRuntime)
+    let view!: SettingsFormProps
+    const close = connectSettingsCard(settingsScopeOf(), next => { if (typeof next !== 'string') view = next })!
+    expect(view.runtimeStatus).toBe('loading')
+    await vi.waitFor(() => expect(view.runtimeStatus).toBe('unverified'))
+    expect(view.fields[0]).toMatchObject({ value: 5, source: '来源未知', fallback: undefined })
+    expect(fetchRuntime).toHaveBeenCalledTimes(1)
+    view.onRetryRuntime!()
+    expect(view.runtimeStatus).toBe('loading')
+    await vi.waitFor(() => expect(view.runtimeStatus).toBeUndefined())
+    expect(view.fields[0]).toMatchObject({ value: 7, source: '环境变量', fallback: 7 })
+    expect(fetchRuntime).toHaveBeenCalledTimes(2)
+    expect(mutate).not.toHaveBeenCalled()
+    close()
+  })
+
+  it('allows same-revision reads after a timeout without replaying writes', async () => {
+    vi.useFakeTimers()
+    try {
+      const { mutate } = runtimeForm()
+      const pending = Promise.withResolvers<Response>()
+      const request = vi.fn<typeof fetch>().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(resolved(7))
+      vi.stubGlobal('fetch', request)
+      const scope = settingsScopeOf()!.bind({ namespace: NS })
+      const listener = vi.fn()
+      const close = scope.subscribe(listener)
+      await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS)
+      expect(scope.getSnapshot().runtimeStatus).toBe('timeout')
+      expect(listener).toHaveBeenCalled()
+      expect(request).toHaveBeenCalledOnce()
+      expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true)
+      scope.retryRuntime!()
+      await vi.advanceTimersByTimeAsync(0)
+      pending.resolve(resolved(8))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(scope.getSnapshot().value?.recallLimit).toBe(7)
+      expect(request).toHaveBeenCalledTimes(2)
+      expect(mutate).not.toHaveBeenCalled()
+      close()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels a pending runtime read only after its last listener leaves', async () => {
+    const { mutate } = runtimeForm()
+    const request = vi.fn<typeof fetch>(() => new Promise(() => {}))
+    vi.stubGlobal('fetch', request)
+    const scope = settingsScopeOf()!.bind({ namespace: NS })
+    const first = scope.subscribe(vi.fn())
+    const last = scope.subscribe(vi.fn())
+    first()
+    expect(request.mock.calls[0][1]?.signal?.aborted).toBe(false)
+    last()
+    expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(scope.getSnapshot().runtimeStatus).toBe('unverified')
+    expect(request).toHaveBeenCalledOnce()
+    expect(mutate).not.toHaveBeenCalled()
+  })
 
   it('ignores a late runtime response after a newer revision has loaded', async () => {
     const { snapshot, publish } = runtimeForm()
@@ -302,14 +385,23 @@ describe('configForms runtime overlay (DSH 0.4.1)', () => {
 })
 
 describe('host-normalised restore (DSH 0.4.1)', () => {
-  it('accepts an unset that the host rewrites as a set of the inherited value', async () => {
+  it.each([
+    [2, { recallLimit: 5 }, 'unconfirmed'],
+    [2, undefined, 'unconfirmed'],
+    [2, { recallLimit: undefined }, 'unconfirmed'],
+    [1, {}, 'unconfirmed'],
+    [NaN, {}, 'unconfirmed'],
+    [1.5, {}, 'unconfirmed'],
+    [Number.MAX_SAFE_INTEGER + 1, {}, 'unconfirmed'],
+    [2, {}, 'saved'],
+  ] as const)('requires a removed override and a valid advanced revision (%#)', async (revision, user, result) => {
     const base = { recallLimit: 5 }
     const before: ScopeSnapshot = {
       status: 'ready', writable: true, revision: 1,
       value: { recallLimit: 7 }, base, user: { recallLimit: 7 },
     }
     const after: ScopeSnapshot = {
-      ...before, revision: 2, value: { recallLimit: 5 }, user: { recallLimit: 5 },
+      ...before, revision, value: { recallLimit: 5 }, user,
     }
     const scope: SettingsScopeLike = {
       getSnapshot: vi.fn().mockReturnValueOnce(before).mockReturnValue(after),
@@ -317,6 +409,6 @@ describe('host-normalised restore (DSH 0.4.1)', () => {
       set: vi.fn(async () => {}),
       unset: vi.fn(async () => {}),
     }
-    await expect(commitSettings(scope, [{ op: 'unset', path: ['recallLimit'] }], 1)).resolves.toBe('saved')
+    await expect(commitSettings(scope, [{ op: 'unset', path: ['recallLimit'] }], 1)).resolves.toBe(result)
   })
 })

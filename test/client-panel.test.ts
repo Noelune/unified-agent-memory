@@ -277,11 +277,11 @@ describe('panel action states', () => {
     expect(panel).not.toContain('setSettingsView')
   })
 
-  it('shows a failed gear action and closes only after retry opens the memory section', async () => {
+  it('keeps the panel and manual directions until the gear receives explicit confirmation', async () => {
     installStateHarness()
     const { autonomy } = createPanelState()
     const setOpen = vi.spyOn(store, 'setOpen').mockImplementation(() => {})
-    const open = vi.fn().mockResolvedValueOnce(false)
+    const open = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(undefined).mockResolvedValueOnce(true)
     const section = 'dsh-unified-agent-memory-settings'
     const entries = (name: string) => name === 'settings.section' ? [{ options: { id: section } }] : []
     setBridgeContext({ slots: { entries }, settingsNavigation: { open } })
@@ -295,7 +295,14 @@ describe('panel action states', () => {
     expect(setOpen).not.toHaveBeenCalled()
     expect(textContent(elementsOf(header()).find(node => node.props.role === 'alert'))).toContain('无法打开记忆系统设置')
     await clickGear()
+    expect(setOpen).not.toHaveBeenCalled()
     expect(open).toHaveBeenCalledTimes(2)
+    const message = textContent(elementsOf(header()).find(node => node.props.role === 'status'))
+    expect(message).toContain('已请求打开记忆系统设置，尚未确认到达')
+    expect(message).toContain('全局设置手动进入')
+    expect(textContent(header())).not.toContain('无法打开记忆系统设置')
+    await clickGear()
+    expect(open).toHaveBeenCalledTimes(3)
     expect(open).toHaveBeenLastCalledWith({ section })
     expect(setOpen).toHaveBeenCalledExactlyOnceWith(false)
   })

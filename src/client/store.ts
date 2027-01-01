@@ -14,6 +14,7 @@
 
 import { useCallback, useEffect, useRef, useState } from '../deps.ts'
 import { parseAutonomy } from './autonomy.ts'
+import { readJson, ReadTimeout } from './read.ts'
 import { normalizeSearchResults } from '../search-results.ts'
 import { transitionSearch } from './search-mode.ts'
 import type { SearchEvent } from './search-mode.ts'
@@ -46,35 +47,46 @@ function panelError(code: string, message: string, retryable = true): PanelError
   return { code, message, retryable }
 }
 
+class SnapshotFailure extends Error {
+  constructor(readonly code: 'autonomy-network' | 'autonomy-http' | 'autonomy-invalid' | 'autonomy-unavailable') {
+    super('自治快照读取失败')
+  }
+}
+
 export async function loadAutonomy(signal?: AbortSignal): Promise<AutonomySnapshot> {
   const response = await fetch(AUTONOMY_URL, {
     method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' }, signal,
+  }).catch(() => {
+    throw new SnapshotFailure('autonomy-network')
   })
-  if (!response.ok) throw new Error('自治快照读取失败')
-  const body = await response.json()
+  if (!response.ok) throw new SnapshotFailure('autonomy-http')
+  const body = await response.json().catch(() => { throw new SnapshotFailure('autonomy-invalid') })
   if (signal && signal === abort?.signal && !signal.aborted) {
     const nextScope = typeof body?.scopeId === 'string' && body.scopeId ? body.scopeId : null
     // A malformed 200 without a scopeId is not a scope switch: keep the last
     // real snapshot (pollAutonomy marks it stale) instead of wiping it before
     // parseAutonomy gets a chance to reject the body.
-    if (nextScope !== null && scopeId !== nextScope && (scopeId !== null || panel.autonomy.source === 'live')) {
+    const hitScope = panel.search.results.data?.[0]?.scopeId
+    if (nextScope !== null && scopeId !== nextScope && (scopeId !== null || panel.autonomy.source === 'live'
+      || (hitScope && hitScope !== nextScope))) {
       nextSeq(searchSequence)
-      searchSequence.inFlight = undefined
       const { autonomy, search } = createPanelState()
       setPanel({ ...panel, autonomy, search })
     }
     if (nextScope !== null) scopeId = nextScope
   }
-  return parseAutonomy(body)
+  if (body?.ok === false) throw new SnapshotFailure('autonomy-unavailable')
+  try {
+    return parseAutonomy(body)
+  } catch {
+    throw new SnapshotFailure('autonomy-invalid')
+  }
 }
 
 /** Read one cursor page of the activity log without disturbing polling state. */
-export async function loadActivityPage(cursor: string): Promise<AutonomySnapshot> {
-  const response = await fetch(`${AUTONOMY_URL}?cursor=${encodeURIComponent(cursor)}`, {
-    method: 'GET', cache: 'no-store', headers: { Accept: 'application/json' },
-  })
-  if (!response.ok) throw new Error('活动记录读取失败')
-  const body = await response.json()
+export async function loadActivityPage(cursor?: string, signal?: AbortSignal): Promise<AutonomySnapshot> {
+  const url = cursor ? `${AUTONOMY_URL}?cursor=${encodeURIComponent(cursor)}` : AUTONOMY_URL
+  const body = await readJson(url, signal) as { ok?: boolean } | null
   if (body?.ok !== true) throw new Error('活动记录读取失败')
   return parseAutonomy(body)
 }
@@ -97,11 +109,13 @@ async function pollAutonomy(): Promise<void> {
       phase: 'success', source: 'live', stale: false, data, error: null,
       requestedAt, receivedAt: Date.now(),
     })
-  } catch {
+  } catch (failure) {
     if (abort !== request) return
+    const code = request.signal.aborted ? 'autonomy-timeout'
+      : failure instanceof SnapshotFailure ? failure.code : 'autonomy-unknown'
     setAutonomy({
       ...panel.autonomy, phase: 'error', stale: panel.autonomy.source === 'live',
-      error: panelError('autonomy-unavailable', '自治快照暂不可读'),
+      error: panelError(code, '自治快照暂不可读'),
     })
   } finally {
     window.clearTimeout(timeout)
@@ -187,7 +201,6 @@ function nextSearch(event: SearchEdit) {
   const next = transitionSearch(panel.search, event)
   if (next.effect === 'dismiss-results') {
     nextSeq(searchSequence)
-    searchSequence.inFlight = undefined
   }
   return next
 }
@@ -221,7 +234,7 @@ function setSearchResults(results: SearchHit[]): void {
   })
 }
 
-function setSearchError(message: string): void {
+function setSearchError(message: string, code = 'search-unavailable'): void {
   setPanel({
     ...panel,
     search: {
@@ -230,7 +243,7 @@ function setSearchError(message: string): void {
         ...panel.search.results,
         phase: 'error',
         data: null,
-        error: panelError('search-unavailable', message),
+        error: panelError(code, message),
         receivedAt: Date.now(),
       },
     },
@@ -251,29 +264,37 @@ function setSearchError(message: string): void {
  * A transport success is NOT a business success: the host answers 200 with
  * `{ok:false}` when the core is unavailable, so the body gate rejects too.
  */
-export async function runSearch(query: string): Promise<SearchHit[]> {
+export function rejectDocumentScope(hits: SearchHit[]): void {
+  if (panel.search.results.data !== hits) return
+  setSearchError('记忆库范围已变化，请重新搜索', 'scope-changed')
+}
+
+export async function runSearch(query: string, signal?: AbortSignal): Promise<SearchHit[]> {
   // Use the same fused retrieval (lexical + vectors + graph) the model tool
   // and automatic recall use. Without this flag the panel only ever ran local
   // FTS while its route was documented as hybrid search.
   const url = `${SEARCH_URL}?q=${encodeURIComponent(query)}&hybrid=1`
-  const r = await fetch(url, { cache: 'no-store' })
-  if (!r.ok) throw new Error(`search: HTTP ${r.status}`)
-  const body = (await r.json()) as { ok?: boolean; results?: unknown; scopeId?: string } | null
+  const body = await readJson(url, signal) as { ok?: boolean; results?: unknown; scopeId?: string } | null
   const results = normalizeSearchResults(body?.results)
   if (body?.ok !== true || !results || (scopeId !== null && body.scopeId !== scopeId)) {
     throw new Error('search: core unavailable')
   }
-  return results
+  const expected = body.scopeId
+  return typeof expected === 'string' && expected ? results.map(hit => ({ ...hit, scopeId: expected })) : results
 }
 
 /** A monotonic request counter; the newest token wins. */
 export interface SearchSeq {
   current: number
   inFlight?: string
+  controller?: AbortController
 }
 
 /** Claim the next token. Mirrors `++seq.current` inside the hook's `run`. */
 export function nextSeq(seq: SearchSeq): number {
+  seq.controller?.abort()
+  seq.controller = undefined
+  seq.inFlight = undefined
   seq.current += 1
   return seq.current
 }
@@ -298,28 +319,32 @@ export function isCurrentSearch(seq: SearchSeq, mine: number): boolean {
 export function useSearchRun(
   setResults: (hits: SearchHit[]) => void,
   setBusy: (busy: boolean, query?: string) => void,
-  setError: (error: boolean) => void,
+  setError: (error: boolean, timedOut?: boolean) => void,
   seq: SearchSeq = { current: 0 },
 ): (query: string) => void {
   return function (query: string) {
     if (seq.inFlight === query) return
     const mine = nextSeq(seq)
+    const controller = new AbortController()
+    seq.controller = controller
     seq.inFlight = query
     setBusy(true, query)
     setError(false)
-    runSearch(query)
+    runSearch(query, controller.signal)
       .then(function (hits) {
         // A slower earlier run must not overwrite a newer one's results.
         if (!isCurrentSearch(seq, mine)) return
         setResults(hits)
       })
-      .catch(function () {
+      .catch(function (failure) {
         if (!isCurrentSearch(seq, mine)) return
-        setError(true)
+        if (failure instanceof ReadTimeout) setError(true, true)
+        else setError(true)
       })
       .finally(function () {
         if (!isCurrentSearch(seq, mine)) return
         seq.inFlight = undefined
+        seq.controller = undefined
         setBusy(false)
       })
   }
@@ -340,7 +365,10 @@ export function useSearch(): {
     const run = useSearchRun(
       setSearchResults,
       function (busy) { if (busy) setSearchLoading(search) },
-      function (failed) { if (failed) setSearchError('搜索暂不可用') },
+      function (failed, timedOut) {
+        if (timedOut) setSearchError('搜索超时，请按回车重试', 'search-timeout')
+        else if (failed) setSearchError('搜索暂不可用')
+      },
       seq.current,
     )
     run(search.submittedQuery)
@@ -368,13 +396,17 @@ export function useSearch(): {
  */
 export async function loadDoc(
   name: string,
+  expectedScope: string | undefined,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; body: string | null; path: string | null; reason: string | null }> {
+  const mismatch = { ok: false, body: null, path: null, reason: 'scope_changed' }
+  if (!expectedScope || (scopeId !== null && expectedScope !== scopeId)) return mismatch
   try {
-    const url = `${DOC_URL}?name=${encodeURIComponent(name)}`
-    const r = await fetch(url, { cache: 'no-store' })
-    if (!r.ok) return { ok: false, body: null, path: null, reason: 'unavailable' }
-    const body = (await r.json().catch(function () { return null })) as
-      { ok?: boolean; body?: unknown; path?: unknown; reason?: unknown } | null
+    const url = `${DOC_URL}?name=${encodeURIComponent(name)}&scopeId=${encodeURIComponent(expectedScope)}`
+    const body = await readJson(url, signal) as
+      { ok?: boolean; body?: unknown; path?: unknown; reason?: unknown; scopeId?: unknown } | null
+    if ((scopeId !== null && expectedScope !== scopeId) || body?.scopeId !== expectedScope
+      || body.reason === 'scope_changed') return mismatch
     if (!body || body.ok !== true || typeof body.body !== 'string') {
       return {
         ok: false,
@@ -389,7 +421,7 @@ export async function loadDoc(
       path: typeof body.path === 'string' ? body.path : null,
       reason: null,
     }
-  } catch {
-    return { ok: false, body: null, path: null, reason: 'unavailable' }
+  } catch (failure) {
+    return { ok: false, body: null, path: null, reason: failure instanceof ReadTimeout ? 'timeout' : 'unavailable' }
   }
 }

@@ -59,7 +59,7 @@ export function MemoryPanel() {
   const autonomy = useMemoryState()
   const [showSearch, setShowSearch] = useState(false)
   const [activePage, setActivePage] = useState<MemoryPage>(rememberedPage)
-  const [settingsState, setSettingsState] = useState<'idle' | 'opening' | 'failed'>('idle')
+  const [settingsState, setSettingsState] = useState<'idle' | 'opening' | 'requested' | 'failed'>('idle')
   const settingsOpening = settingsState === 'opening'
   const sheetRef = useRef<HTMLElement | null>(null)
   const titleRef = useRef<HTMLHeadingElement | null>(null)
@@ -116,8 +116,9 @@ export function MemoryPanel() {
   async function showSettings(): Promise<void> {
     if (settingsOpening) return
     setSettingsState('opening')
-    if (await openPluginSettings()) setOpen(false)
-    else setSettingsState('failed')
+    const result = await openPluginSettings()
+    if (result === 'arrived') setOpen(false)
+    else setSettingsState(result)
   }
 
   return h('section', {
@@ -167,6 +168,8 @@ export function MemoryPanel() {
         onClick: () => selectPage(page.id),
         onKeyDown: movePage,
       }, page.label))),
+      settingsState === 'requested' && h('p', { className: 'dsh-memory-settings-error', role: 'status' },
+        '已请求打开记忆系统设置，尚未确认到达。如未跳转，请从全局设置手动进入。'),
       settingsState === 'failed' && h('p', { className: 'dsh-memory-settings-error', role: 'alert' },
         '无法打开记忆系统设置，请重试或从全局设置手动进入。'),
     ),

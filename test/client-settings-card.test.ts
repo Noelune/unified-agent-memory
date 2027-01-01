@@ -147,6 +147,16 @@ describe('settings card disclosure', () => {
     expect(card.mutate).not.toHaveBeenCalled()
   })
 
+  it.each(['核心配置文件', '内置默认', '未命中', '不可判别'] as const)('T25 shows only a current, allowlisted source: %s', source => {
+    const card = mount(snapshot({ value: { vaultPath: '/vault' }, user: {},
+      sources: { revision: 0, fields: { vaultPath: source } } }))
+    expect(card.form().fields[0]).toMatchObject({ source, overridden: false })
+    expect(text(SettingsForm(card.form()))).toContain(source)
+    card.publish({ revision: 1 })
+    expect(card.form().fields[0].source).toBe('来源未知')
+    card.close()
+  })
+
   it('S19 stops displaying a reported source when the host revision advances', () => {
     const fetch = vi.fn()
     vi.stubGlobal('fetch', fetch)
@@ -211,6 +221,19 @@ describe('settings card disclosure', () => {
     expect(elements(form, 'button')).toEqual([])
   })
 
+  it('does not offer a host fallback as a verified automatic value after a runtime failure', async () => {
+    const card = mount(snapshot({ runtimeStatus: 'unverified' }))
+    const form = SettingsForm(card.form())
+    expect(text(form)).toContain('运行值与来源未核实')
+    expect(text(form)).not.toContain('当前有效配置')
+    expect(text(form)).not.toContain('自动值：自动执行')
+    expect(elements(form, 'button').find(button => button.children === '恢复自动值')?.disabled).toBe(true)
+    card.restore('catchupMode')
+    await card.form().save()
+    expect(card.unset).not.toHaveBeenCalled()
+    expect(card.form().invalid?.catchupMode).toContain('未核实')
+  })
+
   it('previews only available automatic values and never offers to reset inherited fields', () => {
     const card = mount(snapshot({ base: { catchupMode: 'write', recallInstructions: true, recallLimit: 5 } }))
     const form = SettingsForm(card.form())
@@ -253,15 +276,68 @@ describe('settings card snapshot and validation', () => {
     expect(card.listeners.size).toBe(0)
   })
 
-  it('does not fetch or throw when the old host has no usable binder', () => {
+  it('distinguishes missing capability from a failed bind without fetching or writing', () => {
     const fetch = vi.fn()
     vi.stubGlobal('fetch', fetch)
     const render = vi.fn()
     connectSettingsCard(undefined, render)
-    connectSettingsCard({ bind() { throw new Error('unsupported') } }, render)
+    expect(render).toHaveBeenLastCalledWith(expect.stringContaining('全局设置'))
+    connectSettingsCard({ bind() { throw new Error('unavailable') } }, render)
     expect(render).toHaveBeenCalledTimes(2)
-    expect(render).toHaveBeenLastCalledWith(expect.stringContaining('当前宿主不支持'))
+    expect(render).toHaveBeenLastCalledWith(expect.stringContaining('暂时无法读取'), expect.any(Function))
     expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('detaches before a read-only retry and ignores stale notifications and retries after close', () => {
+    const events: string[] = []
+    const listeners: Array<() => void> = []
+    const write = vi.fn()
+    const render = vi.fn()
+    const bind = vi.fn(() => {
+      events.push('bind')
+      const first = !listeners.length
+      return {
+        getSnapshot() {
+          if (first) throw new Error('temporary')
+          return snapshot()
+        },
+        subscribe(listener: () => void) {
+          listeners.push(listener)
+          return () => { events.push('unsubscribe') }
+        },
+        set: write, unset: write, mutate: write,
+      }
+    })
+    const close = connectSettingsCard({ bind }, render)!
+    const retry = render.mock.lastCall![1]
+    retry()
+    expect(events).toEqual(['bind', 'unsubscribe', 'bind'])
+    expect(render.mock.lastCall![0]).toMatchObject({ dirty: false, saving: false })
+    listeners[0]()
+    expect(render).toHaveBeenCalledTimes(2)
+    close()
+    retry()
+    listeners[1]()
+    expect(events).toEqual(['bind', 'unsubscribe', 'bind', 'unsubscribe'])
+    expect(render).toHaveBeenCalledTimes(2)
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('preserves a draft through an unavailable snapshot and rebind without saving', () => {
+    const card = mount()
+    const render = vi.fn()
+    const close = connectSettingsCard(card, render)!
+    render.mock.lastCall![0].change('recallLimit', '10')
+    card.publish({ status: 'unavailable' })
+    const retry = render.mock.lastCall![1]
+    card.publish({ status: 'ready' })
+    retry()
+    expect(render.mock.lastCall![0]).toMatchObject({ dirty: true, draft: { recallLimit: '10' } })
+    expect(card.set).not.toHaveBeenCalled()
+    expect(card.unset).not.toHaveBeenCalled()
+    expect(card.mutate).not.toHaveBeenCalled()
+    close()
+    card.close()
   })
 
   it.each([{ writable: false }, { revision: undefined }, { mode: 'memory' as const }])('prevents unfenced writes (%o)', async (overrides) => {
@@ -345,11 +421,12 @@ describe('settings card fenced writes', () => {
     expect(card.form().confirmWrite).toBe(false)
     await card.form().save()
     card.publish({ revision: 4 })
-    expect(card.form().error).toContain('刷新')
+    expect(card.form().error).toContain('核对')
     expect(card.form().confirmWrite).toBe(false)
     await card.form().save()
     expect(card.mutate).not.toHaveBeenCalled()
     card.form().onRefresh!()
+    expect(card.form().notice).toContain('已按当前宿主快照核对')
     expect(card.form().draft.recallLimit).toBe('12')
     await card.form().save()
     expect(card.mutate).not.toHaveBeenCalled()
@@ -376,7 +453,7 @@ describe('settings card fenced writes', () => {
     vi.spyOn(card.scope, 'getSnapshot').mockReturnValue(snapshot({ revision: 2 }))
     await card.form().save()
     expect(card.unset).not.toHaveBeenCalled()
-    expect(card.form().error).toContain('刷新')
+    expect(card.form().error).toContain('核对')
     expect(card.form().confirmWrite).toBe(false)
   })
 
@@ -409,11 +486,42 @@ describe('settings card fenced writes', () => {
     })
     card.form().change('recallLimit', 11)
     await card.form().save()
-    expect(card.form().error).toContain('刷新')
+    expect(card.form().error).toContain('核对')
     expect(card.form().draft.recallLimit).toBe(11)
     await card.form().save()
     expect(card.set).toHaveBeenCalledTimes(1)
     expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it.each(['unknown', 'materialised'])('retains the restore draft when the override is %s', async outcome => {
+    const card = mount()
+    card.unset.mockImplementationOnce(async () => {
+      card.publish({ revision: 1, user: outcome === 'unknown' ? undefined : { recallInstructions: true } })
+    })
+    card.restore('recallInstructions')
+    await card.form().save()
+    expect(card.form().error).toContain('未确认恢复')
+    expect(card.form().notice).toBeNull()
+    expect(card.form().reset.recallInstructions).toBe(true)
+    expect(card.form().draft.recallInstructions).toBe(true)
+    await card.form().save()
+    card.form().onRefresh!()
+    expect(card.form().draft.recallInstructions).toBe(true)
+    expect(card.unset).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not acknowledge a batch with a confirmed set but an unconfirmed restore', async () => {
+    const card = mount()
+    card.mutate.mockImplementationOnce(async () => {
+      card.publish({ revision: 1, user: { recallLimit: 8, recallInstructions: true } })
+    })
+    card.form().change('recallLimit', 8)
+    card.restore('recallInstructions')
+    await card.form().save()
+    expect(card.mutate).toHaveBeenCalledTimes(1)
+    expect(card.form().error).toContain('未确认恢复')
+    expect(card.form().notice).toBeNull()
+    expect(card.form().reset.recallInstructions).toBe(true)
   })
 
   it('does not claim success without a committed snapshot', async () => {
@@ -422,7 +530,7 @@ describe('settings card fenced writes', () => {
     card.restore('recallInstructions')
     await card.form().save()
     expect(card.form().notice).toBeNull()
-    expect(card.form().error).toContain('失败')
+    expect(card.form().error).toContain('未确认恢复')
   })
 
   it('blocks repeat clicks while saving and ignores completion after unmount', async () => {
@@ -431,6 +539,9 @@ describe('settings card fenced writes', () => {
     card.set.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve }))
     card.form().change('recallLimit', 10)
     const pending = card.form().save()
+    const form = SettingsForm({ ...card.form(), onClose: vi.fn() })
+    expect(elements(form, 'button').filter(button => ['返回面板', '取消'].includes(String(button.children))))
+      .toMatchObject([{ disabled: true }, { disabled: true }])
     await card.form().save()
     expect(card.set).toHaveBeenCalledTimes(1)
     const calls = card.render.mock.calls.length

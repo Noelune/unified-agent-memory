@@ -335,7 +335,7 @@ def _scan_inbox(
     held_evidence: set[str] = set()
     source_files: set[str] = set()
     source_fingerprints: dict[str, str] = {}
-    for src in sorted(inbox.glob("*.md")):
+    for src in sorted(item for item in inbox.iterdir() if item.match("*.md")):
         if src.name in NON_SUBMISSION_FILES or (only is not None and src.name not in only):
             continue
         source_files.add(src.name)

@@ -176,9 +176,9 @@ class RunTest(unittest.TestCase):
     def test_run_fires_exactly_the_overdue_jobs(self):
         called = []
 
-        def promote(vault):
+        def promote(vault, *, day):
             called.append("promote")
-            return promote_mod.auto_promote_outcome(vault)
+            return promote_mod.auto_promote_outcome(vault, day=day)
 
         with patch.object(promoter, "auto_promote_outcome", side_effect=promote), \
                 patch.object(forgetter, "demote", side_effect=lambda v, dry_run: called.append(("forget", dry_run))):
@@ -223,6 +223,62 @@ class RunTest(unittest.TestCase):
         self.assertEqual(read_schedule_state(self.vault)["last_promote"], "2026-10-28")
 
 class PromotionProgressTest(unittest.TestCase):
+    def test_denied_inbox_is_neither_an_empty_daily_pass_nor_an_idle_event(self):
+        self.source.write_text('- 环境路径是 C:/example/new-path\n', encoding='utf-8')
+        original = self.source.read_bytes()
+        day = WEDNESDAY.date().isoformat()
+
+        def guarded(listing):
+            def read(path='.'):
+                if str(path) == str(self.source.parent):
+                    raise PermissionError(13, 'inbox unavailable')
+                return listing(path)
+            return read
+
+        with patch.object(os, 'scandir', guarded(os.scandir)), patch.object(os, 'listdir', guarded(os.listdir)):
+            with self.subTest(stage='event'), self.assertRaises(PermissionError):
+                progress.plan(self.vault, day, daily=False)
+            with self.subTest(stage='review'), self.assertRaises(PermissionError):
+                promoter.auto_promote_outcome(self.vault)
+        self.assertFalse(read_schedule_state(self.vault).get('last_promote'))
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertNotIn('new-path', read_maybe(canonical_path(self.vault, 'env')))
+        self.assertIsNotNone(progress.plan(self.vault, day, daily=False))
+        self.assertTrue(promoter.auto_promote_outcome(self.vault)['ran'])
+        self.assertEqual((self.source.parent / '已处理' / self.source.name).read_bytes(), original)
+
+    def test_post_archive_index_failure_retries_even_with_an_empty_inbox(self):
+        from unified_memory.infra.store import get_conn
+
+        self.source.write_text('- 环境路径是 C:/example/new-path\n', encoding='utf-8')
+        original = self.source.read_bytes()
+        archive = self.source.parent / '已处理' / self.source.name
+        doc = canonical_path(self.vault, 'env')
+        day = WEDNESDAY.date().isoformat()
+
+        def indexed():
+            with get_conn(self.vault) as connection:
+                return connection.execute(
+                    "SELECT COUNT(*) FROM memories WHERE status='active' AND line LIKE '%new-path%'"
+                ).fetchone()[0]
+
+        plan = progress.plan(self.vault, day, daily=True)
+        with patch.object(promote_mod, 'update_index', side_effect=PermissionError('index unavailable')):
+            with self.assertRaises(PermissionError):
+                catchup._run_promote_job(self.vault, plan)
+        self.assertEqual(self.receipt()['status'], 'failed')
+        self.assertFalse(read_schedule_state(self.vault).get('last_promote'))
+        self.assertFalse(self.source.exists())
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual((read_maybe(doc).count('new-path'), indexed()), (1, 0))
+        retry = progress.plan(self.vault, day, daily=False)
+        self.assertEqual(retry['tasks'], [])
+        self.assertEqual(catchup._run_promote_job(self.vault, retry)['status'], 'ran')
+        self.assertEqual((read_maybe(doc).count('new-path'), indexed()), (1, 1))
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual(read_schedule_state(self.vault)['last_promote'], day)
+        self.assertIsNone(progress.plan(self.vault, day, daily=False))
+
     def setUp(self):
         self.vault = make_scratch_vault()
         self.addCleanup(destroy_scratch, self.vault)
@@ -306,7 +362,7 @@ class PromotionProgressTest(unittest.TestCase):
         mark_schedule_run(self.vault, "promote", day="2026-10-28")
         self.source.write_text("- 环境路径是 C:/example/new-path\n", encoding="utf-8")
 
-        def fail(vault):
+        def fail(vault, *, day):
             self.assertEqual(self.receipt()["status"], "running")
             raise RuntimeError("test interruption")
 
@@ -572,7 +628,7 @@ class QueueSwitchTest(unittest.TestCase):
 
     def test_disabled_queue_does_not_block_due_jobs(self):
         report = self._invoke("--config", str(self.disabled))
-        self.promote.assert_called_once_with(self.vault)
+        self.promote.assert_called_once_with(self.vault, day=read_schedule_state(self.vault)['last_promote'])
         self.forget.assert_called_once_with(self.vault, dry_run=False)
         for job in ("promote", "forget"):
             self.assertEqual(report["jobs"][job]["status"], "ran")

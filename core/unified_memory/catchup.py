@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import io
 import json
 import os
@@ -47,7 +48,7 @@ from .app.maintain.backfill import ensure_backfilled
 from .app.maintain.drift_verify import verify_drift
 from .infra import taskqueue
 from .infra.config import ConfigError, read_active_config, resolve_vault, use_config
-from .infra.schedule import mark_schedule_run, read_schedule_state
+from .infra.schedule import completed_periods, mark_schedule_run, read_schedule_state
 from .infra.store import update_index
 from .infra.store.audit import execution_batch
 from .infra.vault import canonical_dir, ensure_vault
@@ -75,7 +76,7 @@ PROMOTE_HOUR = 3   # daily promotion fires at 03:00 local
 
 
 def _parse_day(value: str | None) -> dt.date | None:
-    if not value:
+    if not isinstance(value, str):
         return None
     try:
         return dt.date.fromisoformat(value[:10])
@@ -97,7 +98,7 @@ def due(vault: Path, now: dt.datetime | None = None) -> dict:
     """Which lifecycle jobs are overdue right now.
 
     Promotion follows the daily stamp plus new inbox versions. Forgetting
-    is due unless it ran on/after the current weekly anchor.
+    is due unless it ran in the current weekly period.
     """
     now = now or dt.datetime.now()
     report = _scheduled(vault, now)
@@ -122,8 +123,8 @@ def _scheduled(vault: Path, now: dt.datetime) -> dict:
     last_forget = _parse_day(state.get("last_forget"))
     anchor = weekly_anchor(now)
     return {
-        "promote": last_promote != now.date(),
-        "forget": last_forget is None or last_forget < anchor,
+        "promote": now.date().isoformat() not in completed_periods(state, 'promote'),
+        "forget": anchor.isoformat() not in completed_periods(state, 'forget'),
         "anchor": anchor.isoformat(),
         "last_promote": last_promote.isoformat() if last_promote else None,
         "last_forget": last_forget.isoformat() if last_forget else None,
@@ -133,10 +134,8 @@ def _scheduled(vault: Path, now: dt.datetime) -> dict:
 def _run_promote_job(vault: Path, plan: dict) -> dict:
     progress.save(vault, plan)
     try:
-        outcome = promoter.auto_promote_outcome(vault)
+        outcome = promoter.auto_promote_outcome(vault, day=plan['day'])
         status, data = promote_summary(outcome)
-        if outcome["ran"] and plan["day"] != dt.date.today().isoformat():
-            mark_schedule_run(vault, "promote", day=plan["day"])
         progress.finish(vault, plan, outcome, status)
     except Exception:
         progress.save(vault, {**plan, "status": "failed"})
@@ -192,6 +191,12 @@ def _check_result(report: dict) -> dict | None:
     return {**check, "result": "partial" if partial else "complete"}
 
 
+def _failure_detail(error: Exception) -> str:
+    if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EROFS):
+        return errno.errorcode[error.errno]
+    return type(error).__name__
+
+
 def _retry_jobs(vault: Path, clock: dt.datetime, frozen: set[str], report: dict) -> None:
     try:
         status, data = run_retries(vault, now=clock.timestamp(), frozen=frozen)
@@ -201,7 +206,7 @@ def _retry_jobs(vault: Path, clock: dt.datetime, frozen: set[str], report: dict)
         counts = {name: data.get(name, 0) for name in ("ok", "failed", "probes", "reclassified", "busy")}
         report["jobs"]["retry"] = {"status": status, **counts}
     except Exception as exc:
-        report["jobs"]["retry"] = {"status": "failed", "detail": type(exc).__name__}
+        report["jobs"]["retry"] = {"status": "failed", "detail": _failure_detail(exc)}
 
 
 @execution_batch
@@ -229,7 +234,7 @@ def run(vault: Path, now: dt.datetime | None = None, config: dict[str, str] | No
         try:
             report.update(maintenance.reconcile_capture(vault, config_snapshot, frozen))
         except Exception as exc:
-            report.update(queue={'status': 'failed', 'detail': type(exc).__name__},
+            report.update(queue={'status': 'failed', 'detail': _failure_detail(exc)},
                           coverage=None, archive={'blocked': True, 'incomplete': True})
         if report['archive']['blocked']:
             frozen = frozen | {'promote'}
@@ -239,7 +244,7 @@ def run(vault: Path, now: dt.datetime | None = None, config: dict[str, str] | No
                 plan = progress.plan(vault, clock.date().isoformat(), daily=report["promote"], routed="promote" in routes)
                 report["promote"] = plan is not None
             except (OSError, ValueError) as exc:
-                report["jobs"]["promote"] = {"status": "failed", "detail": type(exc).__name__}
+                report["jobs"]["promote"] = {"status": "failed", "detail": _failure_detail(exc)}
         _retry_jobs(vault, clock, frozen, report)
         _govern(vault, clock, config_snapshot, report, routes, frozen, plan)
         drift = report["drift"]
@@ -256,7 +261,7 @@ def run(vault: Path, now: dt.datetime | None = None, config: dict[str, str] | No
         for job in ("promote", "forget", "adjudicate"):
             report["jobs"].setdefault(job, {"status": "skipped", "detail": "patrol unavailable"})
         report.setdefault("adjudicate", False)
-        report["jobs"]["doctor"] = {"status": "failed", "detail": type(exc).__name__}
+        report["jobs"]["doctor"] = {"status": "failed", "detail": _failure_detail(exc)}
         if getattr(exc, "check_receipt", None):
             report["jobs"]["doctor"]["check"] = exc.check_receipt
         report["jobs"]["vectors"] = {"status": "degraded", "reason": "patrol-unavailable", "fallback": "unavailable"}
@@ -374,7 +379,7 @@ def _run_drift_job(vault: Path, report: dict, now, *, requested: bool = False) -
     failure does NOT consume the day (the next catchup retries), while a
     genuine run does."""
     today = (now or dt.datetime.now()).strftime("%Y-%m-%d")
-    if not requested and read_schedule_state(vault).get("last_drift") == today:
+    if not requested and today in completed_periods(read_schedule_state(vault), 'drift'):
         report["drift"] = {"status": "skipped", "detail": "already run today"}
         return
     drift_report = verify_drift(vault, apply=True, limit=DRIFT_DAILY_LIMIT, period=today)

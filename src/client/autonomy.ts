@@ -79,6 +79,8 @@ export function parseAutonomy(value: unknown): AutonomySnapshot {
     throw new Error('自治快照格式无效')
   }
   const system = fields(snapshot.system ?? {})
+  const evidence = system.coverageEvidence && typeof system.coverageEvidence === 'object' && !Array.isArray(system.coverageEvidence)
+    ? fields(system.coverageEvidence) : null
   const health = fields(snapshot.health ?? {})
   const recall = fields(snapshot.recall ?? {})
   const unknown = unknownReasons(snapshot.unknown)
@@ -86,6 +88,7 @@ export function parseAutonomy(value: unknown): AutonomySnapshot {
     ? fields(snapshot.activityPage) : null
   return {
     ...(snapshot.ok === true ? { ok: true as const } : {}),
+    ...('scopeId' in snapshot && { scopeId: text(snapshot.scopeId) }),
     ...(unknown && { unknown }),
     generatedAt: text(snapshot.generatedAt),
     batchId: text(snapshot.batchId),
@@ -100,17 +103,29 @@ export function parseAutonomy(value: unknown): AutonomySnapshot {
       ...('lastDoing' in system ? { lastDoing: text(system.lastDoing) } : {}),
       ...('runtimeSource' in system ? {
         runtimeSource: text(system.runtimeSource), heartbeatAt: text(system.heartbeatAt),
-        startedAt: text(system.startedAt), finishedAt: text(system.finishedAt),
       } : {}),
       mode: text(system.mode), state: text(system.state), doing: text(system.doing),
       reason: text(system.reason), lastCheckAt: text(system.lastCheckAt),
       lastCheckResult: text(system.lastCheckResult), nextDueAt: text(system.nextDueAt),
       coverage: text(system.coverage) ?? measurement(system.coverage),
+      ...('startedAt' in system && { startedAt: text(system.startedAt) }),
+      ...('finishedAt' in system && { finishedAt: text(system.finishedAt) }),
+      ...('inspectionModelCalls' in system && { inspectionModelCalls: count(system.inspectionModelCalls) }),
+      ...(evidence && { coverageEvidence: {
+        observedAt: text(evidence.observedAt),
+        unresolvedCount: Array.isArray(evidence.unresolved) && evidence.unresolved.every(reason => text(reason) !== null)
+          ? evidence.unresolved.length : null,
+        from: text(evidence.from), to: text(evidence.to),
+        complete: typeof evidence.complete === 'boolean' ? evidence.complete : null,
+        closed: count(evidence.closed), expected: count(evidence.expected),
+      } }),
     },
     activity: rows('activity' in snapshot ? snapshot.activity : null, row => ({
       id: typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0 ? String(row.id) : text(row.id),
       batchId: text(row.batchId), at: text(row.at), kind: text(row.kind), result: text(row.result),
       ...(text(row.resultText) ? { resultText: text(row.resultText) } : {}),
+      ...(Array.isArray(row.attemptTimes) && { attemptTimes: row.attemptTimes.filter((time): time is string =>
+        typeof time === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(time) && Number.isFinite(Date.parse(time))) }),
       ...(row.reasonState === 'recorded' || row.reasonState === 'unrecorded' || row.reasonState === 'withheld'
         ? { reasonState: row.reasonState } : {}),
       ...('eventId' in row || 'countScope' in row || 'operationId' in row ? {
@@ -126,6 +141,8 @@ export function parseAutonomy(value: unknown): AutonomySnapshot {
       gap: typeof page.gap === 'boolean' ? page.gap : null,
       truncated: typeof page.truncated === 'boolean' ? page.truncated : null,
       nextCursor: text(page.nextCursor),
+      restartCursor: text(page.restartCursor),
+      resumeCursor: text(page.resumeCursor),
     } } : {}),
     anomalies: rows('anomalies' in snapshot ? snapshot.anomalies : null, row => ({
       ...('incidentId' in row ? { incidentId: text(row.incidentId), scope: text(row.scope) } : {}),

@@ -534,7 +534,7 @@ def accept(vault: Path, name: str) -> dict:
             "promoted": promoted, "duplicates": result["duplicates"], "conflicts": 0}
 
 
-def auto_promote_outcome(vault: Path) -> dict:
+def auto_promote_outcome(vault: Path, *, day: str | None = None) -> dict:
     """review + claim/promote/archive in one pass; the structured outcome.
 
     ``promoted`` lists the promoted lines; ``ran`` is True when the daily
@@ -561,7 +561,7 @@ def auto_promote_outcome(vault: Path) -> dict:
         source_files = set(result["source_files"]) - fully_recovered
         held = set(result["conflicted_sources"]) | _conflict_sources(vault)
         run = _run_claims(vault, result["pending"], source_files, fingerprints, held)
-    _refresh_index(vault)
+    update_index(vault, force=True)
     processed = {
         name for name, state in run["states"].items()
         if state in ("archived", "archived-prev", "held-conflict", "archive-failed")
@@ -570,7 +570,7 @@ def auto_promote_outcome(vault: Path) -> dict:
     recovery_failed = any(rec.get("action") == "failed" for rec in recovered)
     ran = not rejected and not run["archive_failed"] and not recovery_failed
     if ran:
-        mark_schedule_run(vault, "promote")
+            mark_schedule_run(vault, "promote", day=day)
     return {
         "promoted": run["promoted"], "duplicates": result["duplicates"],
         "conflicts": result["conflicts"], "cross_conflicts": result["cross_conflicts"],

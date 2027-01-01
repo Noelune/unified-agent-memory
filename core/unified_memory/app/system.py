@@ -25,7 +25,7 @@ from .maintain.backfill import ensure_backfilled
 from .retrieve import graph as graph_mod
 from ..domain.policy import AGENT_CONTEXT, CANONICAL_DOCS, CONFLICT_FILE, NON_SUBMISSION_FILES, VAULT_ENV
 from ..infra import hookstate, journal, taskqueue
-from ..infra.store.readonly import index_revision, inventory_index
+from ..infra.store.readonly import index_read_issue, index_revision, inventory_index
 from ..infra.vault import forget_dir, situation_dir
 from ..infra import config as config_mod
 from ..infra.config import VaultMissing, parse_config, resolve_vault  # noqa: F401  (re-exported for surface)
@@ -413,12 +413,17 @@ def cmd_status(args: Namespace) -> None:
                 revision = index_revision(vault)
             except (OSError, ValueError):
                 revision = None
-        index, memories = _status_index(vault, snapshot)
+        index_reason = index_read_issue(vault)
+        if index_reason:
+            data["indexReason"] = index_reason
+            index, memories = None, None
+        else:
+            index, memories = _status_index(vault, snapshot)
         data["structure"] = "ok"
         data["index"] = index
         data["memories"] = memories
         if snapshot:
-            inventory = inventory_snapshot(vault)
+            inventory = None if index_reason else inventory_snapshot(vault)
             data['inventory'] = inventory if inventory and inventory['indexVersion'] == revision else None
             if index and 'recallWindow' in index:
                 index['recallWindow']['indexVersion'] = revision

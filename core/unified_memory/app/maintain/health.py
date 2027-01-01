@@ -40,6 +40,7 @@ from ...infra.store import (
 )
 from ...infra.store.ledger import occurrence_doc, refresh_ledger
 from ...infra.store.maintain import StorageError, cleanup_rows, inspect_index
+from ...infra.store.readonly import index_read_issue
 from ...infra.vault import canonical_dir, ensure_vault, indexed_files as vault_indexed_files, unindexed_notes
 from ...infra.conflicts import blocked_facts, read_conflicts
 from .duplicates import removal_plan
@@ -414,6 +415,9 @@ def doctor(vault: Path, *, refresh: bool = True) -> dict:
         "digest": {},
         "issues": [],
     }
+    reason = index_read_issue(vault)
+    if reason:
+        refresh = False
     if refresh:
         indexed_paths = _check_index(vault, report)
     else:
@@ -424,6 +428,8 @@ def doctor(vault: Path, *, refresh: bool = True) -> dict:
     _check_conflicts(vault, report)
     if not refresh:
         report["index"] = inspect_index(vault, report["documents"])
+        if reason:
+            report['index'].update(unreadable=True, reason=reason)
     _check_embeddings(vault, report)
     _check_orphans(vault, report)
     report["issues"] = _issues(report)

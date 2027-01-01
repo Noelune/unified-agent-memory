@@ -1,5 +1,6 @@
 import { h, useEffect, useRef, useState } from '../deps.ts'
 import { activityFeed, activityResult } from './activity.ts'
+import { ReadTimeout } from './read.ts'
 import { MemoryIcon, type MemoryIconName } from './Icons.tsx'
 import type { AutonomyActivity, AutonomyAnomaly, AutonomyRead, AutonomySnapshot } from './types.ts'
 
@@ -424,8 +425,22 @@ function pageState(message: string) {
   return h('p', { className: 'dsh-memory-page-state' }, message)
 }
 
+function coldSnapshot(read: AutonomyRead, subject: string) {
+  if (!read.error && read.phase !== 'error') return pageState(`正在读取${subject}…`)
+  let reason: string
+  switch (read.error?.code) {
+    case 'autonomy-network': reason = '网络连接失败'; break
+    case 'autonomy-timeout': reason = '读取超时'; break
+    case 'autonomy-http': reason = '服务响应异常'; break
+    case 'autonomy-invalid': reason = '快照格式无效'; break
+    case 'autonomy-unavailable': reason = '快照暂不可用，原因未知（服务未说明）'; break
+    default: reason = '原因未知（快照读取失败）'
+  }
+  return pageState(`${subject}暂不可读：${reason}，将自动重试。`)
+}
+
 export function LibraryPage({ read }: { read: AutonomyRead }) {
-  if (read.source === 'mock') return pageState(read.error ? '库快照暂不可读，无法判断库健康和召回质量。' : '正在读取库快照…')
+  if (read.source === 'mock') return coldSnapshot(read, '库快照')
   const { bySource, metadataVerified } = read.data.recall
   const sources = bySource?.length ? bySource : null
   const recallCode = read.data.unknown?.recall ?? ''
@@ -433,7 +448,7 @@ export function LibraryPage({ read }: { read: AutonomyRead }) {
     && [read.data.recall.initiated, read.data.recall.injected, read.data.recall.adopted,
       read.data.recall.feedbackRequests, read.data.recall.degraded].every(value => value === null)
   return h('div', { className: 'dsh-memory-library-page' },
-    read.stale ? pageState('读取失败，以下为上次快照，数据可能已过期。') : null,
+    read.stale ? pageState(`读取失败，以下为上次快照，数据可能已过期。${syncLabel(read)}`) : null,
     healthBlock(read.data, read.stale),
     recallBlock(read.data),
     h('section', { className: 'dsh-memory-longterm-block dsh-memory-sources', 'aria-label': '来源贡献' },
@@ -638,30 +653,31 @@ function activitySection(read: AutonomyRead, kind: '活动' | '裁决') {
   )
 }
 
-type OlderActivity = { events: AutonomyActivity[]; cursor: string | null } | null
+type ActivityLoader = (cursor?: string, signal?: AbortSignal) => Promise<AutonomySnapshot>
+type ActivityWindow = {
+  boundary: string
+  head?: AutonomySnapshot
+  events?: AutonomyActivity[]
+  page?: AutonomySnapshot['activityPage']
+  request?: AbortController
+  error?: string
+  changed?: boolean
+}
 
-function ActivityView({ read, older, loading, error, onLoadOlder, loadOlder }: {
+function ActivityView({ read, loading, error, changed, loadOlder }: {
   read: AutonomyRead
-  older: OlderActivity
-  loading: boolean
-  error: string | null
-  onLoadOlder?: (cursor: string) => Promise<AutonomySnapshot>
-  loadOlder: () => void
+  loading?: boolean
+  error?: string
+  changed?: boolean
+  loadOlder?: () => void
 }) {
-  if (read.source === 'mock' && !read.error) return pageState('正在读取活动记录…')
   const { activity, activityPage } = read.data
-  const cursor = older ? older.cursor : activityPage?.nextCursor ?? null
-  const combined = activity === null ? null : [...activity, ...(older?.events ?? [])]
-  const combinedPage = older ? {
-    complete: false,
-    gap: activityPage?.gap ?? null,
-    truncated: activityPage?.truncated ?? null,
-    nextCursor: cursor,
-  } : activityPage
-  const view: AutonomyRead = older ? { ...read, data: { ...read.data, activity: combined, activityPage: combinedPage } } : read
+  const gap = activityPage?.gap
+  const cursor = gap ? null : activityPage?.nextCursor
   const warnings: string[] = []
-  if (read.stale) warnings.push('上次快照')
-  if (activityPage?.gap) warnings.push('活动记录存在断档')
+  if (read.stale) warnings.push(`读取失败，以下为上次快照，数据可能已过期。${syncLabel(read)}`)
+  if (changed) warnings.push('首屏或范围已变化，旧页已失效，请按需重新加载。')
+  if (gap) warnings.push('活动记录存在断档')
   if (activityPage?.truncated) warnings.push('历史记录已截断')
   if (read.data.unknown?.['activity[].batchId'] === 'execution_batch_unavailable') {
     warnings.push('部分历史记录缺少批次关联')
@@ -673,60 +689,79 @@ function ActivityView({ read, older, loading, error, onLoadOlder, loadOlder }: {
       ...warnings.map(label => h('span', { key: label }, label)),
       cursor ? h('span', { className: 'dsh-memory-note' }, '还有下一页') : null,
     ) : null,
-    onLoadOlder && cursor ? h('button', {
+    loadOlder && (gap || cursor) ? h('button', {
       type: 'button', className: 'dsh-memory-page-link dsh-memory-load-older',
       disabled: loading, onClick: loadOlder,
-    }, loading ? '加载中…' : '加载下一页') : null,
+    }, loading ? '加载中…' : gap ? '重新同步' : '加载下一页') : null,
     error ? h('p', { className: 'dsh-memory-load-error', role: 'alert' }, error) : null,
-    activitySection(view, '活动'),
-    activitySection({ ...view, data: { ...view.data, activity: combined?.filter(isAdjudication) ?? null } }, '裁决'),
+    activitySection(read, '活动'),
+    activitySection({ ...read, data: { ...read.data, activity: activity?.filter(isAdjudication) ?? null } }, '裁决'),
   )
 }
 
-function ActivityPager({ read, onLoadOlder }: {
-  read: AutonomyRead
-  onLoadOlder: (cursor: string) => Promise<AutonomySnapshot>
-}) {
-  const [older, setOlder] = useState<OlderActivity>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const cursor = older ? older.cursor : read.data.activityPage?.nextCursor ?? null
+function activityBoundary({ scopeId, activityPage, activity }: AutonomySnapshot) {
+  return JSON.stringify([scopeId, activityPage?.nextCursor, activityPage?.resumeCursor, activityPage?.restartCursor,
+    activityPage?.gap, activityPage?.truncated, activity?.map(row => [row.scopeId, row.eventId, row.id, row.at])])
+}
+
+function ActivityPager({ read, onLoadOlder }: { read: AutonomyRead; onLoadOlder: ActivityLoader }) {
+  const boundary = activityBoundary(read.data)
+  const [saved, setWindow] = useState<ActivityWindow>({ boundary })
+  const current: ActivityWindow = saved.boundary === boundary ? saved : {
+    boundary, changed: Boolean(saved.events || saved.head || saved.page || saved.request || saved.error),
+  }
+  if (current !== saved) setWindow(current)
+  useEffect(() => () => current.request?.abort(), [current.request])
+  const head = current.head ?? read.data
+  const page = current.page ?? head.activityPage
+  const activity = head.activity && current.events ? [...head.activity, ...current.events] : head.activity
+  const view = { ...read, data: { ...head, activity, activityPage: page } }
   async function load(): Promise<void> {
-    if (loading || cursor === null) return
-    setLoading(true)
-    setError(null)
+    const resync = page?.gap === true
+    if (current.request || (!resync && !page?.nextCursor)) return
+    const pending = { ...current, request: new AbortController(), error: undefined }
+    setWindow(pending)
+    function finish(result: ActivityWindow) {
+      if (pending.request.signal.aborted) return
+      setWindow(active => active === pending ? result : active)
+    }
     try {
-      const next = await onLoadOlder(cursor)
-      if (next.activity === null) {
-        // Keep the pages already loaded: a single failed/updated cursor must
-        // not throw away the user's scrollback. The current cursor stays in
-        // place so the same request can be retried.
-        setError('活动记录已更新，请重试加载。')
+      const cursor = resync ? page.restartCursor : page?.nextCursor
+      const next = await onLoadOlder(cursor ?? undefined, pending.request.signal)
+      if ((next.scopeId ?? null) !== (head.scopeId ?? null)) {
+        finish({ boundary, changed: true })
         return
       }
-      setOlder({
-        events: [...(older?.events ?? []), ...next.activity],
-        cursor: next.activityPage?.nextCursor ?? null,
-      })
-    } catch {
-      setError('加载下一页失败，请重试。')
-    } finally {
-      setLoading(false)
+      const incoming = next.activityPage
+      const flags = [page?.truncated, incoming?.truncated]
+      const truncated = flags.includes(true) ? true : flags.every(flag => flag === false) ? false : null
+      if (incoming?.gap) {
+        finish({ ...current, page: { ...incoming, complete: false, nextCursor: null, truncated } })
+      } else if (next.activity === null) {
+        finish({ ...current, error: '活动记录暂不可读，请重试。' })
+      } else {
+        const merged = { ...incoming, nextCursor: incoming?.nextCursor ?? null, gap: false, truncated,
+          complete: resync && truncated === false && incoming?.complete === true }
+        finish(resync ? { boundary, head: next, page: merged }
+          : { boundary, head: current.head, events: [...(current.events ?? []), ...next.activity], page: merged })
+      }
+    } catch (failure) {
+      const action = resync ? '重新同步' : '加载下一页'
+      finish({ ...current, error: `${action}${failure instanceof ReadTimeout ? '超时' : '失败'}，请重试。` })
     }
   }
   return h(ActivityView, {
-    read, older, loading, error, onLoadOlder,
+    read: view, loading: Boolean(current.request), error: current.error, changed: current.changed,
     loadOlder: () => { void load() },
   })
 }
 
 export function ActivityPage({ read, onLoadOlder }: {
   read: AutonomyRead
-  onLoadOlder?: (cursor: string) => Promise<AutonomySnapshot>
+  onLoadOlder?: ActivityLoader
 }) {
-  if (!onLoadOlder) {
-    return ActivityView({ read, older: null, loading: false, error: null, loadOlder: () => {} })
-  }
+  if (read.source === 'mock') return coldSnapshot(read, '活动记录')
+  if (!onLoadOlder) return ActivityView({ read })
   return h(ActivityPager, { read, onLoadOlder })
 }
 
@@ -734,7 +769,7 @@ function verdictChip(verdict: string | null, fallback: string) {
   const verified = verdict === '已修复，复查通过'
   const className = verified ? 'dsh-memory-chip dsh-memory-chip-brand'
     : verdict === '处置失败' ? 'dsh-memory-chip dsh-memory-chip-error'
-    : ['待人工', '受限', '待核', '已冻结', '尚未恢复', '等待复查'].includes(verdict ?? '')
+    : ['保留原状', '受限', '待核', '已冻结', '尚未恢复', '等待复查'].includes(verdict ?? '')
       ? 'dsh-memory-chip dsh-memory-chip-warning' : 'dsh-memory-chip'
   return h('span', { className },
     verified ? h(MemoryIcon, { name: 'check', size: 14 }) : null,
@@ -795,8 +830,25 @@ function runtimeGroup(title: string, values: Facts) {
   )
 }
 
+function coverageSummary(evidence: AutonomySnapshot['system']['coverageEvidence']) {
+  if (!evidence) return UNREPORTED
+  const status = evidence.complete === null ? '完整性未知' : evidence.complete ? '完整' : '部分'
+  const range = `${clock(evidence.from, true) ?? '未知'} 至 ${clock(evidence.to, true) ?? '未知'}`
+  const progress = `已闭环 ${evidence.closed ?? '未知'}/${evidence.expected ?? '未知'} 个来源版本`
+  const unresolved = evidence.unresolvedCount == null ? '未知' : `${evidence.unresolvedCount} 项`
+  return `${range} · ${status} · ${progress} · 未解决原因 ${unresolved} · 观测时间 ${clock(evidence.observedAt, true) ?? '未知'}`
+}
+
+function attemptSummary(activity: AutonomyActivity[] | null) {
+  const times = activity?.flatMap(row => row.attemptTimes ?? []).map(time => Date.parse(time)).filter(Number.isFinite)
+  if (!times?.length) return UNREPORTED
+  times.sort((first, second) => first - second)
+  const start = clock(times[0], true)
+  return `已上报 ${times.length} 次 · ${start}` + (times.length > 1 ? ` 至 ${clock(times[times.length - 1], true)}` : '')
+}
+
 export function RuntimePage({ read }: { read: AutonomyRead }) {
-  if (read.source === 'mock') return pageState(read.error ? '运行快照暂不可读，无法判断异常与自愈情况。' : '正在读取运行快照…')
+  if (read.source === 'mock') return coldSnapshot(read, '运行快照')
   const { generatedAt, batchId, lastChangeAt, system } = read.data
   const feed = activityFeed(read)
   const expired = read.stale ? READ_FAILED : system.state === 'stale' ? HEARTBEAT_EXPIRED : null
@@ -828,12 +880,15 @@ export function RuntimePage({ read }: { read: AutonomyRead }) {
         模式: modeLabel(system.mode ?? withReason(read.data, 'system.mode')),
         当前动作: currentAction,
         原因: reason,
+        开始时间: timestamp(system.startedAt, withReason(read.data, 'system.startedAt')),
+        结束时间: timestamp(system.finishedAt, withReason(read.data, 'system.finishedAt')),
         ...(system.configuredMode ? { 配置模式: modeLabel(system.configuredMode) } : {}),
         ...(plugin ? { 运行来源: '插件进程', 上次心跳: timestamp(system.heartbeatAt, withReason(read.data, 'system.heartbeatAt')) } : {}),
       }),
       runtimeGroup('检查与调度', {
         上次检查: timestamp(system.lastCheckAt, withReason(read.data, 'system.lastCheckAt')),
         检查结论: system.lastCheckResult ?? withReason(read.data, 'system.lastCheckResult'),
+        检查模型调用次数: system.inspectionModelCalls ?? withReason(read.data, 'system.inspectionModelCalls'),
         ...(system.catchupDetail ? { 补跑明细: catchupDetailLabel(system.catchupDetail) } : {}),
         下次到期: expired ?? timestamp(system.nextDueAt, withReason(read.data, 'system.nextDueAt')),
         ...(plugin ? { 重试任务最早到期: taskDue } : {}),
@@ -843,6 +898,8 @@ export function RuntimePage({ read }: { read: AutonomyRead }) {
           ? withReason(read.data, 'system.coverage', coverage, REASONS.capture_coverage_unknown) : coverage,
         活动覆盖起点: timestamp(feed.coveredSince, withReason(read.data, 'activityCoveredSince')),
         最后变化时间: feed.lastChangeAt === null ? withReason(read.data, 'lastChangeAt') : timestamp(lastChangeAt),
+        覆盖证据: coverageSummary(system.coverageEvidence),
+        本页尝试时间: attemptSummary(read.data.activity),
       }),
       h('footer', { className: 'dsh-memory-note' },
         h('div', null, '快照生成：', timestamp(generatedAt, withReason(read.data, 'generatedAt'))),
@@ -899,21 +956,18 @@ function feedbackBar(read: AutonomyRead) {
 
 function now(read: AutonomyRead) {
   const { state, doing, reason, lastDoing } = read.data.system
-  const unavailable = read.source === 'mock' && Boolean(read.error)
-  const status = read.stale ? '数据可能已过期' : unavailable ? '自治快照暂不可读' : stateLabel(read.data)
+  const status = read.stale ? '数据可能已过期' : stateLabel(read.data)
   const explanation = read.stale ? '读取失败，以下为上次读到的快照。'
-    : unavailable ? `原因${READ_FAILED}，以下为占位数据。`
       : reason !== null ? runtimeReason(reason)
         : idleReading(read) ? idleExplanation(read.data)
           : withReason(read.data, 'system.reason', '原因未知')
   const actionLine = h('div', { className: 'dsh-memory-now-action' },
     read.stale ? '上次状态：' + stateLabel(read.data)
       : state === 'stale' ? '上次动作：' + (lastDoing === 'catchup' ? '补跑' : actionLabel(lastDoing ?? withReason(read.data, 'system.lastDoing')))
-      : unavailable ? `当前动作${READ_FAILED}`
       : doing === null ? (idleReading(read) ? '无进行中任务（空闲）' : withReason(read.data, 'system.doing', '当前动作未知')) : actionLabel(doing))
   const reasonLine = h('div', { className: 'dsh-memory-reason' }, explanation)
   return h('section', {
-    className: 'dsh-memory-now', 'aria-label': '现在', 'data-stale': read.stale, 'data-unavailable': unavailable,
+    className: 'dsh-memory-now', 'aria-label': '现在', 'data-stale': read.stale,
     'data-state': state ?? 'unknown',
   },
     h('h4', null,
@@ -921,7 +975,7 @@ function now(read: AutonomyRead) {
       h('span', { className: 'dsh-memory-now-state' }, status),
     ),
     h('div', { className: 'dsh-memory-now-detail' },
-      ...(read.stale || unavailable ? [reasonLine, actionLine] : [actionLine, reasonLine]),
+      ...(read.stale ? [reasonLine, actionLine] : [actionLine, reasonLine]),
     ),
     effectiveDial(read),
     feedbackBar(read),
@@ -944,7 +998,7 @@ function keyConclusion(read: AutonomyRead) {
 export function AutonomyOverview({
   read, onOpenActivity,
 }: { read: AutonomyRead; onOpenActivity?: () => void }) {
-  if (read.source === 'mock' && !read.error) return pageState('正在读取自治快照…')
+  if (read.source === 'mock') return coldSnapshot(read, '自治快照')
   return h('div', { className: 'dsh-memory-overview' },
     now(read),
     keyConclusion(read),

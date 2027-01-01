@@ -24,6 +24,7 @@ export function searchFailureText(): string {
  */
 export function openFailureText(reason: string | null | undefined): string {
   const r = String(reason ?? '')
+  if (r === 'timeout') return '正文读取超时，请收起后重新打开'
   if (r === 'invalid-name') return '文件名不合法，无法打开'
   if (r === 'not-found') return '未找到可打开的文件：可能已移出可读范围，或索引过期、同名笔记不唯一'
   if (r === 'unavailable') return '记忆核心暂不可用，请稍后再试'

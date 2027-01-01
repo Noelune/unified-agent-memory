@@ -14,6 +14,7 @@ export interface ScopeSnapshot {
   status: 'loading' | 'ready' | 'unavailable'
   value?: Values
   formValue?: Values
+  runtimeStatus?: 'loading' | 'unverified' | 'timeout'
   base?: Values
   user?: Values
   revision?: number
@@ -24,6 +25,7 @@ export interface ScopeSnapshot {
 
 export interface SettingsScopeLike {
   getSnapshot(): ScopeSnapshot
+  retryRuntime?(): void
   subscribe(listener: () => void): () => void
   set(key: SettingsKey, value: SettingsValue, expectedRevision: number): Promise<void>
   unset(key: SettingsKey, expectedRevision: number): Promise<void>
@@ -70,16 +72,17 @@ export function planSettings(snapshot: ScopeSnapshot, edits: SettingsEdits) {
     const current = snapshot.value?.[key]
     if (current === undefined) return []
     const overridden = overrideState(snapshot.user, key)
-    const base = snapshot.base?.[key]
+    const base = snapshot.runtimeStatus ? undefined : snapshot.base?.[key]
     const field = settingField(key, current, base, overridden, reportedSource(snapshot, key))
     const edit = edits[key]
-    if (edit === RESTORE && overridden) {
+    if (edit === RESTORE && overridden !== false) {
       if (base === undefined) {
-        invalid[key] = '宿主未提供自动值，暂时无法恢复。'
+        invalid[key] = '自动值未核实，暂时无法恢复。'
       } else {
         draft[key] = base
         reset[key] = true
-        ops.push({ op: 'unset', path: [key] })
+        if (overridden) ops.push({ op: 'unset', path: [key] })
+        else invalid[key] = '覆盖状态未知，未确认恢复自动值。'
       }
     } else if (edit !== undefined && edit !== RESTORE && !sameSettingValue(field, edit, snapshot.formValue?.[key])) {
       draft[key] = edit
@@ -91,21 +94,6 @@ export function planSettings(snapshot: ScopeSnapshot, edits: SettingsEdits) {
   })
   const needsConfirmation = draft.catchupMode === 'write' && (snapshot.formValue ?? snapshot.value)?.catchupMode !== 'write'
   return { fields, draft, reset, invalid, ops, needsConfirmation }
-}
-
-function accepted(snapshot: ScopeSnapshot, ops: SettingsOp[]): boolean {
-  return ops.every((change) => {
-    const [key] = change.path
-    const present = Object.hasOwn(snapshot.user ?? {}, key)
-    if (change.op === 'set') return present && snapshot.user?.[key] === change.value
-    // DSH 0.4.1 SettingsForms normalises an unset of a defaulted field into
-    // an explicit set of the inherited value: the user layer still has the
-    // key after a successful restore. Treat that canonical form as accepted
-    // too, otherwise 'restore automatic value' always reports a false conflict
-    // on the first save and a false failure after refresh.
-    if (!present) return true
-    return Object.hasOwn(snapshot.base ?? {}, key) && Object.is(snapshot.user?.[key], snapshot.base?.[key])
-  })
 }
 
 export async function commitSettings(scope: SettingsScopeLike, ops: SettingsOp[], revision: number) {
@@ -127,6 +115,13 @@ export async function commitSettings(scope: SettingsScopeLike, ops: SettingsOp[]
     return 'failed'
   }
   const after = readSnapshot(scope)
-  if (after.status !== 'ready' || after.revision === undefined || after.revision <= revision) return 'failed'
-  return accepted(after, ops) ? 'saved' : 'conflict'
+  const advanced = after.status === 'ready' && after.revision !== undefined
+    && Number.isSafeInteger(after.revision) && after.revision > revision
+  if (ops.some(change => change.op === 'unset' && (!advanced || overrideState(after.user, change.path[0]) !== false))) {
+    return 'unconfirmed'
+  }
+  if (!advanced) return 'failed'
+  return ops.every(change => change.op === 'unset' || (
+    overrideState(after.user, change.path[0]) === true && after.user?.[change.path[0]] === change.value
+  )) ? 'saved' : 'conflict'
 }

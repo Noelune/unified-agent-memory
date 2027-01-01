@@ -60,7 +60,7 @@ def _event_due(vault: Path, tasks: list[dict]) -> bool:
 def plan(vault: Path, day: str, *, daily: bool, routed: bool = False) -> dict | None:
     """Read only. A held version awaits evidence, not another same-day poll."""
     tasks = []
-    for path in sorted(submission_dir(vault).glob("*.md")):
+    for path in sorted(item for item in submission_dir(vault).iterdir() if item.match("*.md")):
         if path.name in NON_SUBMISSION_FILES or not path.is_file():
             continue
         version = source_fingerprint(vault, path.name)

@@ -1,4 +1,4 @@
-import { createConfigResolver } from './utils.ts'
+import { createSourcedConfigResolver } from './utils.ts'
 import type { ResolveOptions } from './utils.ts'
 import { SETTINGS_KEYS, isSettingsKey, validateSetting } from './settings-validation.ts'
 import { settingField } from './settings-fields.ts'
@@ -32,55 +32,33 @@ export type SettingsPatchFailure = SettingsValidationFailure
 
 const PATCH_BODY_KEYS = new Set(['values', 'reset', 'confirmWrite'])
 
-const ENV_KEYS: Partial<Record<SettingsKey, string>> = {
-  vaultPath: 'UNIFIED_MEMORY_VAULT',
-  pythonPath: 'UNIFIED_MEMORY_PYTHON',
-  corePath: 'UNIFIED_MEMORY_COREPATH',
-  agentName: 'UNIFIED_MEMORY_AGENT',
-  catchupMode: 'UNIFIED_MEMORY_CATCHUP_MODE',
-  recall: 'UNIFIED_MEMORY_RECALL',
-}
-
 function hasOwn(config: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(config, key)
 }
 
-function sourceOf(
-  key: SettingsKey,
-  config: Record<string, unknown>,
-  env: Record<string, string | undefined>,
-  profile: string | null,
-): SettingsField['source'] {
-  if (hasOwn(config, key)) return '宿主配置'
-  if (ENV_KEYS[key] && env[ENV_KEYS[key]!] !== undefined) return '环境变量'
-  if (key === 'agentName' && profile) return 'profile'
-  return '自动值'
-}
-
 export function resolveSettingsLayers(raw: Record<string, unknown>, opts: ResolveOptions = {}) {
   // One resolver for both layers: the core config file is read at most once.
-  const resolveSnapshotConfig = createConfigResolver(opts)
+  const resolveSnapshotConfig = createSourcedConfigResolver(opts)
   const project = (input: Record<string, unknown>) => {
-    const resolved = resolveSnapshotConfig(input)
-    return Object.fromEntries(SETTINGS_KEYS.map((key) => [key, resolved[key]])) as Record<SettingsKey, SettingsValue>
+    const { value, sources } = resolveSnapshotConfig(input)
+    const fields = Object.fromEntries(SETTINGS_KEYS.map((key) => [key, value[key]])) as Record<SettingsKey, SettingsValue>
+    return { value: fields, sources }
   }
   const fallback = { ...raw }
   for (const key of SETTINGS_KEYS) delete fallback[key]
-  return { value: project(raw), base: project(fallback) }
+  return { ...project(raw), base: project(fallback).value }
 }
 
 export function buildSettingsPayload(
   raw: Record<string, unknown>,
   opts: ResolveOptions = {},
 ): SettingsPayload {
-  const env = opts.env ?? process.env
-  const profile = opts.profile || env.DSH_PROFILE || null
-  const { value, base } = resolveSettingsLayers(raw, opts)
+  const { value, base, sources } = resolveSettingsLayers(raw, opts)
 
   return {
     ok: true,
     fields: SETTINGS_KEYS.map((key) => settingField(
-      key, value[key], base[key], hasOwn(raw, key), sourceOf(key, raw, env, profile),
+      key, value[key], base[key], hasOwn(raw, key), sources[key],
     )),
   }
 }

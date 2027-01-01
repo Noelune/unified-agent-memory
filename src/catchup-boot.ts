@@ -92,7 +92,6 @@ export function refreshCatchupScope(cfg: PluginConfig, immediate = false) {
   if (owner !== cfg || scope === scopeOf(cfg)) return
   scope = scopeOf(cfg)
   generation++
-  clearTimeout(watchdog)
   clearTimeout(timer)
   timer = undefined
   runtime = null
@@ -243,12 +242,20 @@ async function pass(cfg: PluginConfig, runner: CatchupRunner): Promise<void> {
       finishedAt: end, mode: null, taskDueAt: null, check: null }
     lastState = { ran: true, failed: true, at: iso(end), detail: 'catch-up timed out' }
   }
-  watchdog = setTimeout(timeout, CATCHUP_TIMEOUT_MS)
-  watchdog.unref?.()
+  const expired = new Promise<undefined>(resolve => {
+    watchdog = setTimeout(() => {
+      timeout()
+      resolve(undefined)
+    }, CATCHUP_TIMEOUT_MS)
+    watchdog.unref?.()
+  })
   let result: Awaited<ReturnType<CatchupRunner>>
   try {
     if (runner !== defaultRunner) onSpawn()
-    result = await (runner === defaultRunner ? defaultRunner({ ...cfg }, onSpawn) : runner({ ...cfg }))
+    const running = runner === defaultRunner ? defaultRunner({ ...cfg }, onSpawn) : runner({ ...cfg })
+    const outcome = await Promise.race([running, expired])
+    if (outcome === undefined) return
+    result = outcome
   } catch (err) {
     result = { ok: false, output: '', error: `catch-up failed: ${String(err).split('\n')[0]}` }
   }

@@ -5,6 +5,7 @@ import { SearchSurface } from '../src/client/Console.tsx'
 import { MemoryOverlay } from '../src/client/Panel.tsx'
 import { currentPanelState, DOC_URL, isOpen, SEARCH_URL, setOpen, subscribe } from '../src/client/store.ts'
 import { createPanelState } from '../src/client/types.ts'
+import { READ_TIMEOUT_MS } from '../src/client/read.ts'
 
 vi.mock('../src/deps.ts', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/deps.ts')>()),
@@ -81,6 +82,7 @@ describe('persistent panel search', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     setOpen(false)
     vi.unstubAllGlobals()
     vi.clearAllMocks()
@@ -90,6 +92,7 @@ describe('persistent panel search', () => {
     const initial = view()
     expect(initial.sections).toEqual(overview)
     expect(initial.input.placeholder).toBe('查记忆')
+    expect(initial.text).toContain('请求混合检索，未指定回溯日期，条数按服务默认。')
     expect(initial.elements.some(element => element.role === 'tab' || element.role === 'tablist')).toBe(false)
     expect(initial.elements.filter(element => element.className === 'dsh-memory-search-input')).toHaveLength(1)
     initial.type('　 ')
@@ -107,8 +110,8 @@ describe('persistent panel search', () => {
   })
 
   it('submits only on Enter, then opens the highlighted hit through the document feed', async () => {
-    request.mockResolvedValueOnce(Response.json({ ok: true, results: [hit] }))
-      .mockResolvedValueOnce(Response.json({ ok: true, body: '内容', path: 'note.md' }))
+    request.mockResolvedValueOnce(Response.json({ ok: true, scopeId: 'scope', results: [hit] }))
+      .mockResolvedValueOnce(Response.json({ ok: true, scopeId: 'scope', body: '内容', path: 'note.md' }))
     view().type(' note  ')
     view().enter(true)
     expect(request).not.toHaveBeenCalled()
@@ -117,17 +120,48 @@ describe('persistent panel search', () => {
     expect(view().input.value).toBe(' note  ')
     expect(view().text).toContain('搜索中…')
     expect(view().sections).toEqual(overview)
-    expect(request).toHaveBeenCalledExactlyOnceWith(`${SEARCH_URL}?q=note&hybrid=1`, { cache: 'no-store' })
+    expect(request).toHaveBeenCalledExactlyOnceWith(`${SEARCH_URL}?q=note&hybrid=1`, expect.objectContaining({ method: 'GET', cache: 'no-store' }))
     await vi.waitFor(() => expect(view().text).toContain(hit.title))
     expect(view().sections).toEqual(overview)
     expect(view().text).toContain('note')
     view().click('打开')
-    expect(request).toHaveBeenLastCalledWith(`${DOC_URL}?name=note.md`, { cache: 'no-store' })
+    expect(request).toHaveBeenLastCalledWith(`${DOC_URL}?name=note.md&scopeId=scope`, expect.objectContaining({ method: 'GET', cache: 'no-store' }))
     view().type('另一个词')
     expect(view().text).not.toContain(hit.title)
     expect(view().text).not.toContain('hybrid')
     view().type('　')
     expect(view().sections).toEqual(overview)
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops old hits when the same name resolves in another scope before the next poll', async () => {
+    request.mockResolvedValueOnce(Response.json({ ok: true, scopeId: 'first', results: [hit] }))
+      .mockResolvedValueOnce(Response.json({ ok: true, scopeId: 'second', body: 'other contents', path: 'other path' }))
+    view().type('note')
+    view().enter()
+    await vi.waitFor(() => expect(view().text).toContain(hit.title))
+    view().click('打开')
+    await vi.waitFor(() => expect(view().text).toContain('记忆库范围已变化，请重新搜索'))
+    expect(currentPanelState().search.results.data).toBeNull()
+    expect(view().text.join(' ')).not.toMatch(/文档标题|other contents|other path/)
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('unlocks the same query after timeout and ignores its late response', async () => {
+    vi.useFakeTimers()
+    const finish = deferResponse()
+    request.mockResolvedValueOnce(Response.json({ ok: true, results: [] }))
+    view().type('note')
+    view().enter()
+    await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS)
+    expect(view().text).toContain('搜索超时，请按回车重试')
+    expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(request).toHaveBeenCalledOnce()
+    view().enter()
+    await vi.advanceTimersByTimeAsync(0)
+    finish(Response.json({ ok: true, results: [hit] }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(view().text).toContain('没有匹配的记忆')
     expect(request).toHaveBeenCalledTimes(2)
   })
 

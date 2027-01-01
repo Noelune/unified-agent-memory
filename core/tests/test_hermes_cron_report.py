@@ -115,6 +115,7 @@ class CronReportTest(unittest.TestCase):
         code, lines = cron_report.run_cron(self._steps(self._subprocess()))
         self.assertEqual(code, adapter.EXIT_STATE_ERROR)
         self.assertTrue(any("state 预检失败" in line for line in lines), lines)
+        self.assertTrue(any("下轮自动复检" in line for line in lines), lines)
         self.assertNotIn("[SILENT]", lines)
         self.assertEqual(self.hm.STATE.read_bytes(), before)
         self.assertEqual(self.calls, [cron_report.PROMOTER_ARGS], "no repair after a failed promoter")
@@ -136,6 +137,7 @@ class CronReportTest(unittest.TestCase):
         code, lines = cron_report.run_cron(self._steps(self._subprocess()))
         self.assertEqual(code, 0)
         self.assertTrue(any("pending daily 文件不存在" in line for line in lines), lines)
+        self.assertTrue(any("下轮自动复查" in line for line in lines), lines)
 
     # -- in-process injections ---------------------------------------------
 
@@ -163,11 +165,12 @@ class CronReportTest(unittest.TestCase):
         with patch.object(handoff, "apply_changes", side_effect=OSError("down")):
             code, lines = cron_report.run_cron(self._steps(self._inprocess))
         self.assertEqual(code, 0)
-        user = [line for line in lines if "需你裁决" in line]
+        user = [line for line in lines if "保留原值待复核" in line]
         self.assertEqual(len(user), 1)
         self.assertIn("1 条", user[0])
         self.assertTrue(any("未归类交接失败 1 条" in line for line in lines), lines)
-        self.assertFalse(any("需你裁决" in line and "交接" in line for line in lines))
+        self.assertNotIn("需你裁决", "\n".join(lines))
+        self.assertFalse(any("保留原值待复核" in line and "交接" in line for line in lines))
         self._assert_clean(lines)
 
     def test_promoter_crash_is_a_failure_and_leaks_nothing(self):

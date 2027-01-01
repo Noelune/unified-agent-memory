@@ -11,7 +11,7 @@ Rule (see ``classify_against`` — the code below is the contract):
   - exact (whitespace-normalized) text match -> duplicate (skip silently)
   - char-bigram similarity >= 0.5 (``CONFLICT_SIM_THRESHOLD``) with a
     different value and the same subject (when both sides have one) -> conflict
-    (goes to the pending queue for human adjudication; canonical keeps the old
+    (goes to the pending queue for adjudication; canonical keeps the old
     value meanwhile). Replacement cues turn a conflict into a supersession one
     stage up, in ``app/govern/review.py``.
 
@@ -24,6 +24,7 @@ import hashlib
 import json
 import re
 
+from .adjudication import parse_statement
 from .markdown import bare_fact_line
 
 
@@ -100,6 +101,9 @@ def subject_of(text: str) -> str:
     """
     body = bare_fact_line(str(text or "")) or str(text or "")
     body = body.replace("**", "").strip()
+    statement = parse_statement(body)
+    if statement:
+        return statement.subject
     for pattern in (_SUBJECT_COLON, _SUBJECT_DASH, _SUBJECT_VERB):
         match = pattern.match(body)
         if not match:

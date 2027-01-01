@@ -13,6 +13,7 @@ export interface AutonomyActivity {
   objectId?: string | null
   eventId?: string | null
   attemptId?: string | null
+  attemptTimes?: string[]
   count?: number | null
   countScope?: 'group' | 'partial' | null
   adjudicationCount?: number | null
@@ -37,6 +38,7 @@ export interface AutonomyAnomaly {
 
 export interface AutonomySnapshot {
   ok?: true
+  scopeId?: string | null
   unknown?: Record<string, string>
   generatedAt: string | null
   batchId: string | null
@@ -53,6 +55,16 @@ export interface AutonomySnapshot {
     heartbeatAt?: string | null
     startedAt?: string | null
     finishedAt?: string | null
+    inspectionModelCalls?: number | null
+    coverageEvidence?: {
+      observedAt: string | null
+      unresolvedCount: number | null
+      from: string | null
+      to: string | null
+      complete: boolean | null
+      closed: number | null
+      expected: number | null
+    }
     mode: string | null
     state: string | null
     doing: string | null
@@ -68,6 +80,8 @@ export interface AutonomySnapshot {
     gap: boolean | null
     truncated: boolean | null
     nextCursor: string | null
+    restartCursor?: string | null
+    resumeCursor?: string | null
   }
   anomalies: AutonomyAnomaly[] | null
   health: {
@@ -142,6 +156,7 @@ export function createAutonomyMock(): AutonomySnapshot {
  * from a corpus written by other agents: the panel must render them as text.
  */
 export interface SearchHit {
+  scopeId?: string
   doc: string
   title: string
   snippet: string

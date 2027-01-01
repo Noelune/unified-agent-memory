@@ -2,7 +2,7 @@ import { numberLimits, selectOptions } from './settings-validation.ts'
 import type { SettingsKey, SettingsValue } from './settings-validation.ts'
 
 export const NS = 'dsh-unified-agent-memory'
-export const SETTING_SOURCES = ['宿主配置', '环境变量', 'profile', '自动值'] as const
+export const SETTING_SOURCES = ['宿主配置', '环境变量', 'profile', '自动值', '核心配置文件', '内置默认', '未命中', '不可判别'] as const
 export type SettingSource = typeof SETTING_SOURCES[number]
 
 export interface SettingsField {

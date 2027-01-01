@@ -2,6 +2,7 @@ import { h } from '../deps.ts'
 import { validateSetting } from '../settings-validation.ts'
 import { MemoryIcon } from './Icons.tsx'
 import type { SettingsField, SettingsKey, SettingsValue } from './settings.ts'
+import type { ScopeSnapshot } from './settings-scope.ts'
 
 const GROUPS = [
   { id: 'common', label: '常用 · 自主范围', keys: ['catchupMode', 'recall'] },
@@ -111,15 +112,17 @@ export interface SettingsFormProps {
   invalid?: Partial<Record<SettingsKey, string>>
   onClose?: () => void
   onRefresh?: () => void
+  runtimeStatus?: ScopeSnapshot['runtimeStatus']
+  onRetryRuntime?: () => void
   change: (key: SettingsKey, value: SettingsValue) => void
   restore: (field: SettingsField) => void
   save: () => void
 }
 
-export function settingsHeader(onClose?: () => void) {
+export function settingsHeader(onClose?: () => void, saving = false) {
   return h('header', { className: 'dsh-memory-settings-head' },
     h('h4', null, h(MemoryIcon, { name: 'settings', size: 18 }), '记忆系统设置'),
-    onClose ? h('button', { type: 'button', className: 'dsh-memory-action', onClick: onClose }, '返回面板') : null,
+    onClose ? h('button', { type: 'button', className: 'dsh-memory-action', disabled: saving, onClick: onClose }, '返回面板') : null,
   )
 }
 
@@ -157,11 +160,12 @@ export function SettingsForm(props: SettingsFormProps) {
       invalid[key] ? h('span', { role: 'alert', className: 'dsh-memory-settings-error' }, invalid[key]) : null,
       h('span', { className: 'dsh-memory-setting-hint' }, HINTS[key]),
       overridden && !props.readOnly ? h('div', { className: 'dsh-memory-setting-restore' },
-        fallback === undefined ? '宿主未提供自动值，暂时无法恢复。' : [
-          h('span', { key: 'value' }, (reset[key] ? '待恢复自动值：' : '自动值：') + displayValue(key, fallback)),
+        fallback === undefined && !props.runtimeStatus ? '宿主未提供自动值，暂时无法恢复。' : [
+          h('span', { key: 'value' }, fallback === undefined || props.runtimeStatus ? '自动值未核实，暂时无法恢复。'
+            : (reset[key] ? '待恢复自动值：' : '自动值：') + displayValue(key, fallback)),
           h('button', {
             key: 'reset', type: 'button', className: 'dsh-memory-setting-reset',
-            'aria-label': label + '：恢复自动值', disabled: disabled || Boolean(reset[key]),
+            'aria-label': label + '：恢复自动值', disabled: disabled || Boolean(props.runtimeStatus) || Boolean(reset[key]),
             onClick: () => restore(field),
           }, '恢复自动值'),
         ],
@@ -202,12 +206,19 @@ export function SettingsForm(props: SettingsFormProps) {
   }
 
   const common = groupView(GROUPS[0])
-  const disconnected = byKey.get('vaultPath')?.value === ''
+  const disconnected = !props.runtimeStatus && byKey.get('vaultPath')?.value === ''
   return h('section', { className: 'dsh-memory-settings' },
-    settingsHeader(props.onClose),
+    settingsHeader(props.onClose, saving),
+    props.runtimeStatus ? h('p', { role: 'status', className: 'dsh-memory-settings-warning' },
+      props.runtimeStatus === 'loading' ? '正在核实运行值与来源，当前显示宿主配置。'
+        : props.runtimeStatus === 'timeout' ? '读取运行值超时，当前显示宿主配置。' : '运行值与来源未核实，当前显示宿主配置。',
+      props.runtimeStatus !== 'loading' && props.onRetryRuntime
+        ? h('button', { type: 'button', className: 'dsh-memory-action', disabled: saving, onClick: props.onRetryRuntime }, '重新读取运行值')
+        : null,
+    ) : null,
     common || hasDraft || disconnected ? h('div', { className: 'dsh-memory-settings-main' },
       policy ? h('p', { className: 'dsh-memory-settings-policy' },
-        h('span', null, '当前有效配置：'), h('strong', null, policy),
+        h('span', null, props.runtimeStatus ? '宿主配置：' : '当前有效配置：'), h('strong', null, policy),
       ) : null,
       hasDraft ? h('p', null, '更改尚未保存。只保存改动项，不改写环境变量或自动值。') : null,
       disconnected ? h('p', { className: 'dsh-memory-settings-warning' }, '记忆库未连接，暂不能自动补跑或召回。') : null,
@@ -221,7 +232,7 @@ export function SettingsForm(props: SettingsFormProps) {
     notice ? h('p', { role: 'status', className: 'dsh-memory-settings-notice' }, notice) : null,
     h('footer', { className: 'dsh-memory-settings-actions' },
       props.onRefresh
-        ? h('button', { type: 'button', className: 'dsh-memory-action', disabled: saving, onClick: props.onRefresh }, '刷新并核对')
+        ? h('button', { type: 'button', className: 'dsh-memory-action', disabled: saving, onClick: props.onRefresh }, '核对当前宿主快照')
         : null,
       props.onClose
         ? h('button', { type: 'button', className: 'dsh-memory-action', disabled: saving, onClick: props.onClose }, '取消')

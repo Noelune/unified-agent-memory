@@ -24,11 +24,13 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 
 from .vault import atomic_write, canonical_dir, read_maybe
 
 SCHEDULE_STATE_FILE = "调度状态.json"
+_PRIOR_PERIODS = 63
 
 
 def schedule_state_path(vault: Path) -> Path:
@@ -60,10 +62,35 @@ def read_schedule_state(vault: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _period(job: str, value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        day = date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+    if job == 'forget':
+        day -= timedelta(days=day.weekday())
+    return day.isoformat()
+
+
+def completed_periods(state: dict, job: str) -> list[str]:
+    """Read legacy stamps and recent receipts in completion order, not wall-clock order."""
+    recent = state.get(f'recent_{job}')
+    values = recent[:_PRIOR_PERIODS] if isinstance(recent, list) else []
+    periods = (_period(job, value) for value in [state.get(f'last_{job}'), *values])
+    return list(dict.fromkeys(period for period in periods if period))
+
+
 def mark_schedule_run(vault: Path, job: str, day: str | None = None) -> None:
     """Record that lifecycle ``job`` ("promote"/"forget") ran on ``day`` (default: today)."""
     state = read_schedule_state(vault)
-    state[f"last_{job}"] = day or time.strftime("%Y-%m-%d")
+    stamp = day or time.strftime("%Y-%m-%d")
+    current = _period(job, stamp)
+    previous = [period for period in completed_periods(state, job) if period != current]
+    state[f"last_{job}"] = stamp
+    if previous or f'recent_{job}' in state:
+        state[f'recent_{job}'] = previous[:_PRIOR_PERIODS]
     atomic_write(schedule_state_path(vault), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 
 

@@ -23,10 +23,10 @@ import argparse
 import array
 import hashlib
 import json
+import math
 import os
 import re
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -170,6 +170,43 @@ def embed_texts(texts: list[str], timeout_s: float = TIMEOUT_S) -> list[list[flo
         return None
     if circuit_open():
         return None
+    try:
+        data = _request_embeddings(texts, timeout_s)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        _record_failure()
+        return None
+    if data is None:
+        return None
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list) or len(items) != len(texts):
+        _record_failure()
+        return None
+    vectors: dict[int, list[float]] = {}
+    for position, item in enumerate(items):
+        if not isinstance(item, dict):
+            _record_failure()
+            return None
+        index = item.get("index", position)
+        vec = item.get("embedding")
+        if (type(index) is not int or not 0 <= index < len(texts) or index in vectors
+                or not isinstance(vec, list) or len(vec) != EMBED_DIMS
+                or any(type(value) not in (float, int) for value in vec)):
+            _record_failure()
+            return None
+        try:
+            stored = array.array("f", vec)
+        except OverflowError:
+            _record_failure()
+            return None
+        if not any(stored) or not all(map(math.isfinite, stored)):
+            _record_failure()
+            return None
+        vectors[index] = [float(value) for value in vec]
+    _record_success()
+    return [vectors[index] for index in range(len(texts))]
+
+
+def _request_embeddings(texts: list[str], timeout_s: float) -> object:
     key = get_api_key()
     if not key:
         return None
@@ -183,28 +220,8 @@ def embed_texts(texts: list[str], timeout_s: float = TIMEOUT_S) -> list[list[flo
             "Content-Type": "application/json",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError):
-        _record_failure()
-        return None
-    items = data.get("data") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        _record_failure()
-        return None
-    vectors: list[list[float]] = []
-    for item in sorted(items, key=lambda it: it.get("index", 0)):
-        vec = item.get("embedding")
-        if not isinstance(vec, list) or len(vec) != EMBED_DIMS:
-            _record_failure()
-            return None
-        vectors.append([float(x) for x in vec])
-    if len(vectors) != len(texts):
-        _record_failure()
-        return None
-    _record_success()
-    return vectors
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8")) or {}
 
 
 def embed_one(text: str, timeout_s: float = TIMEOUT_S) -> list[float] | None:

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import {
-  AUTONOMY_URL, currentPanelState, isCurrentSearch, loadAutonomy, loadDoc, nextSeq, runSearch, useSearchRun,
+  AUTONOMY_URL, currentPanelState, isCurrentSearch, loadActivityPage, loadAutonomy, loadDoc, nextSeq, runSearch, useSearchRun,
 } from '../src/client/store.ts'
+import { READ_TIMEOUT_MS, ReadTimeout } from '../src/client/read.ts'
 import { createAutonomyMock } from '../src/client/types.ts'
 
 const SRC = readFileSync(new URL('../src/client/store.ts', import.meta.url), 'utf8')
@@ -119,59 +120,104 @@ describe('runSearch', () => {
 })
 
 describe('loadDoc', () => {
+  it('never reads a hit without a known scope and discards a mismatched reply', async () => {
+    stubFetch({ body: { ok: true, scopeId: 'other', path: 'other path', body: 'other contents' } })
+    const refusal = { ok: false, body: null, path: null, reason: 'scope_changed' }
+    expect(await loadDoc('note.md', undefined)).toEqual(refusal)
+    expect(calls).toHaveLength(0)
+    expect(await loadDoc('note.md', 'expected')).toEqual(refusal)
+    expect(calls).toHaveLength(1)
+  })
+
   it('returns body AND path, and encodes the name into the query', async () => {
     stubFetch({ body: {
-      ok: true, name: 'a b.md', path: '/vault/50-Agent-Context/a b.md',
+      ok: true, scopeId: 'scope', name: 'a b.md', path: '/vault/50-Agent-Context/a b.md',
       body: '# 标题\n正文', reason: null, untrusted: true,
     } })
-    await expect(loadDoc('a b.md')).resolves.toEqual({
+    await expect(loadDoc('a b.md', 'scope')).resolves.toEqual({
       ok: true, body: '# 标题\n正文', path: '/vault/50-Agent-Context/a b.md', reason: null,
     })
-    expect(calls[0].url).toBe('/api/dsh-unified-agent-memory/doc?name=a%20b.md')
+    expect(calls[0].url).toBe('/api/dsh-unified-agent-memory/doc?name=a%20b.md&scopeId=scope')
   })
 
   it('reads /doc, never /note', async () => {
     // `/note` reads the submission inbox and refuses a canonical note. Pointing
     // this at it would make every opened search hit fail with `outside-inbox`.
-    stubFetch({ body: { ok: true, name: 'a.md', path: '/p', body: 'x' } })
-    await loadDoc('a.md')
+    stubFetch({ body: { ok: true, scopeId: 'scope', name: 'a.md', path: '/p', body: 'x' } })
+    await loadDoc('a.md', 'scope')
     expect(calls[0].url.startsWith('/api/dsh-unified-agent-memory/doc?')).toBe(true)
   })
 
   it.each(['not-found', 'invalid-name'])('keeps the refusal reason %s', async (reason) => {
-    stubFetch({ body: { ok: false, reason } })
-    expect(await loadDoc('x.md')).toEqual({ ok: false, body: null, path: null, reason })
+    stubFetch({ body: { ok: false, scopeId: 'scope', reason } })
+    expect(await loadDoc('x.md', 'scope')).toEqual({ ok: false, body: null, path: null, reason })
   })
 
   it('treats ok:true with a null body as a refusal, keeping the reason', async () => {
     // The core answers `ok:true, body:null, reason:'not-found'` so a miss exits
     // 0 and the reason survives. A client that gated on `ok` alone would show an
     // empty document for a note that does not exist.
-    stubFetch({ body: { ok: true, name: null, path: null, body: null, reason: 'not-found' } })
-    await expect(loadDoc('gone.md')).resolves.toEqual({
+    stubFetch({ body: { ok: true, scopeId: 'scope', name: null, path: null, body: null, reason: 'not-found' } })
+    await expect(loadDoc('gone.md', 'scope')).resolves.toEqual({
       ok: false, body: null, path: null, reason: 'not-found',
     })
   })
 
   it('keeps a transport failure distinct from a missing note', async () => {
     stubFetch({ throws: true })
-    await expect(loadDoc('a.md')).resolves.toEqual({
+    await expect(loadDoc('a.md', 'scope')).resolves.toEqual({
       ok: false, body: null, path: null, reason: 'unavailable',
     })
   })
 
   it('does not trust a success-shaped body on an HTTP error', async () => {
     stubFetch({ status: 500, body: { ok: true, body: 'stale', path: '/old' } })
-    await expect(loadDoc('a.md')).resolves.toEqual({
+    await expect(loadDoc('a.md', 'scope')).resolves.toEqual({
       ok: false, body: null, path: null, reason: 'unavailable',
     })
   })
 
   it('reports a missing path as null rather than inventing one', async () => {
-    stubFetch({ body: { ok: true, name: 'a.md', body: 'x' } })
-    const got = await loadDoc('a.md')
+    stubFetch({ body: { ok: true, scopeId: 'scope', name: 'a.md', body: 'x' } })
+    const got = await loadDoc('a.md', 'scope')
     expect(got.ok).toBe(true)
     expect(got.path).toBeNull()
+  })
+})
+
+describe('read deadlines', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('bounds both pending page requests and pending document bodies, then allows manual retries', async () => {
+    vi.useFakeTimers()
+    const pending = Promise.withResolvers<Response>()
+    const request = vi.fn<typeof fetch>().mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ ok: true, json: () => new Promise(() => {}) } as Response)
+      .mockResolvedValueOnce(Response.json({ ok: true, activity: [] }))
+      .mockResolvedValueOnce(Response.json({ ok: true, scopeId: 'scope', body: 'fresh' }))
+    vi.stubGlobal('fetch', request)
+    const page = expect(loadActivityPage('more')).rejects.toBeInstanceOf(ReadTimeout)
+    const document = loadDoc('note.md', 'scope')
+    await vi.advanceTimersByTimeAsync(READ_TIMEOUT_MS)
+    await page
+    expect(await document).toMatchObject({ ok: false, reason: 'timeout', body: null })
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls.every(([, init]) => init?.signal?.aborted)).toBe(true)
+    expect((await loadActivityPage('more')).activity).toEqual([])
+    expect(await loadDoc('note.md', 'scope')).toMatchObject({ ok: true, body: 'fresh' })
+    pending.resolve(Response.json({ ok: true, activity: null }))
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('cancels a superseded read and clears its timer even when the transport ignores abort', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    stubFetch(() => new Promise(() => {}))
+    const pending = loadActivityPage('next', controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(calls[0].init?.signal?.aborted).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
 

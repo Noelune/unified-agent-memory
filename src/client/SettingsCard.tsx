@@ -8,12 +8,18 @@ import type { SettingsFormProps } from './SettingsForm.tsx'
 import { adoptStyles } from './styles.ts'
 
 const LOADING = '正在读取有效配置…'
-const UNAVAILABLE = '当前宿主不支持插件设置卡。'
+const UNAVAILABLE = '当前宿主不支持插件设置卡，请从全局设置的插件管理进入。'
 const UNREADABLE = '暂时无法读取有效配置，请稍后重试。'
-const CONFLICT = '设置已在其他位置更新，请刷新并核对草稿后再保存。'
+const CONFLICT = '设置已在其他位置更新，请按当前宿主快照核对草稿后再保存。'
 type CardView = SettingsFormProps | string
+type CardState = { view: CardView; retry?: () => void }
 
-export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | undefined, render: (view: CardView) => void) {
+export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | undefined, render: (view: CardView, retry?: () => void) => void) {
+  if (!settingsScope) {
+    render(UNAVAILABLE)
+    return
+  }
+  const binder = settingsScope
   let scope: SettingsScopeLike
   let edits: SettingsEdits = {}
   let revision: number | undefined
@@ -27,10 +33,11 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
   function update() {
     if (closed) return
     const snapshot = readSnapshot(scope)
+    if (saving && (snapshot.status !== 'ready' || !snapshot.value)) return
     const writable = canWrite(snapshot)
     if (!writable) confirmed = false
     if (snapshot.status === 'loading') return render(LOADING)
-    if (snapshot.status !== 'ready' || !snapshot.value) return render(UNREADABLE)
+    if (snapshot.status !== 'ready' || !snapshot.value) return render(UNREADABLE, bind)
     if (!saving && revision !== undefined && revision !== snapshot.revision) {
       conflict = true
       confirmed = false
@@ -51,11 +58,13 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
     render({
       fields: plan.fields, draft: plan.draft, reset: plan.reset, invalid: plan.invalid,
       saving, dirty, readOnly: !writable || conflict, confirmWrite: confirmed,
-      error: conflict ? CONFLICT : error,
+      error: error ?? (conflict ? CONFLICT : null),
       notice: !writable ? '当前宿主设置只读。' : confirmed ? WRITE_CONFIRMATION : notice,
       change: edit,
       restore: (field) => edit(field.key, RESTORE),
       onRefresh: conflict || error ? refresh : undefined,
+      runtimeStatus: snapshot.runtimeStatus,
+      onRetryRuntime: scope.retryRuntime,
       save,
     })
   }
@@ -63,7 +72,7 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
   function refresh() {
     if (closed || saving) return
     const current = readSnapshot(scope)
-    if (!canWrite(current)) return update()
+    if (!canWrite(current) || !current.value) return update()
     const { draft, invalid } = planSettings(current, edits)
     for (const key of Object.keys(edits) as SettingsKey[]) {
       if (!Object.hasOwn(draft, key) && !invalid[key]) delete edits[key]
@@ -71,7 +80,7 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
     revision = Object.keys(edits).length ? current.revision : undefined
     confirmed = conflict = false
     error = null
-    notice = '已刷新，请核对草稿后再保存。'
+    notice = '已按当前宿主快照核对，请检查草稿后再保存。'
     update()
   }
 
@@ -96,29 +105,39 @@ export function connectSettingsCard(settingsScope: SettingsScopeBinderLike | und
         edits = {}
         revision = undefined
         notice = SETTINGS_SAVED
+      } else if (result === 'unconfirmed') {
+        conflict = true
+        error = '未确认恢复自动值，请按当前宿主快照核对草稿。'
       } else if (result === 'conflict') conflict = true
       else if (result === 'single-only') error = '当前宿主不支持批量保存，请一次只修改一项。'
-      else error = '设置保存失败，请刷新后重试。'
+      else error = '设置保存失败，请核对当前宿主快照后重试。'
     } finally {
       saving = false
       update()
     }
   }
 
-  if (!settingsScope) {
-    render(UNAVAILABLE)
-    return
-  }
   let unsubscribe: (() => void) | undefined
-  try {
-    scope = settingsScope.bind({ namespace: NS })
-    unsubscribe = scope.subscribe(update)
-    update()
-  } catch {
+  let generation = 0
+  function bind() {
+    if (closed || saving) return
+    const current = ++generation
     unsubscribe?.()
-    render(UNAVAILABLE)
-    return
+    unsubscribe = undefined
+    try {
+      scope = binder.bind({ namespace: NS })
+      unsubscribe = scope.subscribe(() => {
+        if (generation === current) update()
+      })
+      update()
+    } catch {
+      generation++
+      unsubscribe?.()
+      unsubscribe = undefined
+      render(UNREADABLE, bind)
+    }
   }
+  bind()
   return () => {
     closed = true
     unsubscribe?.()
@@ -131,16 +150,17 @@ export function SettingsCard(props: {
   close?: () => void
   fallback?: ReturnType<typeof h>
 }) {
-  const [view, setView] = useState<CardView>(LOADING)
+  const [{ view, retry }, setState] = useState<CardState>({ view: LOADING })
   useEffect(() => adoptStyles(), [])
-  useEffect(() => connectSettingsCard(props.settingsScope, setView), [props.settingsScope])
+  useEffect(() => connectSettingsCard(props.settingsScope, (view, retry) => setState({ view, retry })), [props.settingsScope])
   const onClose = props.onClose ?? props.close
-  if ((view === UNAVAILABLE || view === UNREADABLE) && props.fallback) return props.fallback
+  if (view === UNAVAILABLE && props.fallback) return props.fallback
   if (typeof view === 'string') {
     return h('section', { className: 'dsh-memory-settings' },
       settingsHeader(onClose),
       h('div', { className: 'dsh-memory-settings-main' },
         h('p', { className: 'dsh-memory-settings-state', role: 'status' }, view),
+        retry && h('button', { type: 'button', onClick: retry }, '重新读取设置'),
       ),
     )
   }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import unittest
 from unittest.mock import patch
 
@@ -232,6 +233,42 @@ class AutoAdjudicationTest(unittest.TestCase):
         self.assertEqual(self.note.read_bytes(), note)
         self.assertEqual(self.log.read_bytes(), log)
         self.assertEqual([row['action'] for row in self.audits()], ['decide:用新'])
+
+    def test_dispute_after_prepare_blocks_both_recheck_and_fresh_recall(self):
+        proposal = pipeline.hybrid_search(self.vault, '同步端口', automatic=True)['proposal']
+        self.assertEqual(len(proposal['items']), 1)
+        self.enqueue()
+        self.assertEqual(self.consume()['暂缓'], 1)
+        self.assertNotIn('8443', pipeline.recheck_recall(self.vault, json.dumps(proposal)))
+        fresh = pipeline.hybrid_search(self.vault, '同步端口', automatic=True)
+        self.assertEqual(fresh['proposal']['items'], [])
+        self.assertIn(OLD, self.note.read_text(encoding='utf-8'))
+
+    def test_weak_scoped_facts_do_not_dispute_an_unrelated_attribute(self):
+        from unified_memory.app.govern.promote import auto_promote_outcome
+
+        font = '【项目：乙】封面字体：宋体（自2026-12-01起）'
+        port = '【项目：甲】上传端口：8011（自2026-12-01起）'
+        self.source.write_text(f'- 【待证】{font}\n- 【低置信】{port}\n', encoding='utf-8')
+        for _ in range(2):
+            result = auto_promote_outcome(self.vault)
+            self.assertEqual((result['conflicts'], result['quarantined'], result['promoted']), (0, 2, []))
+            self.assertEqual(queue.read_conflicts(self.vault), [])
+            self.assertNotIn(OLD, queue.disputed_facts(self.vault))
+            self.assertCountEqual([item['key'] for item in queue.pending_facts(self.vault)],
+                                  [queue.fact_key(font), queue.fact_key(port)])
+            self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
+
+    def test_weak_same_attribute_still_queues_one_real_conflict(self):
+        from unified_memory.app.govern.promote import auto_promote_outcome
+
+        self.source.write_text(f'- 【待证】{NEW}\n', encoding='utf-8')
+        for _ in range(2):
+            result = auto_promote_outcome(self.vault)
+            self.assertEqual((result['conflicts'], result['promoted']), (1, []))
+            pending, = queue.read_conflicts(self.vault)
+            self.assertEqual((pending['新'], pending['旧']), (NEW, OLD))
+            self.assertEqual(active_fact_lines(read_maybe(self.note)), [OLD])
 
     def test_low_confidence_blocks_both_sides_without_settling_or_reinforcement(self):
         other = canonical_path(self.vault, 'rules')

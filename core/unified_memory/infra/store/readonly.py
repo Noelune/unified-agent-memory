@@ -25,25 +25,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .claims import forget_stats_on, inventory_facts
-from .search_index import _IndexScan, _VERIFY_INTERVAL_S
+from .index_reader import index_read_issue as index_read_issue, open_readonly
 from .schema import index_db_for
-
-
-def open_readonly(vault: Path) -> sqlite3.Connection | None:
-    """A read-only connection to ``vault``'s index, or None when absent/unusable."""
-    db_path = index_db_for(vault)
-    if not db_path.is_file():
-        return None
-    wal = db_path.with_name(db_path.name + "-wal")
-    flag = "mode=ro" if wal.exists() else "immutable=1"
-    uri = f"file:{quote(db_path.as_posix(), safe='/:')}?{flag}"
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-    except sqlite3.Error:
-        return None
-    return conn
+from .search_index import _IndexScan, _VERIFY_INTERVAL_S
 
 
 def _days_ago(timestamp: float, now: float | None = None) -> float:

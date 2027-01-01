@@ -10,7 +10,6 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
-import re
 import sqlite3
 import time
 from pathlib import Path
@@ -25,8 +24,9 @@ from ...domain.markdown import (
 )
 from ...domain.policy import classify_type, salience_for
 from ..vault import NotePaths, indexed_files
+from .index_reader import index_read_issue
 from .schema import get_conn, index_db_for
-from .search_queries import doc_match as _doc_match
+from .search_queries import doc_match as _doc_match, lexical_search
 
 
 def _fts_supported(conn: sqlite3.Connection) -> bool:
@@ -499,7 +499,30 @@ def fts_search(
     Manual search includes retained historical lines; automatic recall uses
     ``lexical_search`` directly and keeps its active-only default.
     """
-    update_index(vault)  # self-healing: ensure the derived db is fresh
+    reason = index_read_issue(vault)
+    if not reason:
+        try:
+            return _indexed_search(vault, query, limit, include_inactive=include_inactive)
+        except sqlite3.DatabaseError as error:
+            if getattr(error, 'sqlite_errorcode', 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise
+            reason = 'index-unreadable'
+    paths = NotePaths(vault)
+    matches = []
+    for path in indexed_files(vault):
+        if len(matches) >= limit:
+            break
+        hit = _doc_match(path, query, paths=paths, include_inactive=include_inactive)
+        if hit is not None:
+            snippet, kind = hit
+            matches.append({'doc': redact(path.name), 'title': redact(path.stem), 'snippet': redact(snippet),
+                            'query': query, 'match': kind})
+    return {'ok': True, 'query': query, 'count': len(matches), 'results': matches,
+            'index': str(index_db_for(vault)), 'degraded': True, 'reason': reason}
+
+
+def _indexed_search(vault: Path, query: str, limit: int, *, include_inactive: bool) -> dict:
+    update_index(vault)
     results: list[dict] = []
     seen_docs: set[str] = set()
 
@@ -521,9 +544,17 @@ def fts_search(
             if len(results) >= limit:
                 return
 
-    add(lexical_search(
+    rows = lexical_search(
         vault, query, limit=limit * 2, include_inactive=include_inactive,
-    ))
+    )
+    add(rows)
+    if 0 < len(results) < limit and len(rows) == limit * 2:
+        for hit in _fts_fallback(vault, query, limit, include_inactive=include_inactive):
+            if hit['doc'] not in seen_docs:
+                seen_docs.add(hit['doc'])
+                results.append(hit)
+                if len(results) == limit:
+                    break
     if results:
         return {
             "ok": True,
@@ -537,64 +568,3 @@ def fts_search(
         vault, query, limit, include_inactive=include_inactive,
     )
     return {"ok": True, "query": query, "count": len(results), "results": results, "index": str(index_db_for(vault))}
-
-
-# --------------------------------------------------------------------------
-# Lexical stream (memory granularity) — the ONE lexical ranker of the hybrid
-# search. cjk_tokens emits ASCII words AND Chinese bigrams, so a single FTS
-# table over bigram-tokenised lines covers both languages; the old fts_mem
-# (unicode61, zero hits on Chinese) and the trigram mirror are gone.
-# --------------------------------------------------------------------------
-
-
-def _fts_or_query(text: str) -> str:
-    """FTS5 query string that ORs quoted tokens (safe for punctuation)."""
-    return " OR ".join(f'"{t}"' for t in cjk_tokens(text))
-
-
-def lexical_search(
-    vault: Path,
-    query: str,
-    limit: int = 20,
-    *,
-    include_inactive: bool = False,
-) -> list[dict]:
-    """Rank eligible memory lines lexically (BM25 over fts_lex).
-
-    Every query token is quoted before MATCH, so punctuation in the query
-    cannot turn into FTS5 syntax; the whole expression is bound as a
-    parameter. Falls back to a case-insensitive substring scan when FTS5 is
-    unavailable or the table is empty (mirrors the old per-stream fallbacks).
-
-    Returns a list of memory records shaped like every other stream's.
-    """
-    conn = get_conn(vault)
-    try:
-        match = _fts_or_query(query)
-        if match:
-            rows = conn.execute(
-                "SELECT m.id, m.doc, m.line, m.type, m.importance, m.source_agent, "
-                "rank AS rnk FROM fts_lex f JOIN memories m ON m.id = f.memory_id "
-                "WHERE fts_lex MATCH ? AND (? OR m.status = 'active') "
-                "ORDER BY rank LIMIT ?",
-                (match, include_inactive, limit),
-            ).fetchall()
-            if rows:
-                return [dict(r) for r in rows]
-        # Fallback: substring match per whitespace-separated keyword.
-        keywords = [kw for kw in re.split(r"[\s,，]+", query) if kw]
-        if not keywords:
-            return []
-        results = []
-        for row in conn.execute(
-            "SELECT id, doc, line, type, importance, source_agent FROM memories "
-            "WHERE ? OR status = 'active'",
-            (include_inactive,),
-        ).fetchall():
-            if all(kw.lower() in row["line"].lower() for kw in keywords):
-                results.append(dict(row))
-                if len(results) >= limit:
-                    break
-        return results
-    finally:
-        conn.close()

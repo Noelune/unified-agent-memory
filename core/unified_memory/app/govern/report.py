@@ -60,7 +60,7 @@ def print_apply_outcome(outcome: dict) -> None:
 
 def print_conflict_warning(outcome: dict) -> None:
     if outcome["conflicts"]:
-        print(f"warning: {outcome['conflicts']} conflict(s) queued to {CONFLICT_FILE} (adjudicate manually)")
+        print(f"warning: {outcome['conflicts']} conflict(s) queued to {CONFLICT_FILE} (automatic review; original retained)")
 
 
 def print_auto_outcome(outcome: dict) -> None:

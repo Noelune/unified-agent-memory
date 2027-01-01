@@ -26,7 +26,7 @@ ROUTES = {
 }
 
 GOVERNANCE = {"promote", "adjudicate", "verify-drift"}
-REVIEWS = {"review-classification": "manual", "review-scope": "restricted", "review-retention": "reviewed"}
+REVIEWS = {"review-classification": "reviewed", "review-scope": "restricted", "review-retention": "reviewed"}
 
 
 def digest(value) -> str:

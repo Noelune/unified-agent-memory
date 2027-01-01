@@ -39,6 +39,10 @@ describe('shapeDoctorResult', () => {
       expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0].verdict).toBeNull()
       row.code = 'index-stale'
       expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0].verdict).toBe('已修复，复查通过')
+    Object.assign(row, { code: 'unclassified-facts', action: 'review-classification', outcome: 'unchanged', verdict: 'manual' })
+    expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0].verdict).toBe('保留原状')
+    row.verdict = 'reviewed'
+    expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0].verdict).toBe('已复核')
       row.since = 'missing'
       row.receiptId = null
       expect(shapeDoctorResult(JSON.stringify(report), vault).patrol?.incidents[0]).toMatchObject({ since: null, action: null, verdict: null })

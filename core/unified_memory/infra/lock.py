@@ -167,6 +167,8 @@ def _try_acquire(lock_path: Path, owner_token: str) -> bool:
     except FileExistsError:
         try:
             pid = int(_read_lock_fields(lock_path).get("pid", ""))
+            if not 0 < pid <= (0xFFFFFFFF if os.name == "nt" else 0x7FFFFFFF):
+                raise ValueError("invalid lock owner")
         except (FileNotFoundError, ValueError, UnicodeDecodeError):
             if not _recover_stale_or_corrupt(lock_path):
                 return False

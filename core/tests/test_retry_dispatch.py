@@ -148,6 +148,14 @@ class RetryDispatchTest(unittest.TestCase):
         self.assertEqual(data['next_due_ts'], START + 360)
         self.assertEqual(self.item(item['key'])['status'], tasks.RETRYABLE)
         handler.assert_not_called()
+        self.assertTrue(tasks.due(self.vault, START + 360))
+        status, data = tasks.retry(self.vault, key=None, all_due=True,
+                                   handlers={'stage:a': handler}, now=START + 360)
+        self.assertEqual((status, data['ok'], data['busy']), ('ok', 1, 0))
+        settled, = taskqueue.load(self.vault)['items'].values()
+        self.assertEqual(settled['status'], tasks.DONE)
+        self.assertFalse(tasks.due(self.vault, START + 361))
+        handler.assert_called_once()
 
     def test_retry_cli_reports_busy_dependency_as_locked(self):
         handler = Mock()

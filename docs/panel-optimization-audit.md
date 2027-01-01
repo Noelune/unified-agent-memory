@@ -1,20 +1,20 @@
 # 面板前后端对齐审计（修复后）
 
-- 基线：`feat/panel-redo2` @ `e9b3b27`；工作副本：`unified-agent-memory-panel-redo2`。
-- 覆盖：四页（总览 / 活动 / 库 / 异常与运行）+ 搜索 + 设置卡 11 项，共 88 条。
-- 证据：生产库只读 API（`.evidence/*.json`）、生产索引只读查询、隔离 DSH 0.4.1-alpha.1 宿主实测、Windows 测试日志。
+- 原审计基线：`feat/panel-redo2` @ `e9b3b27`；历史证据为生产只读查询、隔离宿主实测和 Windows 测试日志。下表未复测的数值、行号及生产状态均为当时记录。
+- DEEP 复核（2026-12-31）：依据 A1–A5 的代码追踪、定向测试及文末本地模拟截图。这里的「真实接通」指请求或数据有可追踪的生产者与回流，不代表本轮在生产环境验收。
+- 仍按四页（总览、活动、库、异常与运行）、搜索和设置卡 11 个字段及其交互逐行计数：S 6 + Q 6 + O 13 + A 5 + L 16 + R 17 + T 25 = **88 条**。未增删编号。A1 的 29 个交互和 14 个独立根因是另一种统计，不叠加。
 
-## 分类计数（修复前 → 修复后）
+## 分类计数
 
-| 分类 | 修复前 | 修复后 | 变化 |
-|---|---:|---:|---:|
-| 真实接通 | 47 | 56 | +9（O2/O3/O4/O7/L3/L5/L9/A4/R10） |
-| 明示未知 | 15 | 12 | -4（O4/L3/L5/L9 恢复）+1（O10 旧审计缺批次） |
-| 纯前端 | 15 | 15 | 0 |
-| 缺口 | 11 | 5 | -6（5 项修复，O10 转明示未知） |
-| **合计** | **88** | **88** | 0 |
+| 分类 | 原修复前 | 原修复后 | DEEP 复核后 | 本轮变化 |
+|---|---:|---:|---:|---|
+| 真实接通 | 47 | 56 | 59 | +3：A5、R17、T25 |
+| 明示未知 | 15 | 12 | 14 | +2：S6、Q6 |
+| 纯前端 | 15 | 15 | 15 | 0 |
+| 缺口 | 11 | 5 | 0 | −5：按下表重新归类 |
+| **合计** | **88** | **88** | **88** | **0** |
 
-剩余缺口（明确带原因/待后续）：S6 冷启动各页失败原因未统一带出；Q6 hybrid/asOf/limit 未暴露；A5 断档 restartCursor 无恢复入口；R17 startedAt/inspectionModelCalls 等仍未被客户端消费；T25 核心 YAML 与内置默认仍都标「自动值」。
+每项只取一个主分类。S6 的目标是在没有快照时说明原因，Q6 说明请求参数但不能证明实际命中路径，均归「明示未知」。A5、R17、T25 已有可核对的回流，即使个别字段缺报也不重复计入「明示未知」。**原五项不再有未说明的缺口，但仍有 14 项明示未知**，不等于所有能力或外部数据已具备。
 
 ## 完整审计表（修复后分类）
 
@@ -23,15 +23,15 @@
 | S1 | 面板标题、四页签（总览/活动/库/异常与运行）、方向键与 Home/End、记住上次页签 | 壳 / Panel.tsx:21-33,58-114,152-169 | 无（内存变量 rememberedPage） | 纯前端 | 无后端数据依赖；页签切换与键盘导航仅前端状态。 | — |
 | S2 | 同步时间标签（头部「上次同步」；总览底部复用） | 壳 Panel.tsx:132-137；总览 AutonomyOverview.tsx:126-131,740 | autonomy.generatedAt ← autonomy-index.ts:126-131（SQLite 事务内 now）；失败态回退 store.ts:82-91 receivedAt | 真实接通 | 当前证据显示「上次同步 12:01」；fetch 失败保留上次快照并标 stale。 | — |
 | S3 | 搜索开关按钮「查找」、聚焦输入、收起 | Panel.tsx:37-42,60,82-83,139-143,175 | 无 | 纯前端 | 仅切换 showSearch 并聚焦 .dsh-memory-search-input。 | — |
-| S4 | 设置入口按钮 → 宿主插件设置卡/全局设置节；失败提示 | Panel.tsx:62-63,116-121,144-150,170-171；settings-host.ts:45-58；client/index.ts:102-106 | 宿主 pluginNavigation.openItem(NS) 或 settingsNavigation.open({section}) | 真实接通 | 真实调用宿主 UI 服务：优先 slot settings.plugin.item(key=NS)，否则 section dsh-unified-agent-memory-settings；失败显示「无法打开记忆系统设置…」。 | — |
+| S4 | 设置入口与导航回执 | Panel.tsx、settings-host.ts | 宿主插件项或已注册设置分区 | 真实接通 | 仅肯定回执才关闭面板；无回执显示已请求和手动指引，不重复打开。拒绝或异常时可回退到已注册分区。 | 未验证真实宿主最终落点。 |
 | S5 | 10s 轮询 /autonomy、请求超时中止、scopeId 变化清空搜索/状态 | store.ts:23-27,49-99,55-64；index.ts:409-423 | GET /api/dsh-unified-agent-memory/autonomy（guard GET/HEAD） | 真实接通 | 面板无手动刷新按钮；scopeId 不一致时搜索调用被拒绝。 | — |
-| S6 | 冷启动读取失败时活动/库/运行页占位文案 | AutonomyOverview.tsx:345,549,630；store.ts:86-91 | 无（仅客户端 error 标志） | 缺口 | 总览显示「原因未知（快照读取失败）」，但活动/库/运行页只写「暂不可读」，不带失败原因。 | 建议统一带上 store.error 原因，避免三页只给泛化占位。 |
+| S6 | 四页冷启动失败与上次快照 | store.ts、AutonomyOverview.tsx | GET /autonomy 的响应、请求错误与本地超时 | 明示未知 | 无快照时统一说明网络、超时、服务响应、格式或不可用等原因并提示自动重试；原因不明则明说未知，不冒充空数据。有过成功读取则保留旧快照和时间、提示可能过期。 | A3；见文末活动页首读 503。 |
 | Q1 | 搜索输入框、清空、Enter 提交、Esc 退出 | Console.tsx:93-122；search-mode.ts:20-59；Panel.tsx:264-277 | 无 | 纯前端 | draftQuery 非空即进入 search 模式；输入变化清空上一次结果。 | — |
 | Q2 | GET /search?q=…&hybrid=1、scopeId 同源校验、结果形状校验 | store.ts:258-266,341-343；index.ts:465,469,475-476；route-search.ts:14,23,34-35,66-74,110；core app/query/commands.py:48-58,213-214 | 面板固定请求混合检索，路由将 hybrid=1 转为 core search --json --hybrid，调用 hybrid_search（默认 limit=8，最多 50） | 真实接通 | HTTP 失败、ok 非 true、结果格式无效或已知 scopeId 不匹配时显示搜索错误，不当作空结果。 | — |
 | Q3 | 命中列表：doc 文件名高亮、title、N 条命中 | Console.tsx:53-89,124-145,161-209；view.ts:44-65；core search_index.py:467-475 | search.data.results[].doc/title/snippet ← core fts_search | 真实接通 | doc/title/snippet 脱敏后透传；前端按字面量高亮，不编译正则。 | — |
 | Q4 | 搜索加载/空/失败三态区分（搜索中…、没有匹配的记忆、搜索暂不可用） | Console.tsx:136-145；store.ts:226-250,299-307；view.ts:13-15 | store.runSearch 抛错与空数组分离 | 真实接通 | 空结果与请求失败显示不同文案，链路真实。 | — |
-| Q5 | 命中展开读文档：/doc、路径+正文、空文档、错误原因映射、缓存 | Console.tsx:53-88,161-209；store.ts:352-378；route-doc.ts:62-111；core app/query/commands.py:222-262；view.ts:25-31 | core show --json -- <name>；reason ∈ invalid-name/not-found/unavailable | 真实接通 | 一次只展开一条，按文件名缓存；错误原因三种不同文案；正文按纯文本渲染。 | — |
-| Q6 | 搜索参数未暴露：hybrid / asOf / limit | store.ts:241（只拼 q）；index.ts:449-457；route-search.ts:14,23,60-75；core query/commands.py:210-218 | 后端支持 --hybrid、--as-of、--limit，但 UI 不传 | 缺口 | 面板只能做默认 8 条本地 FTS；无混合检索开关、日期回溯、条数控件。 | 建议暴露对应控件，或在搜索区明示当前仅关键词本地检索。 |
+| Q5 | 搜索命中展开读正文、错误与缓存 | Console.tsx、store.ts、read.ts | index.ts 的 /doc 与范围校验 | 真实接通 | 按库范围隔离缓存。读前、读后和回包均核对范围；不一致则拒显并清旧命中，保留查询词。读取超时允许重试，失败不视为空文档。 | — |
+| Q6 | 搜索请求口径与实际命中范围 | Console.tsx、store.ts | route-search.ts → core/unified_memory/app/query/commands.py 的日期与混合检索分支 | 明示未知 | 面板明确请求 hybrid=1，未指定 asOf，条数按服务默认。发起混合检索不证明词法、向量各路都参与或命中。 | A4；日期分支优先返回当日主张，不是混合文档回溯。未开放组合开关、日期及条数控件。 |
 | O1 | 总览「现在」状态徽章与状态文案 | AutonomyOverview.tsx:116-134,901-921；route-autonomy.ts:52,139；catchup-boot.ts:165-168,170 | catchupObservation 判定心跳是否过期并输出 state（过期为 stale，否则取运行状态或 null）；路由在未配置时将 system.state 设为 unconfigured | 真实接通 | idle 显示「空闲」；状态缺失时显示未知原因。 | — |
 | O2 | 当前动作（总览「现在」+ 运行详情「当前动作」+ stale 的「上次动作」） | AutonomyOverview.tsx:646-648,721-725；route-autonomy.ts:134-135；catchup-boot.ts:155-156 | system.doing / lastDoing ← catchupObservation 仅 running 时返回 catchup，否则 null | 真实接通 | 当前 idle 时 doing=null，界面显示「当前动作未知（快照未上报）」，实际应为「空闲」；stale 且 lastDoing=null 同理。 修复后：空闲时显示「无进行中任务（空闲）」，不再把 doing=null 当作未知。 | —（已修复） |
 | O3 | 原因/说明（总览「现在」+ 运行详情「原因」+ 安静态运行原因） | AutonomyOverview.tsx:648,715-720,726；route-autonomy.ts:136；catchup-boot.ts:157 | system.reason ← catchupObservation：heartbeat_expired / catchup_failed / catchup_timeout / null；unconfigured | 真实接通 | 原为缺口。修复后：空闲显示无任务及下次到期；heartbeat_expired/catchup_failed/catchup_timeout 有中文原因；补跑明细从 /status 透传到 /autonomy。 | 已修复。原建议：null 显示「无异常/正常」，并补译三个运行原因码。 |
@@ -45,11 +45,11 @@
 | O11 | 活动事件字段（时间、类型 chip、结果文本、原因未知、原因展开） | AutonomyOverview.tsx:367-388,410-483；activity.ts:86-115；autonomy-activity.ts:19-37,43-69,110-120 | audit.action/detail/outcome 等 → project/recordedReason → assembleActivity | 真实接通 | 当前显示类型「晋升」、结果「已晋升 · memory」、原因「未记录原因（活动明细缺少说明）」；reasonState=withheld 与 unrecorded 前端未区分。 | — |
 | O12 | ActivityReason 原因展开/收起按钮 | AutonomyOverview.tsx:367-388 | 无（ResizeObserver 检测溢出） | 纯前端 | 仅当文本被裁剪才出现；当前 reason 为空不出现。 | — |
 | O13 | 「查看活动记录」按钮（总览→活动页） | AutonomyOverview.tsx:761-763；Panel.tsx:185-188 | 无 | 纯前端 | 切换 activePage 并聚焦活动页签。 | — |
-| A1 | 活动页通知条：上次快照/断档/历史截断/还有下一页文案 | AutonomyOverview.tsx:550-561；activity-page.ts:13-20,34-55；autonomy-activity.ts:3,82,96 | activityPage.gap/truncated/nextCursor；readActivity WINDOW_SIZE=500 | 真实接通 | 当前显示「历史记录已截断」「还有下一页」；「还有下一页」仅为文本，无控件（见 A4）。 | — |
+| A1 | 活动页快照与分页提示 | AutonomyOverview.tsx、store.ts | /autonomy 的活动页与读取状态 | 真实接通 | 分别提示上次快照、断档、截断及还有下一页；翻旧见 A4，断档恢复见 A5。 | — |
 | A2 | 本页活动 N 组计数 + 完整活动列表 | AutonomyOverview.tsx:467-483,532-546；activity.ts:55-84；activity-page.ts:47-54；autonomy-activity.ts:128-180 | activityPage 默认 limit=20 组；页面 count 为前端 regrouping 后长度 | 真实接通 | 当前「本页活动 20 组」，20 条条目（16 promote / 3 submit / 1 demote）。 | — |
 | A3 | 裁决记录分区（仅当前页按 kind=decide/adjudication 过滤、计数、空态） | AutonomyOverview.tsx:515-530,532-546,563；autonomy-activity.ts:13-17；activity.ts:55-84 | 后端审计 kind 由 action 映射（decide:* → decide） | 真实接通 | 当前「本页裁决 0 组 / 本页未见裁决」；只过滤当前页前 20 组，历史裁决需分页才能看到。 | — |
-| A4 | 分页加载下一页（nextCursor / limit） | AutonomyOverview.tsx:556-561；store.ts:24,49-54；autonomy.ts:120-125；types.ts:63-68；activity-page.ts:11-14,34-55 | 后端支持 /autonomy?cursor=...&limit=...（clamp 1..100，默认 20），nextCursor 为带 sha256 stamp 的不透明游标 | 真实接通 | 客户端固定请求 /autonomy 无参、无「下一页」按钮/状态，只能看第一页 20 组；生产 truncated=true 且 nextCursor 存在。 修复后：活动页提供「加载下一页」只读按钮，消费 /autonomy?cursor=；隔离真机/浏览器实测 20 组→40 组，失败保留列表并提示重试。 | —（已修复） |
-| A5 | 断档重启 restartCursor 与恢复游标 resumeCursor | activity-page.ts:18,42,50-54；autonomy.ts:120-125；types.ts:63-68；AutonomyOverview.tsx:550-561 | 后端在 gap=true 时返回 restartCursor，正常返回 resumeCursor | 缺口 | parseAutonomy 丢弃 restartCursor/resumeCursor；gap=true 只显示「活动记录存在断档」，无重试/重新同步入口。 | 建议接出重启游标并在 UI 提供重新同步动作。 |
+| A4 | 加载下一页 | AutonomyOverview.tsx 的 ActivityPager、store.ts | activity-page.ts 的 nextCursor、limit | 真实接通 | 按下一位置只读翻旧，失败保留列表可重试；范围、首屏事件或分页边界变化时丢弃旧窗并提示，不合并晚到的跨窗结果。 | — |
+| A5 | 活动断档与只读重新同步 | autonomy.ts、types.ts、ActivityPager、store.ts | activity-page.ts → restartCursor、resumeCursor | 真实接通 | 解析并保留两个位置；断档后可点「重新同步」，优先用 restartCursor，否则无游标重读首页。成功替换旧窗、保留已知截断；失败保留原窗和入口。 | A3；追新仍整页轮询，不用 resumeCursor 翻旧或增量推进。 |
 | L1 | 库页读取失败提示（stale 快照） | AutonomyOverview.tsx:344-350；store.ts:86-91 | store.autonomy.stale（上次 live 快照） | 真实接通 | stale 时显示「读取失败，以下为上次快照，数据可能已过期。」 | — |
 | L2 | 库健康：当前/上次快照标签 + 最老积压 | AutonomyOverview.tsx:146-151,248-254；route-autonomy.ts:113-114；core app/system.py:292-304,349-363；autonomy-metrics.ts:21-30 | health.backlogState / oldestBacklogHours ← core _backlog（retry + digest backlog_starts） | 明示未知 | 当前「最老积压：未知（缺少队列时间）」；backlogState=unknown。核心 _backlog 读队列时间失败或时间戳异常会返回 unknown。 | 若队列可读但时间戳异常，建议 core 透出具体原因码，而非统一 unknown。 |
 | L3 | 库健康环图/有效占比/图例（healthComposition：分段圆环、图例数量+占比+条、结论） | AutonomyOverview.tsx:189-241,243-271；route-autonomy.ts:60-69；autonomy-metrics.ts:21-31；core app/system.py:307-346,421-422 | health.effectiveFacts/isolated/disputed/dormant + comparable + metadataVerified | 真实接通 | 当前 comparable=false、total=null，环图与占比整体不渲染，退化为独立计数。core _inventory_counts 因 dormant/inventory_index 不完整返回 null；route 统一归因 not_reported；UI 说明「部分分类计数未知（快照未上报），无法计算有效占比。」 修复后：生产库环图/占比/图例恢复（有效 2161、休眠 0、隔离 0、争议 2、总计 2163）；余数显示 <0.1%，99.9% 不再误报 100%。 | —（生产已修复；不可比时仍分级降级为独立计数） |
@@ -82,7 +82,7 @@
 | R14 | 运行页 footer 快照生成 | AutonomyOverview.tsx:665；route-autonomy.ts:127；autonomy-index.ts:126-131 | observation.generatedAt ← SQLite strftime(now) | 真实接通 | 当前 12-31 12:01（本地展示）。 | — |
 | R15 | 运行页 footer 上次读到 | AutonomyOverview.tsx:666；store.ts:75,82-85 | 客户端 receivedAt（Date.now()） | 纯前端 | 客户端本地时间，不代表服务端。 | — |
 | R16 | 运行页 footer 批次 | AutonomyOverview.tsx:667；route-autonomy.ts:128；autonomy-index.ts:126-131 | observation.batchId ← lower(hex(randomblob(16))) | 真实接通 | 当前 dbf4016a61f99876db8cc4b6db17a15d，每次索引只读事务随机生成。 | — |
-| R17 | 后端已上报但当前未展示的运行/诊断字段（startedAt/finishedAt/inspectionModelCalls/coverageEvidence/sources；activity 的 resultText/attemptTimes/reasonState） | AutonomyOverview.tsx:644-670；autonomy.ts:95-108,109-119；route-autonomy.ts:82,147,156-169 | route-autonomy 输出，但客户端 parse/UI 未消费 | 缺口 | inspectionModelCalls 后端专门标 unknown=inspection_model_calls_unknown，但 REASONS 无此键且 UI 不渲染；startedAt/finishedAt 被解析却未显示。 | 建议展示运行起止/检查开始时间，或删减无效字段与未知码。 |
+| R17 | 运行详情与诊断摘要 | autonomy.ts、AutonomyOverview.tsx | route-autonomy.ts 的运行、覆盖证据及活动数据 | 真实接通 | 展示起止时间、检查模型调用次数、覆盖区间、闭环计数、未解决原因项数与观测时间、本页有效尝试时间摘要。 | A3；缺报或无法核实时显示未知及原因，不推零，不直接展示原始来源或内部原因码。 |
 | T1 | 设置卡宿主绑定/注册、加载/只读/不可用/回退态 | client/index.ts:102-106；settings-host.ts:89-97,152-167；SettingsCard.tsx:29-33,108-120；settings-scope.ts:45-47；settings-namespace.ts:56-64,85-92 | 客户端优先用 settingsScope.bind({namespace:NS})，否则适配共享表单 configForms.get(NS)。宿主按顺序尝试 settings.installSettingsSection、settings.installSection、有 fiber 时的 settings.configure({auto:false}, fiber)，最后回退到 ctx.get('installSettingsSection')。 | 真实接通 | 两种绑定均按 canWrite 判定可写性；无可用绑定或绑定失败时显示「当前宿主不支持插件设置卡」。加载中与读取失败分别提示。 | — |
 | T2 | 设置页头部「记忆系统设置」/「返回面板」 | SettingsForm.tsx:119-124,206-207 | 无 | 纯前端 | onClose 存在时显示「返回面板」。 | — |
 | T3 | catchupMode 到期补跑（select write/check） | SettingsForm.tsx:6-7,29,54-72,130-136,146-168,192-201；settings-validation.ts:20-23,46-72；utils.ts:208-211,260-261；route-settings.ts:48-58,60-70；settings-scope.ts:63-93,103-124 | cfg.catchupMode ← resolveCatchupMode(宿主配置或 UNIFIED_MEMORY_CATCHUP_MODE) | 真实接通 | 当前 check（仅检查），来源 宿主配置，已覆盖，回退值 write；切换到 write 触发二次确认「写入模式会执行生命周期写入」。 | — |
@@ -92,27 +92,38 @@
 | T7 | recallLimit 每次召回条数（1–20 整数） | SettingsForm.tsx:9,36；settings-validation.ts:25-30；utils.ts:267 | cfg.recallLimit ← toInt（默认 5） | 真实接通 | 当前 6（最多 6 条），来源 宿主配置，已覆盖，回退 5。 | — |
 | T8 | recallMaxChars 召回字符上限（200–20000 整数） | SettingsForm.tsx:9,37；settings-validation.ts:27；utils.ts:268 | cfg.recallMaxChars ← toInt（默认 1600） | 真实接通 | 当前 2200（2200 字符），来源 宿主配置，已覆盖，回退 1600。 | — |
 | T9 | recallTimeoutMs 召回超时（1000–60000 毫秒） | SettingsForm.tsx:9,38；settings-validation.ts:29；utils.ts:270 | cfg.recallTimeoutMs ← toInt（默认 8000），UI 显示 value/1000 秒 | 真实接通 | 当前 8000（8 秒），来源 自动值，未覆盖。 | — |
-| T10 | vaultPath 记忆库路径（text） | SettingsForm.tsx:10,39,205,213；settings-validation.ts:51-55；utils.ts:119-156,224-225；route-settings.ts:48-58 | cfg.vaultPath ← 宿主配置 → UNIFIED_MEMORY_VAULT → ~/.unified-memory.yaml vault → 空 | 真实接通 | 当前 $HOME/<vault>，来源显示「自动值」，未覆盖；空值时显示「未连接」警告。来源标签把核心 YAML 与内置默认混为「自动值」（见 T25）。 | — |
+| T10 | vaultPath 记忆库路径（text） | SettingsForm.tsx、settings-validation.ts | utils.ts、route-settings.ts 的实际取值分支 | 真实接通 | 路径为空时提示未连接；是否有用户覆盖与运行值来源分别判断。 | 见 T25。 |
 | T11 | agentName 提交前缀（text） | SettingsForm.tsx:10,40,147-168；settings-validation.ts:18,56-58；utils.ts:235-246；route-settings.ts:56 | cfg.agentName ← 宿主配置 / UNIFIED_MEMORY_AGENT / profile → dsh-<profile> | 真实接通 | 当前 dsh-desktop，来源 profile，未覆盖；有 AGENT_NAME 前缀校验。 | — |
 | T12 | pythonPath Python 可执行文件（text） | SettingsForm.tsx:10；settings-validation.ts:51-55；utils.ts:252-254 | cfg.pythonPath ← 宿主配置 / UNIFIED_MEMORY_PYTHON / python | 真实接通 | 当前 …Python311/python.exe，来源 宿主配置，已覆盖，回退值 python。 | — |
 | T13 | corePath Core 路径（text） | SettingsForm.tsx:10；settings-validation.ts:51-55；utils.ts:22,255-259 | cfg.corePath ← 宿主配置 / UNIFIED_MEMORY_COREPATH / DEFAULT_CORE_PATH | 真实接通 | 当前 candidates/p5-0.16.0/.../code，来源 宿主配置，已覆盖，回退值为 profile node_modules 内 core 路径。 | — |
-| T14 | 字段来源徽章与「已覆盖」标注 | SettingsForm.tsx:150-153；settings-scope.ts:49-55；route-settings.ts:48-58 | host snapshot.sources（revision 必须匹配）与 snapshot.user 覆盖状态 | 真实接通 | 宿主给出来源时显示 宿主配置/环境变量/profile/自动值；缺失或 revision 不匹配时明示「来源未知（缺少当前版本的来源记录）」。 | — |
-| T15 | 「恢复自动值」按钮与回退值显示 | SettingsForm.tsx:159-168；settings-scope.ts:57-93；SettingsCard.tsx:78-105 | host snapshot.base（去除用户键后的 resolveConfig） | 真实接通 | 已覆盖字段显示自动值；点击生成 unset 操作；无 fallback 时提示「宿主未提供自动值，暂时无法恢复」。 | — |
+| T14 | 字段来源徽章与「已覆盖」标注 | SettingsForm.tsx、settings-fields.ts | 宿主快照与 /settings 同版来源 | 真实接通 | 区分宿主配置、环境变量、profile 及 T25 的取值分支；兼容旧「自动值」。无同版记录时明确来源未知。 | — |
+| T15 | 恢复自动值与回退预览 | SettingsForm.tsx、settings-scope.ts | 宿主用户层、运行层与基础值 | 真实接通 | 恢复只生成待撤草稿；运行层未核实时保留宿主值，隐藏不可靠预览并禁用恢复。 | 确认条件见 T20。 |
 | T16 | 环境分组覆盖摘要（N 项已覆盖 / 覆盖情况未知） | SettingsForm.tsx:183-188；settings-scope.ts:57-61 | fields[].overridden | 真实接通 | 当前 2 项已覆盖（pythonPath/corePath）；存在 overridden=null 时明示「覆盖情况未知（宿主未完整上报）」。 | — |
 | T17 | 当前有效配置摘要（补跑×召回） | SettingsForm.tsx:133-136,209-211 | 无（由 fields 值派生） | 纯前端 | 当前「补跑仅检查 · 召回每个合格轮次」。 | — |
 | T18 | 未保存提示、保存按钮禁用、保存/确认保存/保存中文案 | SettingsForm.tsx:212,229-234；SettingsCard.tsx:38-39,52-56,89 | 无（dirty/saving/confirmWrite） | 纯前端 | 仅保存改动项；写入确认状态纯客户端。 | — |
 | T19 | 校验与内联错误（范围/绝对路径/前缀/选项/布尔；错误分组自动展开） | settings-validation.ts:46-72；SettingsForm.tsx:44-46,137-142,157,178,192-194；settings-scope.ts:83-88；settings-namespace.ts:94-106 | 共享 validateSetting（前后端同一规则） | 真实接通 | 宿主 validate 与客户端校验使用同一模块；错误分组 details 自动 open。 | — |
-| T20 | 保存写入（set/unset/mutate；revision 冲突；single-only；成功/失败提示） | SettingsCard.tsx:78-106；settings-scope.ts:95-124；settings.ts:6-7；settings-namespace.ts:56-92 | 宿主 settingsScope.set/unset/mutate；conflict 由 revision 校验 | 真实接通 | 多字段改动需 scope.mutate，缺失时提示一次只改一项；保存后校验 user 层值与 revision 前进才报 saved。 | — |
-| T21 | 冲突提示与「刷新并核对」 | SettingsCard.tsx:13,33-37,58,63-76 | 宿主 snapshot.revision | 真实接通 | 刷新后重算草稿并保留无效项；冲突时只读并显示「设置已在其他位置更新…」。 | — |
+| T20 | 显式保存与撤项回读 | SettingsCard.tsx、settings-scope.ts | 宿主单项设置、撤项或原子批量写入 | 真实接通 | 不拆写批量请求。撤项须回读就绪、修订号有效且前进、用户层确已无覆盖；同值不等于撤项。任一撤项未确认则保留草稿，不报整批成功。 | 未验证宿主落盘和重载。 |
+| T21 | 冲突核对与运行值重读 | SettingsCard.tsx、SettingsForm.tsx、settings-host.ts | 宿主当前快照与兼容分支 /settings | 真实接通 | 按当前宿主快照核对草稿不代表重新取数；运行值可单独只读重取，均不自动重放写入。 | — |
 | T22 | 取消 / 返回面板按钮 | SettingsForm.tsx:119-124,222-228 | 无 | 纯前端 | onClose 回调由宿主提供与否决定显示。 | — |
 | T23 | 11 项设置字段说明 HINTS | SettingsForm.tsx:13-25 | 无 | 纯前端 | 静态说明文案。 | — |
 | T24 | 设置分组折叠与摘要（含「召回已关闭，保留原值」） | SettingsForm.tsx:172-202 | 无（由 fields/draft 派生） | 纯前端 | 所有非 common 分组均为 details 折叠；摘要由当前/草稿值计算。 | — |
-| T25 | 设置来源归因：核心 YAML 文件 vs 内置默认都标为「自动值」 | route-settings.ts:48-58；utils.ts:119-156,224-225；SettingsForm.tsx:150-153 | sourceOf 只检查 config/env/profile，无法区分 core YAML 与硬编码默认 | 缺口 | 当前 vaultPath 来自 ~/.unified-memory.yaml 的 vault:，界面显示「自动值」，用户无法知道覆盖来源文件。 | 建议增加「核心配置文件」来源或显示 configPath。 |
+| T25 | 核心配置文件与内置默认的来源归因 | SettingsForm.tsx、settings-fields.ts | utils.ts 的 readVaultSource、createSourcedConfigResolver → route-settings.ts | 真实接通 | 随取值分支记录来源，不按相同值猜测。区分「核心配置文件」「内置默认」；无文件或无对应项为「未命中」，无法可靠读取为「不可判别」。 | A5；缺少同版来源记录另报「来源未知」，不输出文件位置。 |
 
 
 ## 修复后说明
 
-- 本表修复后分类以当前源码与生产实测为准；修复前数字保留在上表用于对照。
+- 下列生产处置和执行模式来自原审计，不是本轮重新部署或核验的结果。
 - 生产库 5 个旧版未映射遗忘归档（29 条带锚点事实）已备份至 `$HOME\.unified-memory\backups\legacy-forget-isolation-20261231-120753` 并隔离到 `50-Agent-Context\记忆遗忘区\legacy-unmapped-20261231\`，未删除、未伪造回执，回滚见该目录 MANIFEST/README。
 - 生产仍为 `catchupMode=check`（授权边界）：巡检/召回记录/裁决/隔离复审/向量补齐/通用重试等写入链未在生产执行；隔离宿主已实测 write 模式可运行，切换生产需主人批准。
-- 只剩 5 个缺口仍未关闭；没有把未验证项写成已通过。
+- 仍待核验：宿主导航和关闭回调的最终落点、设置实际落盘和重载、生产检索各路参与度、线上断档与跨库竞争。未增加治理按钮、改写执行模式或扩大检索范围。
+
+## DEEP 本地截图（2026-12-31）
+
+**模拟宿主，不是生产截图。** 使用 `directions-mock/panel-harness` 的 Chromium、`host.jsx`、浅色主题及浏览器内请求拦截，加载 D4 构建的 `lib/client-ui.js`。视口宽 380 CSS px、DPR 1，固定模拟时间为 2026-12-28 16:30:05（UTC+8）。只在本次运行中调整场景和等待条件，未给组件加样式或替换界面文字。
+
+| 正常响应 · 总览 | 冷启动失败 · 活动 | 有响应但字段未知 · 库 |
+|---|---|---|
+| ![正常总览，检查通过，有效记忆 97%，反馈覆盖率 82%](images/panel-optimization/deep-rich-overview-light-380.png) | ![活动首读返回 503，提示服务响应异常及自动重试](images/panel-optimization/deep-cold-activity-light-380.png) | ![库页库存口径未核验，注入次数未知，原因是等待宿主回执](images/panel-optimization/deep-sparse-library-light-380.png) |
+| `autonomy`：检查通过，展示最近变化。 | 新页面首次 GET /autonomy 返回 HTTP 503；没有旧快照，不显示空活动列表。 | `sparseAutonomy`：请求成功，发起 3 次；缺失回执的注入、采纳等指标标未知而非 0。 |
+
+正常与稀疏样例通过原截图检查。故障注入触发预期的 503 控制台错误和原脚本的 `activity data` 检查（要求正常活动列表）。按冷启条件另验单次 503、原因和自动重试文案、未出现正常列表，复截图与原图逐字节一致。未据此推断服务随后恢复。

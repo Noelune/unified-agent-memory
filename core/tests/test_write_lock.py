@@ -310,7 +310,7 @@ class StaleLockRecoveryTest(unittest.TestCase):
 
     def test_corrupt_lock_is_recovered_only_when_stale(self):
         lock_path = self.vault / lock_mod.LOCK_FILE
-        for content in (b"", b"pid=invalid\n"):
+        for content in (b"", b"pid=invalid\n", b"pid=0\n", b"pid=-1\n", b"pid=99999999999999999999\n"):
             with self.subTest(content=content):
                 lock_path.write_bytes(content)
                 with self.assertRaises(TimeoutError):
@@ -322,6 +322,17 @@ class StaleLockRecoveryTest(unittest.TestCase):
                 with file_lock(self.vault, timeout_s=1):
                     self.assertNotEqual(lock_path.read_bytes(), content)
                 self.assertFalse(lock_path.exists())
+
+    def test_old_live_owner_is_not_a_corrupt_lock(self):
+        lock_path = self.vault / lock_mod.LOCK_FILE
+        original = f"pid={os.getpid()}\n".encode()
+        lock_path.write_bytes(original)
+        stale = time.time() - 601
+        os.utime(lock_path, (stale, stale))
+        with self.assertRaises(TimeoutError):
+            with file_lock(self.vault, timeout_s=0):
+                self.fail("live owner was displaced")
+        self.assertEqual(lock_path.read_bytes(), original)
 
     def test_guard_timeout_and_release_on_process_termination(self):
         context = multiprocessing.get_context("spawn")

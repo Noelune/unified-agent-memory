@@ -22,6 +22,45 @@ const env = {
 } as Record<string, string | undefined>
 
 describe('settings route model', () => {
+  it('attributes equal values to the winning branch, independently of override presence', () => {
+    const home = mkdtempSync(join(tmpdir(), 'settings-source-'))
+    const file = join(home, 'chosen.yaml')
+    try {
+      writeFileSync(file, 'vault: /same')
+      const options = { env: { UNIFIED_MEMORY_CONFIG: file, UNIFIED_MEMORY_VAULT: '' } }
+      const payload = buildSettingsPayload({ vaultPath: '', recall: 'bad', recallLimit: 5 }, options)
+      const field = (key: string) => payload.fields.find(item => item.key === key)
+      expect(field('vaultPath')).toMatchObject({ value: '/same', source: '核心配置文件', overridden: true })
+      expect(field('recall')).toMatchObject({ value: 'auto', source: '内置默认', overridden: true })
+      expect(field('recallLimit')).toMatchObject({ value: 5, source: '宿主配置' })
+      expect(field('recallInstructions')).toMatchObject({ value: true, source: '内置默认' })
+      expect(JSON.stringify(payload)).not.toContain(file)
+      options.env.UNIFIED_MEMORY_VAULT = '/same'
+      expect(buildSettingsPayload({}, options).fields.find(item => item.key === 'vaultPath')?.source).toBe('环境变量')
+      expect(buildSettingsPayload({ vaultPath: '/same' }, options).fields.find(item => item.key === 'vaultPath')?.source).toBe('宿主配置')
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('distinguishes an absent vault from an unreadable default file without exposing its location', () => {
+    const home = mkdtempSync(join(tmpdir(), 'settings-default-'))
+    const file = join(home, '.unified-memory.yaml')
+    const vault = () => buildSettingsPayload({}, { env: { HOME: home, USERPROFILE: home } }).fields.find(item => item.key === 'vaultPath')
+    try {
+      expect(vault()).toMatchObject({ value: '', source: '未命中', overridden: false })
+      writeFileSync(file, 'other: value')
+      expect(vault()?.source).toBe('未命中')
+      writeFileSync(file, 'not a mapping')
+      expect(vault()?.source).toBe('不可判别')
+      writeFileSync(file, Buffer.from([0xff]))
+      expect(vault()).toMatchObject({ value: '', source: '不可判别' })
+      expect(JSON.stringify(vault())).not.toContain(home)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
   it('returns effective values with source and fallback metadata', () => {
     const payload = buildSettingsPayload(
       { vaultPath: 'C:/configured-vault', recallLimit: 8 },

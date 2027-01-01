@@ -91,7 +91,7 @@ const repairRoutes = new Map([
   ['conflicts-stale', 'adjudicate'], ['fact-drift', 'verify-drift'], ['drift', 'verify-drift'],
 ])
 const verdicts = new Map([
-  ['manual', '待人工'], ['restricted', '受限'], ['reviewed', '已复核'], ['pending', '待核'],
+  ['manual', '保留原状'], ['restricted', '受限'], ['reviewed', '已复核'], ['pending', '待核'],
   ['failed', '处置失败'], ['not-reproduced', '未复现'], ['blocked', '受限'], ['frozen', '已冻结'],
 ])
 

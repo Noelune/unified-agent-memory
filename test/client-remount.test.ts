@@ -65,7 +65,7 @@ it('uses only the null mock until a real snapshot is available, then revalidates
   await setImmediate()
   expect(render()).toMatchObject({
     source: 'mock', phase: 'error', stale: false, receivedAt: null, data: createAutonomyMock(),
-    error: { code: 'autonomy-unavailable' },
+    error: { code: 'autonomy-http', retryable: true },
   })
   expect(request).toHaveBeenCalledTimes(1)
   unmount()
@@ -78,7 +78,10 @@ it('uses only the null mock until a real snapshot is available, then revalidates
 
   expect(render().data).toBe(last.data)
   await setImmediate()
-  expect(render()).toMatchObject({ data: snapshot, receivedAt: last.receivedAt, stale: true })
+  expect(render()).toMatchObject({
+    source: 'live', phase: 'error', data: snapshot, receivedAt: last.receivedAt, stale: true,
+    error: { code: 'autonomy-network', retryable: true },
+  })
   unmount()
 
   render()

@@ -150,13 +150,23 @@ class RecallWindowTest(unittest.TestCase):
             proposal = pipeline.hybrid_search(self.vault, 'violet', automatic=True)['proposal']
             self.assertTrue(proposal['observed'])
             self.assertTrue(proposal['items'])
-            pipeline.recheck_recall(self.vault, json.dumps(proposal))
+            rendered = pipeline.recheck_recall(self.vault, json.dumps(proposal))
+            self.assertIn('violet meadow', rendered)
         result = readonly.index_snapshot(self.vault)['recall_window']
         self.assertEqual((result['initiated'], result['injected'], result['degraded']), (1, None, True))
         rows = [row for row in audit.audit_rows(self.vault) if row['action'].startswith('recall:')]
         self.assertNotIn('violet', json.dumps(rows))
         self.assertIn('lexical_only', [row['detail'] for row in rows])
         self.assertIn('recall:admitted', [row['action'] for row in rows])
+        self.assertNotIn('recall:confirmed', [row['action'] for row in rows])
+        self.assertTrue(audit.record_host_receipt(self.vault, trace, 'offered'))
+        feedback = {'adopted': True, 'injectedSources': ['canonical']}
+        with patch.dict(os.environ, {'UNIFIED_MEMORY_RECALL_FEEDBACK': json.dumps(feedback)}):
+            self.assertTrue(audit.record_host_receipt(self.vault, trace, 'confirmed'))
+        actions = [row['action'] for row in audit.audit_rows(self.vault)]
+        self.assertEqual(actions.count('recall:confirmed'), 1)
+        self.assertEqual(actions.count('recall:adopted'), 1)
+        self.assertTrue(audit.audit_verify(self.vault)[0])
         self.assertFalse(audit.record_recall(self.vault, {**trace, 'scopeId': 'other'}, 'confirmed'))
         self.assertFalse(audit.record_recall(self.vault, {**trace, 'extra': 'text'}, 'initiated'))
         self.assertFalse(audit.record_recall(self.vault, trace, 'degraded', 'arbitrary text'))

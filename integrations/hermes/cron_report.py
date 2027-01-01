@@ -112,7 +112,7 @@ def system_issues(data: dict) -> list[str]:
     for key in data.get("pending_daily_unreadable") or []:
         issues.append(f"daily 读取失败，保留待重试：{key}")
     for key in data.get("pending_daily_missing") or []:
-        issues.append(f"pending daily 文件不存在，条目保留待人工确认：{key}")
+        issues.append(f"pending daily 文件不存在，保留条目，下轮自动复查：{key}")
     for key in data.get("pending_daily_ambiguous") or []:
         issues.append(f"pending daily 与同名文件指纹不符，未替代读取：{key}")
     for name in _names(data.get("archive_failed_sources")):
@@ -141,7 +141,7 @@ def run_cron(steps: CronSteps) -> tuple[int, list[str]]:
         if data and data.get("state_error"):
             lines.append(
                 f"state 预检失败：{sanitize(data['state_error'], 80)}；"
-                "state 文件未改动，未执行 digest/晋升，需人工修复后重跑"
+                "state 文件未改动，未执行 digest/晋升，下轮自动复检"
             )
         if parse_error:
             lines.append(parse_error)
@@ -191,7 +191,7 @@ def run_cron(steps: CronSteps) -> tuple[int, list[str]]:
     lines.append(f"🌙 梦境记忆晋升报告 {_dt.datetime.now().strftime('%Y-%m-%d %H:%M')}")
     if conflicts:
         notes = sorted({Path(str(cf.get("target_rel", "")).replace("\\", "/")).name for cf in conflicts})
-        lines.append(f"⚠️ 需你裁决的事实冲突：{len(conflicts)} 条（所在：{'、'.join(notes)}；详见 事实冲突待裁决.md）")
+        lines.append(f"⚠️ 保留原值待复核的事实冲突：{len(conflicts)} 条（所在：{'、'.join(notes)}；详见 事实冲突待裁决.md）")
     if added or new_cand:
         lines.append(f"✅ 本次处理候选 {new_cand} 条，新增 {added} 条 → {data.get('changed_count', 0)} 篇笔记；"
                      f"归档提交 {data.get('submissions_archived', 0)} 个")
@@ -201,7 +201,7 @@ def run_cron(steps: CronSteps) -> tuple[int, list[str]]:
     if pending:
         lines.append(f"⏳ 待重试/延后的 daily 来源 {len(pending)} 个（自动重试，非待裁决）")
     if issues:
-        lines.append("🛠 系统问题（自动重试或需运维处理，不是待裁决项）：")
+        lines.append("🛠 系统问题（自动重试或保留现场，不是待裁决项）：")
         lines.extend(f"   - {issue}" for issue in issues)
     if pulled:
         lines.append(f"📥 OpenClaw outbox：拉取 {len(pulled)} 个文件，远端归档 {ack.get('archived', 0)} 个")

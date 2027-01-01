@@ -574,7 +574,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           sendJson(res, 400, { ok: false, error: 'missing name' })
           return
         }
-        sendJson(res, 200, await handleDoc(cfg, name))
+        const expected = queryParam(req.url, 'scopeId')
+        const scope = snapshotScope(cfg)
+        const result = expected === panelScope(cfg) ? await handleDoc({ ...cfg }, name) : null
+        const scopeId = panelScope(cfg)
+        sendJson(res, 200, result && scope === snapshotScope(cfg) && expected === scopeId
+          ? { ...result, scopeId }
+          : { ok: false, scopeId, body: null, path: null, reason: 'scope_changed', untrusted: true })
       })()
     },
   })

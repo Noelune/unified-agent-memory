@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useEffect } from '../src/deps.ts'
 import { MemoryPanel, MemoryTrigger } from '../src/client/Panel.tsx'
-import { AUTONOMY_URL, current, currentPanelState, POLL_INTERVAL_MS, runSearch, setOpen, updateSearch } from '../src/client/store.ts'
+import { AUTONOMY_URL, current, currentPanelState, loadActivityPage, loadDoc, POLL_INTERVAL_MS, runSearch, setOpen, updateSearch } from '../src/client/store.ts'
 import { createAutonomyMock } from '../src/client/types.ts'
 
 vi.mock('../src/deps.ts', async (importOriginal) => ({
@@ -43,6 +43,33 @@ describe('panel autonomy polling', () => {
     vi.unstubAllGlobals()
   })
 
+  it('reads restart and positionless activity pages without changing the polling snapshot', async () => {
+    const before = current()
+    request.mockImplementation(async () => Response.json({ ok: true, activity: [] }))
+    await loadActivityPage('position/1')
+    await loadActivityPage()
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      [AUTONOMY_URL + '?cursor=position%2F1', 'GET'], [AUTONOMY_URL, 'GET'],
+    ])
+    expect(current()).toBe(before)
+  })
+
+  it('classifies read failures without exposing response details and automatically recovers', async () => {
+    request.mockRejectedValueOnce(new Error('internal detail'))
+      .mockResolvedValueOnce(new Response('', { status: 503 }))
+      .mockResolvedValueOnce(new Response('broken'))
+      .mockResolvedValueOnce(Response.json({ activity: 42 }))
+      .mockResolvedValueOnce(Response.json({ ok: false }))
+    setOpen(true)
+    mount(MemoryPanel)
+    await vi.advanceTimersByTimeAsync(0)
+    for (const code of ['autonomy-network', 'autonomy-http', 'autonomy-invalid', 'autonomy-invalid', 'autonomy-unavailable']) {
+      expect(current().error).toMatchObject({ code, message: '自治快照暂不可读', retryable: true })
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+    }
+    expect(current()).toMatchObject({ phase: 'success', error: null, stale: false })
+  })
+
   it('keeps the sidebar passive and shares one loop until the last open panel unmounts', async () => {
     mount(() => MemoryTrigger({ wide: true }))
     mount(() => MemoryTrigger({ wide: false }))
@@ -65,22 +92,30 @@ describe('panel autonomy polling', () => {
 
   it('drops cached readings and late search hits when the new scope has no usable snapshot', async () => {
     const pending = Promise.withResolvers<Response>()
+    const pendingDoc = Promise.withResolvers<Response>()
     request.mockResolvedValueOnce(Response.json({ ...snapshot, ok: true, scopeId: 'first' }))
       .mockReturnValueOnce(pending.promise)
+      .mockReturnValueOnce(pendingDoc.promise)
       .mockResolvedValueOnce(Response.json({ ok: false, scopeId: 'second' }))
     setOpen(true)
     mount(MemoryPanel)
     await vi.advanceTimersByTimeAsync(0)
     expect(current().data.batchId).toBe('new')
     updateSearch({ type: 'input', value: 'note' })
+    await vi.advanceTimersByTimeAsync(1)
     const oldSearch = runSearch('note')
-    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+    const oldDoc = loadDoc('a.md', 'first')
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS - 1)
     expect(current().phase).toBe('error')
     expect(current().data.batchId).toBeNull()
     expect(currentPanelState().search.draftQuery).toBe('')
     pending.resolve(Response.json({ ok: true, scopeId: 'first', results: [{ doc: 'a.md', title: 'a', snippet: '' }] }))
+    pendingDoc.resolve(Response.json({ ok: true, scopeId: 'first', body: 'old', path: 'a.md' }))
     await expect(oldSearch).rejects.toThrow()
-    expect(request).toHaveBeenCalledTimes(3)
+    const rejected = { ok: false, reason: 'scope_changed', body: null, path: null }
+    expect(await oldDoc).toEqual(rejected)
+    expect(await loadDoc('a.md', 'first')).toEqual(rejected)
+    expect(request).toHaveBeenCalledTimes(4)
   })
 
   it('aborts a pending poll and ignores its late response after reopening', async () => {
@@ -143,6 +178,7 @@ describe('panel autonomy polling', () => {
     mount(MemoryPanel)
     await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
     expect(current().phase).toBe('error')
+    expect(current().error?.code).toBe('autonomy-timeout')
     expect(request).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
     expect(current().phase).toBe('success')

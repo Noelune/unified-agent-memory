@@ -1,4 +1,4 @@
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, openSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -33,6 +33,8 @@ function plant(path: string, ageDays = 0, content = 'x'): void {
   writeFileSync(path, content)
   const t = new Date(Date.now() - ageDays * 24 * 60 * 60 * 1000)
   utimesSync(path, t, t)
+  const descriptor = openSync(path, 'r+')
+  try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
 }
 
 function bakName(base: string, stamp: string): string {

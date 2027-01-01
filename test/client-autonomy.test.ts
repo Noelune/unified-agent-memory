@@ -2,6 +2,7 @@ import { Children, isValidElement, type ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { useState } from '../src/deps.ts'
 import { activityFeed } from '../src/client/activity.ts'
+import { ReadTimeout } from '../src/client/read.ts'
 import { parseAutonomy } from '../src/client/autonomy.ts'
 import { ActivityPage, AutonomyOverview, LibraryPage, RuntimePage, syncLabel } from '../src/client/AutonomyOverview.tsx'
 import { createAutonomyMock, createPanelState, type AutonomyRead, type AutonomySnapshot } from '../src/client/types.ts'
@@ -403,12 +404,16 @@ function renderText(nodes: ReactNode[], buttons: Button[] = [], limitPreviewButt
     tags.push(String(node.type))
     if (node.type === 'button') {
       buttons.push(node.props)
-      expect(node.props['aria-expanded']).toEqual(expect.any(Boolean))
-      if (node.props.className === 'dsh-memory-reason-toggle') {
-        expect(['展开理由', '收起理由']).toContain(node.props['aria-label'])
+      if (node.props.className === 'dsh-memory-page-link dsh-memory-load-older') {
+        expect(['加载下一页', '重新同步', '加载中…']).toContain(node.props.children)
       } else {
-        expect(node.props.className).toBe('dsh-memory-expand')
-        expect(['展开本页', '收起']).toContain(node.props.children)
+        expect(node.props['aria-expanded']).toEqual(expect.any(Boolean))
+        if (node.props.className === 'dsh-memory-reason-toggle') {
+          expect(['展开理由', '收起理由']).toContain(node.props['aria-label'])
+        } else {
+          expect(node.props.className).toBe('dsh-memory-expand')
+          expect(['展开本页', '收起']).toContain(node.props.children)
+        }
       }
     } else expect(node.props.onClick).toBeUndefined()
     expect(node.props.dangerouslySetInnerHTML).toBeUndefined()
@@ -437,6 +442,141 @@ function fullPanel(read: AutonomyRead, buttons: Button[] = []) {
 function live(data: AutonomySnapshot): AutonomyRead {
   return { phase: 'success', source: 'live', stale: false, data, error: null, requestedAt: 1, receivedAt: 2 }
 }
+
+describe('activity window and snapshot diagnostics', () => {
+  const first = (object: string, cursor: string | null, scopeId = 'first') => parseAutonomy({
+    scopeId, activity: [{ ...snapshot.activity[0], id: object, object }],
+    activityPage: { gap: false, truncated: false, nextCursor: cursor, resumeCursor: 'newer' },
+  })
+
+  function pager() {
+    const load = vi.fn<(cursor?: string, signal?: AbortSignal) => Promise<AutonomySnapshot>>()
+    let state: unknown
+    function render(data: AutonomySnapshot) {
+      vi.mocked(useState).mockImplementationOnce((initial: unknown) => {
+        state ??= initial
+        return [state, (next: unknown) => { state = typeof next === 'function' ? next(state) : next }]
+      })
+      const buttons: Button[] = []
+      const text = renderText([ActivityPage({ read: live(data), onLoadOlder: load })], buttons)
+      const link = buttons.find(button => button.className === 'dsh-memory-page-link dsh-memory-load-older')
+      return { text, click: () => link!.onClick!() }
+    }
+    return { load, render }
+  }
+
+  it('resyncs a gap from its restart position and replaces the window without losing truncation', async () => {
+    const { load, render } = pager()
+    const head = first('旧首屏', 'older')
+    const gap = parseAutonomy({ scopeId: 'first', activity: null,
+      activityPage: { gap: true, restartCursor: 'restart', truncated: true, nextCursor: 'invalid' } })
+    expect(head.activityPage?.resumeCursor).toBe('newer')
+    expect(gap.activityPage?.restartCursor).toBe('restart')
+    load.mockResolvedValueOnce(first('旧末页', 'lost')).mockResolvedValueOnce(gap)
+      .mockResolvedValueOnce(first('新首屏', 'next')).mockResolvedValueOnce(first('新末页', null))
+    await render(head).click()
+    await render(head).click()
+    const broken = render(head)
+    expect(broken.text).toMatch(/断档.*截断.*重新同步/)
+    expect(broken.text).toContain('旧末页')
+    await broken.click()
+    const fresh = render(head)
+    expect(fresh.text).toMatch(/截断.*加载下一页.*新首屏/)
+    expect(fresh.text).not.toMatch(/旧首屏|旧末页|断档/)
+    await fresh.click()
+    expect(render(head).text).toContain('新末页')
+    expect(load.mock.calls.map(([cursor]) => cursor)).toEqual(['older', 'lost', 'restart', 'next'])
+  })
+
+  it('re-enables the same page after a read timeout', async () => {
+    const { load, render } = pager()
+    const head = first('首屏', 'older')
+    load.mockRejectedValueOnce(new ReadTimeout()).mockResolvedValueOnce(first('翻页成功', null))
+    await render(head).click()
+    const failed = render(head)
+    expect(failed.text).toContain('加载下一页超时，请重试')
+    expect(load).toHaveBeenCalledOnce()
+    await failed.click()
+    expect(render(head).text).toContain('翻页成功')
+    expect(load.mock.calls.map(([cursor]) => cursor)).toEqual(['older', 'older'])
+  })
+
+  it('retains truncation from an older page and rejects an unexpected response scope', async () => {
+    const { load, render } = pager()
+    const head = first('当前首屏', 'older')
+    const partial = first('较早记录', 'more')
+    load.mockResolvedValueOnce({ ...partial, activityPage: { ...partial.activityPage!, truncated: true } })
+      .mockResolvedValueOnce(first('别库记录', null, 'second'))
+    await render(head).click()
+    const older = render(head)
+    expect(older.text).toMatch(/截断.*较早记录/)
+    await older.click()
+    const content = render(head).text
+    expect(content).toContain('重新加载')
+    expect(content).not.toMatch(/较早记录|别库记录/)
+  })
+
+  it('offers a positionless read on the first gap, retaining it on failure', async () => {
+    const { load, render } = pager()
+    const gap = parseAutonomy({ scopeId: 'first', activity: null, activityPage: { gap: true, resumeCursor: 'newer' } })
+    load.mockRejectedValueOnce(new Error('internal detail')).mockResolvedValueOnce(first('重读首屏', null))
+    await render(gap).click()
+    expect(render(gap).text).toContain('重新同步失败')
+    await render(gap).click()
+    expect(render(gap).text).toContain('重读首屏')
+    expect(load.mock.calls.map(([cursor]) => cursor)).toEqual([undefined, undefined])
+  })
+
+  it.each(['cursor', 'scope', 'events'])('drops old and late pages only on a changed %s boundary', async change => {
+    const { load, render } = pager()
+    const late = Promise.withResolvers<AutonomySnapshot>()
+    const head = first('原页', 'older')
+    load.mockResolvedValueOnce(first('翻到旧页', 'more')).mockReturnValueOnce(late.promise)
+    await render(head).click()
+    const refreshed = render({ ...head, generatedAt: '2026-12-31T00:00:00Z' })
+    expect(refreshed.text).toContain('翻到旧页')
+    refreshed.click()
+    const changed = first(change === 'events' ? '新页' : '原页', change === 'cursor' ? 'moved' : 'older',
+      change === 'scope' ? 'second' : 'first')
+    expect(render(changed).text).toContain('重新加载')
+    late.resolve(first('迟到页', null))
+    await late.promise
+    const current = render(changed).text
+    expect(current).not.toMatch(/翻到旧页|迟到页|加载中/)
+    expect(current).toContain('加载下一页')
+  })
+
+  it('shows only reported diagnostic fields and summarizes valid attempt times', () => {
+    const startedAt = '2026-12-20T02:00:00Z', finishedAt = '2026-12-20T02:10:00Z'
+    const data = parseAutonomy({ system: { startedAt, finishedAt, inspectionModelCalls: null,
+      coverageEvidence: { complete: false, from: startedAt, to: finishedAt, closed: 1, expected: 3,
+        observedAt: finishedAt, unresolved: ['partial_scope'], source: 'internal-origin' } },
+      unknown: { 'system.inspectionModelCalls': 'inspection_model_calls_unknown' },
+      activity: [{ attemptTimes: [finishedAt, 'bad-time', startedAt] }], sources: { internal: 'internal-origin' } })
+    const content = page(live(data), RuntimePage)
+    expect(content).toContain(`开始时间 ${timeLabel(startedAt)} 结束时间 ${timeLabel(finishedAt)}`)
+    expect(content).toContain('检查模型调用次数 未知（巡检模型调用数未上报）')
+    expect(content).toContain('部分 · 已闭环 1/3 个来源版本')
+    expect(content).toContain(`未解决原因 1 项 · 观测时间 ${timeLabel(finishedAt)}`)
+    expect(content).toContain(`本页尝试时间 已上报 2 次 · ${timeLabel(startedAt)} 至 ${timeLabel(finishedAt)}`)
+    expect(content).not.toMatch(/internal-origin|bad-time|partial_scope/)
+    expect(page(live(createAutonomyMock()), RuntimePage)).toMatch(/开始时间 未知.*结束时间 未知.*检查模型调用次数 未知.*覆盖证据 未知.*本页尝试时间 未知/)
+  })
+
+  it.each([['autonomy-timeout', '读取超时'], ['autonomy-network', '网络连接失败'], ['autonomy-invalid', '快照格式无效'],
+    ['autonomy-http', '服务响应异常'], ['unrecognized', '原因未知']])('handles %s safely across all four pages', (code, reason) => {
+    const error = { code, message: 'internal detail', retryable: true }
+    for (const component of [AutonomyOverview, ActivityPage, LibraryPage, RuntimePage]) {
+      const cold = page({ ...createPanelState().autonomy, phase: 'error', error }, component)
+      expect(cold).toContain(reason)
+      expect(cold).toContain('将自动重试')
+      expect(cold).not.toMatch(/internal detail|本页未见|占位数据|暂无活动|0 组/)
+      const stale = page({ ...live(snapshot), phase: 'error', stale: true, error }, component)
+      expect(stale).toMatch(/上次.*快照/)
+      expect(stale).toContain(timeLabel(snapshot.generatedAt).slice(-5))
+    }
+  })
+})
 
 describe('autonomous activity groups', () => {
   const entry = { ...snapshot.activity[0], batchId: 'operation-1', scopeId: 'vault', operationId: 'operation', objectId: 'note' }
@@ -778,7 +918,7 @@ describe('read-only autonomy overview', () => {
     expect(overview({ ...missing, stale: true })).toContain('关键结论 上次检查结论未知')
     expect(overview({ ...createPanelState().autonomy, phase: 'error',
       error: { code: 'unavailable', message: '不可读', retryable: true },
-    })).toContain('关键结论 上次检查结论未知')
+    })).toContain('将自动重试')
   })
 
   it('R23 keeps missing, partial and expired reconciliation distinct from a measured empty period', () => {
@@ -896,13 +1036,11 @@ describe('read-only autonomy overview', () => {
     const fallback = fullPanel({
       ...initial, phase: 'error', error: { code: 'unavailable', message: '暂不可读', retryable: true },
     })
-    expect(fallback).toContain('占位数据')
+    expect(fallback.match(/将自动重试/g)).toHaveLength(4)
     expect(fallback).toContain('原因未知（快照读取失败）')
-    expect(fallback).toContain('当前动作未知（快照读取失败）')
-    expect(fallback).toContain('反馈覆盖率 未知（快照读取失败）')
+    expect(fallback).not.toMatch(/占位数据|当前动作|反馈覆盖率|本页未见/)
     expect(fallback).not.toMatch(/未知(?!（[^（）]+）)/)
     expect(fallback).toContain('活动记录暂不可读')
-    expect(fallback).toContain('裁决记录未知')
     expect(fallback).toContain('库快照暂不可读')
     expect(fallback).toContain('运行快照暂不可读')
     expect(fallback).not.toMatch(/0|未记录异常|未记录变化|已恢复|未见降级信号/)

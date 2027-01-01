@@ -13,7 +13,8 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { NUMBER_LIMITS } from './settings-validation.ts'
-import type { NumberLimits } from './settings-validation.ts'
+import type { SettingSource } from './settings-fields.ts'
+import type { NumberLimits, SettingsKey } from './settings-validation.ts'
 import type { PluginConfig, CoreResult, RecallMode } from './types.ts'
 
 // ── Paths and constants ──────────────────────────────────────────────
@@ -78,18 +79,18 @@ function isNoteName(doc: string): boolean {
  * actually appear in config files and env vars, and treat anything else as
  * "unset" rather than guessing.
  */
-function toBool(value: unknown, fallback: boolean): boolean {
-  if (value === undefined || value === null) return fallback
+function toBool(value: unknown): boolean | undefined {
+  if (value === undefined || value === null) return undefined
   if (typeof value === 'boolean') return value
   if (typeof value === 'number') return value !== 0
   if (typeof value === 'string') {
     const v = value.trim().toLowerCase()
-    if (v === '') return fallback
+    if (v === '') return undefined
     if (['1', 'true', 'yes', 'on'].includes(v)) return true
     if (['0', 'false', 'no', 'off'].includes(v)) return false
-    return fallback
+    return undefined
   }
-  return fallback
+  return undefined
 }
 
 /**
@@ -99,18 +100,18 @@ function toBool(value: unknown, fallback: boolean): boolean {
  * rejected before coercion — otherwise "not set" would silently become the
  * minimum instead of the documented default.
  */
-function toInt(value: unknown, { fallback, min, max }: NumberLimits): number {
-  if (value === undefined || value === null || value === '') return fallback
+function toInt(value: unknown, { min, max }: NumberLimits): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined
   const n = Number(value)
-  if (!Number.isFinite(n)) return fallback
+  if (!Number.isFinite(n)) return undefined
   return Math.min(Math.max(min, Math.trunc(n)), max)
 }
 
-/** One of the three recall modes, or the fallback for anything unrecognised. */
-function toRecallMode(value: unknown, fallback: RecallMode): RecallMode {
-  if (typeof value !== 'string') return fallback
+/** One of the three recall modes, or undefined for anything unrecognised. */
+function toRecallMode(value: unknown): RecallMode | undefined {
+  if (typeof value !== 'string') return undefined
   const v = value.trim().toLowerCase()
-  return v === 'auto' || v === 'always' || v === 'off' ? v : fallback
+  return v === 'auto' || v === 'always' || v === 'off' ? v : undefined
 }
 
 // ── Configuration ───────────────────────────────────────────────────
@@ -123,12 +124,16 @@ type ResolvedConfig = PluginConfig & {
 }
 
 export function readCoreConfigVault(path: string = CORE_CONFIG_PATH, strict = false): string {
+  return readVaultSource(path, strict).value
+}
+
+function readVaultSource(path: string, strict: boolean): { value: string; source: SettingSource } {
   let bytes: Buffer
   try {
     bytes = readFileSync(path)
   } catch (error) {
-    if (!strict) return ''
     const code = (error as NodeJS.ErrnoException).code
+    if (!strict) return { value: '', source: code === 'ENOENT' || code === 'ENOTDIR' ? '未命中' : '不可判别' }
     if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') {
       throw new Error('config-missing: config file not found')
     }
@@ -138,22 +143,27 @@ export function readCoreConfigVault(path: string = CORE_CONFIG_PATH, strict = fa
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
   } catch {
-    if (!strict) return ''
+    if (!strict) return { value: '', source: '不可判别' }
     throw new Error('config-invalid: config file is not UTF-8')
   }
   let vault: string | undefined
+  let malformed = false
   for (const [index, raw] of text.split(/\r\n?|\n/).entries()) {
     const line = raw.split('#', 1)[0].trim()
     if (!line) continue
     const colon = line.indexOf(':')
     const key = colon < 0 ? '' : line.slice(0, colon).trim()
-    if (!key && strict) throw new Error(`config-invalid: invalid config line ${index + 1}`)
+    if (!key) {
+      if (strict) throw new Error(`config-invalid: invalid config line ${index + 1}`)
+      malformed = true
+    }
     if (key === 'vault') {
       vault = line.slice(colon + 1).trim().replace(/^"+|"+$/g, '').replace(/^'+|'+$/g, '')
     }
   }
   if (vault !== undefined && !vault.trim()) throw new Error('config-invalid: empty vault')
-  return vault ?? ''
+  if (vault === undefined) return { value: '', source: malformed ? '不可判别' : '未命中' }
+  return { value: vault, source: '核心配置文件' }
 }
 
 /**
@@ -222,20 +232,31 @@ function plainConfigValue(value: unknown): unknown {
   return value
 }
 
-export function createConfigResolver(opts: ResolveOptions = {}) {
+export function createSourcedConfigResolver(opts: ResolveOptions = {}) {
   const env = opts.env ?? process.env
   const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
   const custom = env.UNIFIED_MEMORY_CONFIG?.trim()
   const configPath = custom
     ? custom.replace(/^~(?=[/\\]|$)/, () => home)
     : join(home, '.unified-memory.yaml')
-  let fileVault: string | undefined
-
-  return (input: Record<string, unknown> = {}): ResolvedConfig => {
+  let fileVault: ReturnType<typeof readVaultSource> | undefined
+  return (input: Record<string, unknown> = {}) => {
     const config = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, plainConfigValue(value)]))
-    if (fileVault === undefined) fileVault = readCoreConfigVault(configPath, Boolean(custom))
-    const override = config.vaultPath || env.UNIFIED_MEMORY_VAULT
-    const vaultPath = String(override || fileVault)
+    fileVault ??= readVaultSource(configPath, Boolean(custom))
+    const sources = {} as Record<SettingsKey, SettingSource>
+    function take<Value>(key: SettingsKey, source: SettingSource, value: Value): Value {
+      sources[key] = source
+      return value
+    }
+    function pathValue(key: 'corePath' | 'pythonPath', variable: string | undefined, fallback: string) {
+      if (config[key] != null) return take(key, '宿主配置', String(config[key]))
+      return variable !== undefined ? take(key, '环境变量', variable) : take(key, '内置默认', fallback)
+    }
+    function numberValue(key: keyof typeof NUMBER_LIMITS) {
+      const limits = NUMBER_LIMITS[key]
+      const parsed = toInt(config[key], limits)
+      return parsed === undefined ? take(key, '内置默认', limits.fallback) : take(key, '宿主配置', parsed)
+    }
     // The agent name is the submission file prefix, i.e. the attribution of every
     // fact this runtime writes. Several DSH runtimes can share one vault (desktop,
     // web, tui, headless…), so the name follows the host's profile instead of
@@ -245,45 +266,44 @@ export function createConfigResolver(opts: ResolveOptions = {}) {
     // manual escape hatch for launching by hand (`DSH_PROFILE=web dsh`), because
     // the host itself never sets it in this process.
     const profile = opts.profile || env.DSH_PROFILE || ''
-    const agentNameSource: PluginConfig['agentNameSource'] = config.agentName
-      ? 'config'
-      : env.UNIFIED_MEMORY_AGENT
-        ? 'env'
-        : profile
-          ? 'profile'
-          : 'fallback'
-    const agentName = String(
-      config.agentName ||
-        env.UNIFIED_MEMORY_AGENT ||
-        (profile ? `dsh-${profile}` : 'dsh'),
-    )
-    return {
-      vaultPath,
+    const agentNameSource: PluginConfig['agentNameSource'] = config.agentName ? 'config'
+      : env.UNIFIED_MEMORY_AGENT ? 'env' : profile ? 'profile' : 'fallback'
+    const agentSources = { config: '宿主配置', env: '环境变量', profile: 'profile', fallback: '内置默认' } as const
+    const recall = toRecallMode(config.recall ?? env.UNIFIED_MEMORY_RECALL)
+    const instructions = toBool(config.recallInstructions)
+    const value: ResolvedConfig = {
+      vaultPath: config.vaultPath ? take('vaultPath', '宿主配置', String(config.vaultPath))
+        : env.UNIFIED_MEMORY_VAULT ? take('vaultPath', '环境变量', env.UNIFIED_MEMORY_VAULT)
+        : take('vaultPath', fileVault.source, fileVault.value),
       ...(custom ? { coreConfigPath: configPath } : {}),
-      agentName,
+      agentName: take('agentName', agentSources[agentNameSource],
+        String(config.agentName || env.UNIFIED_MEMORY_AGENT || (profile ? `dsh-${profile}` : 'dsh'))),
       agentNameSource,
-      pythonPath: String(
-        config.pythonPath ?? env.UNIFIED_MEMORY_PYTHON ?? 'python',
-      ),
-      corePath: String(
-        config.corePath ??
-          env.UNIFIED_MEMORY_COREPATH ??
-          DEFAULT_CORE_PATH,
-      ),
-      catchupMode: resolveCatchupMode(config.catchupMode === undefined
-        ? env.UNIFIED_MEMORY_CATCHUP_MODE : config.catchupMode),
+      pythonPath: pathValue('pythonPath', env.UNIFIED_MEMORY_PYTHON, 'python'),
+      corePath: pathValue('corePath', env.UNIFIED_MEMORY_COREPATH, DEFAULT_CORE_PATH),
+      catchupMode: config.catchupMode !== undefined ? take('catchupMode', '宿主配置', resolveCatchupMode(config.catchupMode))
+        : env.UNIFIED_MEMORY_CATCHUP_MODE !== undefined ? take('catchupMode', '环境变量', resolveCatchupMode(env.UNIFIED_MEMORY_CATCHUP_MODE))
+        : take('catchupMode', '内置默认', resolveCatchupMode(undefined)),
       // Automatic recall (the merged discipline layer). Defaults mirror the
       // standalone plugin so an existing user's behaviour does not change when
       // they drop the second package: sensitive-topic gate, 5 entries, 1600
       // chars, 6-character floor, 8s cap, instructions once per session.
-      recall: toRecallMode(config.recall ?? env.UNIFIED_MEMORY_RECALL, 'auto'),
-      recallLimit: toInt(config.recallLimit, NUMBER_LIMITS.recallLimit),
-      recallMaxChars: toInt(config.recallMaxChars, NUMBER_LIMITS.recallMaxChars),
-      recallMinQueryChars: toInt(config.recallMinQueryChars, NUMBER_LIMITS.recallMinQueryChars),
-      recallTimeoutMs: toInt(config.recallTimeoutMs, NUMBER_LIMITS.recallTimeoutMs),
-      recallInstructions: toBool(config.recallInstructions, true),
+      recall: recall === undefined ? take('recall', '内置默认', 'auto' as const)
+        : take('recall', config.recall == null ? '环境变量' : '宿主配置', recall),
+      recallLimit: numberValue('recallLimit'),
+      recallMaxChars: numberValue('recallMaxChars'),
+      recallMinQueryChars: numberValue('recallMinQueryChars'),
+      recallTimeoutMs: numberValue('recallTimeoutMs'),
+      recallInstructions: instructions === undefined ? take('recallInstructions', '内置默认', true)
+        : take('recallInstructions', '宿主配置', instructions),
     }
+    return { value, sources }
   }
+}
+
+export function createConfigResolver(opts: ResolveOptions = {}) {
+  const resolve = createSourcedConfigResolver(opts)
+  return (input: Record<string, unknown> = {}) => resolve(input).value
 }
 
 export function resolveConfig(

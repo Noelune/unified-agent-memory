@@ -32,6 +32,7 @@ vi.mock('../src/utils.ts', async (importOriginal) => ({
 
 import * as host from '../src/index.ts'
 import { DOC_PATH } from '../src/route-doc.ts'
+import { SEARCH_PATH } from '../src/route-search.ts'
 import { runCore } from '../src/utils.ts'
 
 interface FakeRoute {
@@ -83,11 +84,24 @@ function capture() {
   return { res, out }
 }
 
-async function get(url: string, method = 'GET') {
+async function get(url: string, method = 'GET', scoped = true) {
   const { ctx, routes } = makeCtx()
   host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
   const route = routes.find((r) => r.path === DOC_PATH)
   if (!route) throw new Error('/doc was never registered')
+  if (scoped && method === 'GET' && url.includes('?name=')) {
+    vi.mocked(runCore).mockResolvedValueOnce({ ok: true, output: JSON.stringify({ ok: true, data: { results: [] } }) })
+    const search = routes.find(candidate => candidate.path === SEARCH_PATH)!
+    const response = await invoke(search, `${SEARCH_PATH}?q=note&hybrid=1`, 'GET')
+    const { scopeId } = JSON.parse(response.body)
+    expect(scopeId).toEqual(expect.any(String))
+    url += `&scopeId=${scopeId}`
+    vi.mocked(runCore).mockClear()
+  }
+  return invoke(route, url, method)
+}
+
+async function invoke(route: FakeRoute, url: string, method: string) {
   const { res, out } = capture()
   await route.handler({
     socket: { remoteAddress: '127.0.0.1' },
@@ -103,6 +117,23 @@ beforeEach(() => {
 })
 
 describe('GET /doc', () => {
+  it.each(['', '&scopeId=other'])('refuses a missing or stale scope before reading %s', async suffix => {
+    const response = await get(`${DOC_PATH}?name=note.md${suffix}`, 'GET', false)
+    expect(JSON.parse(response.body)).toMatchObject({ ok: false, reason: 'scope_changed', body: null, path: null })
+    expect(runCore).not.toHaveBeenCalled()
+  })
+
+  it('discards the body and path when the scope changes during the read', async () => {
+    vi.mocked(runCore).mockImplementation(async () => {
+      host._resetStatsCacheForTesting()
+      return { ok: true, output: JSON.stringify({ ok: true, data: { body: 'old contents', path: 'old path' } }) }
+    })
+    const response = await get(`${DOC_PATH}?name=note.md`)
+    expect(runCore).toHaveBeenCalledOnce()
+    expect(JSON.parse(response.body)).toMatchObject({ ok: false, reason: 'scope_changed', body: null, path: null })
+    expect(response.body).not.toMatch(/old contents|old path/)
+  })
+
   it('registers the route exactly once', () => {
     const { ctx, routes } = makeCtx()
     host.apply(ctx as never, { vaultPath: 'C:/tmp/vault' })
