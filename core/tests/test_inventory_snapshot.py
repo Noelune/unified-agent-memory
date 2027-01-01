@@ -45,9 +45,9 @@ class InventorySnapshotTest(unittest.TestCase):
         hookstate.queue_path(self.vault).write_text('', encoding='utf-8')
         hookstate.done_path(self.vault).write_text('', encoding='utf-8')
 
-    def test_measured_empty_is_not_missing_and_scope_is_not_basename(self):
+    def test_missing_queues_are_empty_and_scope_is_not_basename(self):
         missing = self.snapshot()
-        self.assertEqual(missing['backlogState'], 'unknown')
+        self.assertEqual(missing['backlogState'], 'empty')
         self.assertIsNone(missing['oldestBacklogHours'])
         self.empty_queues()
         empty = self.snapshot()

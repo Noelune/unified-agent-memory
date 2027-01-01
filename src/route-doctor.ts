@@ -51,6 +51,7 @@ export interface DoctorPayload {
     scope: 'patrol'
     reason: string | null
     incidents: Incident[]
+    modelCalls?: { drift: number | null }
   }
 }
 
@@ -169,8 +170,11 @@ export function shapeDoctorResult(raw: string, vault?: string, agentName?: strin
       }
     }
     if (!incidents.length && (data.ok !== true || result !== 'complete' || !counts)) return unavailable('incomplete_snapshot')
+    const calls = record(data.modelCalls) && (count(data.modelCalls.drift) || data.modelCalls.drift === null)
+      ? { drift: data.modelCalls.drift as number | null } : undefined
     return { ok: true, status: 'ok', counts, issues, generatedAt, stale: false, reason: null,
       patrol: { runId, result, scope: 'patrol', finishedAt: generatedAt, incidents,
+        ...(calls ? { modelCalls: calls } : {}),
         reason: data.reason === 'catchup' ? '补跑巡检' : null } }
   }
   if (!issues.length && (data.ok === false || !counts)) return unavailable('invalid_snapshot')

@@ -30,8 +30,10 @@ def backoff_seconds(attempts: int) -> int:
 
 def backlog_starts(vault: Path) -> list[str]:
     path = taskqueue.queue_path(vault)
-    if not path.is_file() or path.is_symlink():
+    if path.is_symlink():
         raise ValueError('retry queue unavailable')
+    if not path.is_file():
+        return []
     starts = []
     for key, item in taskqueue.load(vault)['items'].items():
         if item.get('key') != key or item.get('status') not in (

@@ -304,7 +304,7 @@ describe('GET /autonomy', () => {
     expect(run).toHaveBeenCalledTimes(1)
     expect(inventory()).toEqual(before)
     expect(parseAutonomy(json).health).toMatchObject({ effective: 2, effectiveFacts: 2, isolated: 0, disputed: 0,
-      dormant: 0, comparable: true, backlogState: 'unknown', oldestBacklogHours: null })
+      dormant: 0, comparable: true, backlogState: 'empty', oldestBacklogHours: null })
   }, 15000)
 
   it.each(['matched', 'empty', 'partial', 'foreign', 'changed', 'unchecked', 'invalid', 'excess', 'missing'])(
@@ -615,7 +615,7 @@ commit(Path(sys.argv[1]))
       { id: '7', groupId: '7', at: '2026-01-02T03:04:05', kind: 'promote', result: 'promoted', resultText: '晋升 1 条',
         reason: null, reasonState: 'unrecorded', object: 'memory', count: 1 },
     ])
-    expect(first.json.health).toEqual({ ...unknownInventory, effective: 1, metadataVerified: true,
+    expect(first.json.health).toEqual({ ...unknownInventory, backlogState: 'empty', effective: 1, metadataVerified: true,
       inventory: expect.objectContaining({ scopeId: first.json.sources.inventoryScope, identity: 'vault-fact-v1',
         indexVersion: first.json.sources.inventoryIndexVersion, version: first.json.sources.inventoryVersion }) })
     expect(first.json.sources.effective).toBe('index_active_rows')

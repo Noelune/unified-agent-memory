@@ -293,7 +293,7 @@ def _publish_archive(vault: Path, path: Path, revision: str, key: str, state: di
     state_key = 'archive_digest_batch_' + key
     offset, facts = state['offset'], state['facts']
     try:
-        if revision != hookstate.transcript_version(path.absolute()):
+        if revision != hookstate.transcript_version(path.absolute(), root=canonical_dir(vault)):
             raise OSError('archive changed during extraction')
         operation = archive_handoff.archive_prefix(relative) + '-' + key
         submitted = state.get('submitted')
@@ -325,7 +325,7 @@ def _archive_batch(vault: Path, budget: int, paths: list[Path] | None) -> dict:
         origin = path.relative_to(vault).as_posix()
         try:
             archive_handoff.archive_path(vault, relative)
-            revision = hookstate.transcript_version(path.resolve(strict=True))
+            revision = hookstate.transcript_version(path, root=canonical_dir(vault))
             transcript = _transcript_of(path)
             if not transcript.strip():
                 raise ValueError('empty archive')

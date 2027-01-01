@@ -54,6 +54,7 @@ export function buildAutonomyPayload(
   const patrol = saved && (!live?.check || (live.check.scope === 'patrol' && live.check.runId === saved.runId
     && Date.parse(live.check.finishedAt) === Date.parse(saved.finishedAt) && live.check.result === saved.result)) ? saved : null
   const check = live?.check ?? patrol
+  const modelCalls = saved?.modelCalls?.drift ?? null
   const verdict = check?.result === 'failed' ? '检查失败' : check?.result === 'partial' ? '检查部分完成'
     : check?.result === 'complete' ? '检查通过' : null
   const condition = indexCondition(snapshot)
@@ -81,6 +82,7 @@ export function buildAutonomyPayload(
   const fromPatrol = patrol && (patrol.incidents.length > 0 || (!signals && patrol.result === 'complete'))
   const anomalies = fromPatrol ? patrol.incidents.map(entry => ({ ...entry, impact: impacts.get(entry.scope) ?? null })) : signals
   const unknown: Record<string, string> = { 'system.inspectionModelCalls': 'inspection_model_calls_unknown' }
+  if (modelCalls !== null) delete unknown['system.inspectionModelCalls']
   function missing(key: string, fallback: string) {
     if (!available) unknown[key] = source
     else if (key.startsWith('health.') && snapshot.unknown?.['health.inventory'] === 'scope_mismatch') unknown[key] = 'scope_mismatch'
@@ -156,7 +158,7 @@ export function buildAutonomyPayload(
       taskDueAt: live?.taskDueAt ?? null,
       coverage,
       ...(evidence ? { coverageEvidence: evidence } : {}),
-      inspectionModelCalls: null,
+      inspectionModelCalls: modelCalls,
       configuredMode,
       catchupDetail: catchupDetail && catchupDetail.length <= 200 ? catchupDetail : null,
     },

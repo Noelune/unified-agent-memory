@@ -56,6 +56,7 @@ def _publish(vault: Path, snapshot: dict, cases: list[dict], check: dict, reason
     data = {name: snapshot[name] for name in ("ok", "index", "canonical", "inbox", "conflicts", "orphanIndexes")
             if name in snapshot}
     data.update(vaultId=taskqueue.vault_tag(vault), runId=check["runId"], result=check["result"],
+                modelCalls=snapshot.get("modelCalls"),
                 reason=reason, incidents=[_incident(case) for case in cases],
                 issues=[{"code": row["code"], "severity": row["severity"]} for row in snapshot["issues"]])
     finished = dt.datetime.fromisoformat(check["finishedAt"])

@@ -31,7 +31,7 @@ from ...infra.config import default_path, read_active_config
 from ...infra.providers import embed
 from ...infra.schedule import mark_schedule_run
 from ...infra.store import record_audit, set_meta
-from ...infra.vault import processed_dir, submission_dir
+from ...infra.vault import canonical_dir, processed_dir, submission_dir
 from . import archive_handoff, tasks
 from ..ingest import digest as digest_mod
 from ..ingest.digest import archive_digest_batch, digest, digest_enabled
@@ -106,7 +106,7 @@ def _reconcile_archives(vault: Path, manifest: dict, entries: dict, done: set, e
                 matches.add(linked)
         reserved.update(matches)
         try:
-            if hookstate.transcript_version(path) != version:
+            if hookstate.transcript_version(path, root=canonical_dir(vault)) != version:
                 reasons.add('source_changed')
                 continue
             if matches & done:
@@ -130,7 +130,7 @@ def _reconcile_archives(vault: Path, manifest: dict, entries: dict, done: set, e
                 summary['blocked'] = True
             elif result['deferred']:
                 reasons.add('budget')
-            elif hookstate.transcript_version(path) != version:
+            elif hookstate.transcript_version(path, root=canonical_dir(vault)) != version:
                 reasons.add('source_changed')
             else:
                 confirmed.update(matches)

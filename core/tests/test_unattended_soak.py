@@ -145,7 +145,11 @@ class UnattendedSoakTest(unittest.TestCase):
                         self.assertEqual(stock, [4, 0, 0, 2])
         body = '\n'.join(path.read_text(encoding='utf-8') for path in root.glob('*.md'))
         facts = [body.count(fact) for fact in (*reliable.values(), old, 'golden garden', 'cedar temporary orchid')]
-        peaks = [max(column) for column in zip(*samples)]
+        peaks = []
+        for column in zip(*samples):
+            values = [value for value in column if value is not None]
+            if values:
+                peaks.append(max(values))
         decisions = {key: count for key, count in actions.items() if key.startswith('decide:')}
         print(f'C3 rounds={len(samples)} stock={stock} facts={facts} promoted={promoted} decisions={decisions} '
               f'calls={len(requests)} rows={sum(requests)} batches={requests} outages={failed} retry={retries} '

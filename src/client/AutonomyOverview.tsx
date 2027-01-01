@@ -229,12 +229,12 @@ function distributionTrack(value: number, max: number) {
   )
 }
 
-function independentCounts(data: AutonomySnapshot, rows: CountRow[], label: string, unit: string) {
+function independentCounts(data: AutonomySnapshot, rows: CountRow[], label: string, unit: string, missingLabel = '未知') {
   const values = rows.flatMap(row => row.value === null ? [] : [row.value])
   if (!values.length) {
     const missing = new Map<string, string[]>()
     for (const row of rows) {
-      const reason = withReason(data, row.path)
+      const reason = withReason(data, row.path, missingLabel)
       missing.set(reason, [...(missing.get(reason) ?? []), row.label])
     }
     return h('p', { className: 'dsh-memory-chart-note' },
@@ -251,7 +251,7 @@ function independentCounts(data: AutonomySnapshot, rows: CountRow[], label: stri
       h('span', { className: 'dsh-memory-legend-label' }, row.icon ? h(MemoryIcon, { name: row.icon }) : null, row.label),
       row.value === null ? null : distributionTrack(row.value, scale),
       h('span', { className: 'dsh-memory-distribution-value', 'data-unknown': row.value === null },
-        row.value === null ? withReason(data, row.path) : `${row.value} ${unit}`),
+        row.value === null ? withReason(data, row.path, missingLabel) : `${row.value} ${unit}`),
       single && row.value !== null ? h('span', { className: 'dsh-memory-count-scale' }, `刻度 0–${scale} ${unit}`) : null,
     )),
   )
@@ -358,11 +358,11 @@ function feedbackMetric(data: AutonomySnapshot) {
     && feedbackRequests <= injected && feedbackCoverage !== null && feedbackCoverage > 0 && feedbackCoverage <= 1) {
     return { share: feedbackCoverage, label: percentage(feedbackCoverage, 1) }
   }
-  const label = injected === null ? withReason(data, 'recall.injected', '未知', '缺少注入数')
-    : window?.coverage === 'partial' ? '未知（部分窗）'
-    : feedbackRequests == null ? withReason(data, 'recall.feedbackRequests', '未知', '需明确反馈回执')
-    : feedbackRequests === 0 ? withReason(data, 'recall.feedbackCoverage', '未知', '明确反馈为 0，未核验比例')
-    : withReason(data, 'recall.feedbackCoverage', '未知', '缺少已核验比例')
+  const label = injected === null ? withReason(data, 'recall.injected', '未提供', '缺少注入数')
+    : window?.coverage === 'partial' ? '未提供（部分窗）'
+    : feedbackRequests == null ? withReason(data, 'recall.feedbackRequests', '未提供', '需明确反馈回执')
+    : feedbackRequests === 0 ? withReason(data, 'recall.feedbackCoverage', '未提供', '明确反馈为 0，未核验比例')
+    : withReason(data, 'recall.feedbackCoverage', '未提供', '缺少已核验比例')
   return { share: null, label }
 }
 
@@ -402,7 +402,7 @@ function recallBlock(data: AutonomySnapshot) {
   const receiptMissing = recall.injected === null && recall.adopted === null
     && recall.feedbackRequests === null && recall.feedbackCoverage === null
   const visibleRows = receiptMissing ? rows.filter(row => row.value !== null) : rows
-  const status = degraded === null ? withReason(data, 'recall.degraded', '降级情况未知')
+  const status = degraded === null ? withReason(data, 'recall.degraded', '降级情况未提供')
     : typeof degraded === 'number' ? null : degraded ? '已降级'
     : window?.coverage === 'complete' ? '未见降级信号' : '已记录请求中未见降级信号'
   return h('section', { className: 'dsh-memory-longterm-block dsh-memory-recall', 'aria-label': '召回质量' },
@@ -412,7 +412,7 @@ function recallBlock(data: AutonomySnapshot) {
         `反馈覆盖率${share === null ? '' : '为'}${label}${status ? `，${status}` : ''}。`),
     ),
     h('p', { className: 'dsh-memory-chart-note' }, recallScope(data)),
-    visibleRows.length ? independentCounts(data, visibleRows, '召回质量独立计数', '次') : null,
+    visibleRows.length ? independentCounts(data, visibleRows, '召回质量独立计数', '次', '未提供') : null,
     receiptMissing ? h('p', { className: 'dsh-memory-chart-note' },
       '宿主未回执注入、采纳与明确反馈，暂不能核验反馈覆盖率；当前仅确认发起次数。')
       : rows.some(row => row.value !== null) ? h('p', { className: 'dsh-memory-chart-note' },
@@ -852,8 +852,9 @@ function coverageSummary(evidence: AutonomySnapshot['system']['coverageEvidence'
 }
 
 function attemptSummary(activity: AutonomyActivity[] | null) {
-  const times = activity?.flatMap(row => row.attemptTimes ?? []).map(time => Date.parse(time)).filter(Number.isFinite)
-  if (!times?.length) return UNREPORTED
+  if (!activity) return UNREPORTED
+  const times = activity.flatMap(row => row.attemptTimes ?? []).map(time => Date.parse(time)).filter(Number.isFinite)
+  if (!times.length) return '本页无失败尝试记录'
   times.sort((first, second) => first - second)
   const start = clock(times[0], true)
   return `已上报 ${times.length} 次 · ${start}` + (times.length > 1 ? ` 至 ${clock(times[times.length - 1], true)}` : '')

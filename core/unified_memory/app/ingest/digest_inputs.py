@@ -42,8 +42,10 @@ def _transcript_of(path: Path) -> str:
 
 def backlog_starts(vault: Path) -> list[str]:
     queue, done = hookstate.queue_path(vault), hookstate.done_path(vault)
-    if not queue.is_file() or queue.is_symlink() or done.is_symlink():
+    if queue.is_symlink() or done.is_symlink():
         raise ValueError('digest queue unavailable')
+    if not queue.is_file():
+        return []
     entries = {}
     for line in queue.read_text(encoding='utf-8').splitlines():
         if not line.strip():

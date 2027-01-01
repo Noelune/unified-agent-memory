@@ -83,7 +83,7 @@ describe('autonomy snapshot contract', () => {
     expect(partial).toContain('发起 2')
     expect(partial).toContain('宿主未回执注入、采纳与明确反馈')
     expect(partial).not.toContain('注入 未知')
-    expect(partial).toContain('降级情况未知')
+    expect(partial).toContain('降级情况未提供')
     expect(partial).not.toContain('未见降级信号')
     expect(page(live(observed({}, window.scopeId, 1, true)), LibraryPage)).toContain('已降级')
     const complete = page(live(observed({ coverage: 'complete' }, window.scopeId, 0)), LibraryPage)
@@ -114,8 +114,8 @@ describe('autonomy snapshot contract', () => {
       '按来源内去重，多来源不可相加', '三项独立统计']) expect(full.content).toContain(text)
     expect(full.content).not.toMatch(/未提供分来源|unlisted|(?:知识库|规范记忆)采[用纳]/)
     const missing = render()
-    expect(missing.content).toContain('采纳 未知')
-    expect(missing.content).toContain('明确反馈 未知')
+    expect(missing.content).toContain('采纳 未提供')
+    expect(missing.content).toContain('明确反馈 未提供')
     expect(missing.content).toContain('未提供分来源统计')
     expect(missing.content).not.toMatch(/unlisted|采纳 0|明确反馈 0|反馈覆盖率为/)
     expect(missing.widths).toEqual(['100%', '50%'])
@@ -229,7 +229,7 @@ describe('autonomy snapshot contract', () => {
     expect(result.content).not.toMatch(/注入 未知|采纳 未知|明确反馈 未知/)
     expect(result.content).not.toMatch(/注入 0|采纳 0|明确反馈 0|反馈覆盖率为|\d+%/)
     const preview = AutonomyOverview({ read: live(data) })
-    expect(renderText([preview])).toContain('反馈覆盖率 未知（等宿主回执） 发起 4 次')
+    expect(renderText([preview])).toContain('反馈覆盖率 未提供（等宿主回执） 发起 4 次')
     expect(chartMarks(preview).tracks).toBe(0)
     const single = library(parseAutonomy({ health: { isolated: 1 } }))
     expect(single.content).toContain('隔离 1 条 刻度 0–2 条')
@@ -955,7 +955,7 @@ describe('read-only autonomy overview', () => {
       '下次到期 未知', '对账覆盖 0', '时间未知（快照未上报） 类型未知（快照未上报）', '未记录原因',
       '异常与自愈 影响未知（快照未上报） · 复查结论未知（快照未上报）', '异常码：未知', '开始时间 未知', '自动处置 未记录处置',
       '有效、休眠、隔离、争议：未知', '最老积压：0 小时',
-      '发起 未知', '注入 未知', '采纳 0 次', '反馈覆盖率未知（缺少注入数），已记录请求中未见降级信号。']) {
+      '发起 未提供', '注入 未提供', '采纳 0 次', '反馈覆盖率未提供（缺少注入数），已记录请求中未见降级信号。']) {
       expect(content).toContain(value)
     }
     expect(content).not.toMatch(/未知(?!（[^（）]+）)|undefined|null|未记录异常|未记录变化|已恢复/)
@@ -1020,13 +1020,13 @@ describe('read-only autonomy overview', () => {
     const preview = () => fullPanel(live(data))
     expect(preview()).toContain('库健康')
     expect(preview()).toContain('有效、休眠、隔离、争议：未知')
-    expect(preview()).toContain('反馈覆盖率未知（缺少注入数），降级情况未知（快照未上报）。')
+    expect(preview()).toContain('反馈覆盖率未提供（缺少注入数），降级情况未提供。')
     data.health.effective = 0
     expect(preview()).toContain('索引活跃行 0 行')
     expect(preview()).toContain('宿主未回执注入、采纳与明确反馈')
     data.recall.injected = 0
     expect(preview()).toContain('注入 0 次')
-    expect(preview()).toContain('发起 未知')
+    expect(preview()).toContain('发起 未提供')
     expect(library(data)).toMatchObject({ tracks: 2, widths: [], rings: 0 })
     expect(preview()).not.toMatch(/发起 0|采纳 0|有效 0 条|\d+%/)
   })
@@ -1063,7 +1063,7 @@ describe('read-only autonomy overview', () => {
       `开始时间 ${timeLabel(since)}`, `上次检查 ${timeLabel(lastCheckAt)}`, `下次到期 ${timeLabel(nextDueAt)}`,
       `快照生成： ${timeLabel(snapshot.generatedAt)}`, '复核 已隔离 · 记录甲', '原因：证据不足',
       '有效占总存量 84%', '有效', '隔离', '争议', '休眠', '最老积压：1.25 小时',
-      '发起 17 次', '注入 9 次', '采纳 3 次', '反馈覆盖率未知（需明确反馈回执），已记录请求中未见降级信号']) {
+      '发起 17 次', '注入 9 次', '采纳 3 次', '反馈覆盖率未提供（需明确反馈回执），已记录请求中未见降级信号']) {
       expect(content).toContain(value)
     }
     expect(content).not.toMatch(/待处理|裁决确认|重试|派发|安装更新|健康良好|75%/)
@@ -1077,7 +1077,7 @@ describe('read-only autonomy overview', () => {
     expect(partialContent).not.toContain('84%')
 
     const degraded = live(parseAutonomy({ ...snapshot, recall: { ...snapshot.recall, degraded: true } }))
-    expect(fullPanel(degraded)).toContain('反馈覆盖率未知（需明确反馈回执），已降级。')
+    expect(fullPanel(degraded)).toContain('反馈覆盖率未提供（需明确反馈回执），已降级。')
     expect(fullPanel(degraded)).not.toContain('75%')
     const verified = parseAutonomy(recallReport({ injected: 4, feedbackRequests: 3, feedbackCoverage: 0.75, degraded: true }))
     expect(library(verified).content).toContain('反馈覆盖率为75%，已降级。')
@@ -1149,7 +1149,7 @@ describe('read-only autonomy overview', () => {
     expect(overviewText).toContain('当前无进行中任务；下次到期')
     expect(overviewText).not.toContain('当前动作未知')
     expect(overviewText).not.toContain('原因未知')
-    expect(overviewText).toContain('未知（仅检查模式不记录召回）')
+    expect(overviewText).toContain('未提供（仅检查模式不记录召回）')
     expect(overviewText).toContain('只读检查：晋升到期')
     const runtime = page(check, RuntimePage)
     expect(runtime).toContain('无待重试任务')

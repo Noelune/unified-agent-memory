@@ -53,9 +53,24 @@ def done_path(vault: Path) -> Path:
     return vault_dir(vault) / DONE_NAME
 
 
-def transcript_version(path: Path) -> str:
-    if path.resolve(strict=True) != path:
-        raise ValueError('transcript redirected')
+def transcript_version(path: Path, *, root: Path | None = None) -> str:
+    if root is None:
+        if path.resolve(strict=True) != path:
+            raise ValueError('transcript redirected')
+    else:
+        try:
+            root_resolved = root.resolve(strict=True)
+            path_resolved = path.resolve(strict=True)
+            rel = path.relative_to(root)
+        except (OSError, ValueError):
+            raise ValueError('transcript redirected') from None
+        if not root_resolved.is_dir() or not path_resolved.is_relative_to(root_resolved):
+            raise ValueError('transcript redirected')
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError('transcript redirected')
     info = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode):
         raise ValueError('not a transcript file')

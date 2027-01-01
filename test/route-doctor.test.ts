@@ -28,6 +28,8 @@ describe('shapeDoctorResult', () => {
     try {
       const clean = JSON.parse(publishPatrol(root, vault, 'clean'))
       expect(shapeDoctorResult(JSON.stringify(clean), vault).patrol?.incidents).toEqual([])
+      const withCalls = { ...clean, data: { ...clean.data, modelCalls: { drift: 2 } } }
+      expect(shapeDoctorResult(JSON.stringify(withCalls), vault).patrol?.modelCalls).toEqual({ drift: 2 })
       for (const result of ['partial', 'failed']) {
         expect(shapeDoctorResult(JSON.stringify({ ...clean, data: { ...clean.data, result } }), vault).ok).toBe(false)
       }
