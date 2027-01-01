@@ -94,6 +94,6 @@
 - 巡检模型调用：doctor 投影转发 `modelCalls`，插件路由读取 `drift` 调用数；生产显示 0，未知映射中对应项消失。
 - 捕获覆盖：配置 `archive.manifest` 指向 2026-12-27 归档并启用 digest；同时修复 vault 目录联接（junction）被 `transcript_version` 误判为 redirected 的问题，以及 Windows CPython 3.11/3.14 对同一文件返回不同 `st_dev` 导致的索引/清单身份漂移。Windows 下统一使用稳定的设备值 1，索引版本与归档清单在两种 Python 下一致。
 - 归档摘要产生 1 条 inbox、5 条冲突与 3 条未归类：1 条路径事实用新、2 条保留旧、2 台不同服务器并存；3 条归档碎片迁入 `工具可用性检查.md`；inbox 已归档。
-- 最终生产验收：`doctor.ok=true`、`issues=[]`、`memories=2717/vectors=2566/conflicts=0/inbox=0/duplicates=0/orphans=0`；autonomy `anomalies=[]`、`lastCheckResult=检查通过`；`inspectionModelCalls=0`；覆盖 `1/1 complete`；健康 `effectiveFacts=2244/comparable=true`；`unknown` 只剩 5 个宿主召回回执键，面板不再显示“未知”。
+- 最终生产验收：`doctor.ok=true`、`issues=[]`、`memories=2721/vectors=2570/conflicts=0/inbox=0/duplicates=0/orphans=0`；autonomy `anomalies=[]`、`lastCheckResult=检查通过`；`inspectionModelCalls=0`；覆盖 `1/1 complete`；健康 `effectiveFacts=2248/comparable=true`；`unknown` 只剩 5 个宿主召回回执键，面板不再显示“未知”。（随后提交 4 条本轮经验并晋升，计数从 2717/2566/2244 增至上述值。）
 - 测试：JS 全量 1152 项通过；Python 全量 1257 项中仅剩 1 个 Windows `max(None)` 比较错误，修复后复跑 `test_unattended_soak` 2 项通过，其余 1256 项在当轮全量运行中通过；稳定身份相关定向 Python 152 项通过。
 - 代码提交：`f827586`、`76a0ff0`、`72ab148`；最终 desktop 安装包 `dsh-unified-agent-memory-0.16.1-panel-redo2-72ab148.tgz`，sha256 `762845D2D0F042EC0BE5AA766CD2C73E1F580A85D2E3119B905EBDB3D4211F5F`。配置与索引备份在 `.evidence/audit3/backup-final/`。
