@@ -55,9 +55,26 @@ def done_path(vault: Path) -> Path:
     return vault_dir(vault) / DONE_NAME
 
 
+def _check_transcript_component(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or (
+        os.name == 'nt' and info.st_reparse_tag in (
+            stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT,
+        )
+    ):
+        raise ValueError('transcript redirected')
+    return info
+
+
 def transcript_version(path: Path, *, root: Path | None = None) -> str:
     if root is None:
-        if path.resolve(strict=True) != path:
+        if not path.is_absolute() or '..' in path.parts:
+            raise ValueError('transcript redirected')
+        for parent in reversed(path.parents):
+            _check_transcript_component(parent)
+        info = _check_transcript_component(path)
+        path_resolved = path.resolve(strict=True)
+        if str(path_resolved) != str(path) and not os.path.samestat(info, path_resolved.stat()):
             raise ValueError('transcript redirected')
     else:
         try:
@@ -71,9 +88,8 @@ def transcript_version(path: Path, *, root: Path | None = None) -> str:
         current = root
         for part in rel.parts:
             current = current / part
-            if current.is_symlink():
-                raise ValueError('transcript redirected')
-    info = path.stat(follow_symlinks=False)
+            _check_transcript_component(current)
+        info = path.stat(follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode):
         raise ValueError('not a transcript file')
     revision = (stable_device(info), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
